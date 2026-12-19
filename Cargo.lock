@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "muse-device-agent"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "muse-device-agent-core",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "muse-device-agent-core"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "axum",

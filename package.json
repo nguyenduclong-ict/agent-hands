@@ -8,7 +8,7 @@
     "test-core": "cargo test -p muse-device-agent-core",
     "tauri": "tauri"
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "devDependencies": {
     "@tauri-apps/cli": "^2"
   }
