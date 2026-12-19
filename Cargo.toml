@@ -4,3 +4,7 @@ members = ["crates/muse-device-agent-core", "src-tauri"]
 
 [profile.release]
 opt-level = 2
+# Faster release builds (boss 2026-12-20): thin LTO + more parallel
+# codegen units; negligible runtime/size cost for this agent.
+lto = "thin"
+codegen-units = 16

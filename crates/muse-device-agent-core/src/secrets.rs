@@ -11,6 +11,11 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Secrets {
     pub api_key: String,
+    /// Read-only key for GET /file links in chat. Separate from the
+    /// full-control MCP api_key: a leaked file link can only read
+    /// files inside allowed roots, never run commands or write.
+    #[serde(default)]
+    pub file_key: String,
     #[serde(default)]
     pub cloudflare_token: String,
 }
@@ -56,9 +61,13 @@ impl SecretStore {
             // survive the rename without re-entry.
             let secrets = Secrets {
                 api_key: win_get_migrating("api_key"),
+                file_key: win_get_migrating("file_key"),
                 cloudflare_token: win_get_migrating("cloudflare_token"),
             };
-            if !secrets.api_key.is_empty() || !secrets.cloudflare_token.is_empty() {
+            if !secrets.api_key.is_empty()
+                || !secrets.file_key.is_empty()
+                || !secrets.cloudflare_token.is_empty()
+            {
                 let _ = self.save(&secrets);
             }
             secrets
@@ -76,6 +85,11 @@ impl SecretStore {
         #[cfg(windows)]
         {
             win_set("api_key", &secrets.api_key)?;
+            if secrets.file_key.is_empty() {
+                win_delete("file_key");
+            } else {
+                win_set("file_key", &secrets.file_key)?;
+            }
             if secrets.cloudflare_token.is_empty() {
                 win_delete("cloudflare_token");
             } else {

@@ -20,9 +20,9 @@ fn http(port: u16, request: &str) -> String {
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
     stream.write_all(request.as_bytes()).unwrap();
-    let mut body = String::new();
-    stream.read_to_string(&mut body).unwrap();
-    body
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn post_mcp(port: u16, key: Option<&str>, payload: &str) -> String {
@@ -169,9 +169,11 @@ async fn health_tools_list_and_call() {
     );
     assert!(ro.contains("Read-only"), "{ro}");
 
-    // History recorded, secrets redacted.
+    // History recorded, secrets redacted. Snapshot carries only the
+    // total; rows/detail load paginated via history_page/detail.
     let snapshot = device.state_snapshot();
-    let history = snapshot["history"].to_string();
+    assert!(snapshot["history_total"].as_u64().unwrap() > 0);
+    let history = serde_json::to_string(&device.history.list(50)).unwrap();
     assert!(history.contains("read_file"), "{history}");
     assert!(!history.contains(&key), "history leaked api key");
     let _: Arc<DeviceAgent> = device;
@@ -201,4 +203,137 @@ fn ui_has_no_inline_event_handlers() {
         html.contains("addEventListener(\"click\""),
         "delegated click listener missing"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_endpoint_range_auth_and_rotate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(root.join("render")).unwrap();
+    let video: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(root.join("render/clip.mp4"), &video).unwrap();
+    std::fs::write(root.join("pic.png"), b"\x89PNG").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc", root.join("escape")).unwrap();
+
+    let device = DeviceAgent::new(dir.path().join("data"));
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    device
+        .save_permissions(
+            PermissionMode::Normal,
+            vec![root.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    device
+        .save_connection(
+            "test-device".into(),
+            port,
+            String::new(),
+            TunnelMode::BehindSharedTunnel,
+            "127.0.0.1".into(),
+        )
+        .await
+        .unwrap();
+    server::start(device.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let file_key = device.reveal_file_key();
+    assert!(file_key.starts_with("mf_"), "file key minted on first run");
+    assert_ne!(file_key, device.reveal_api_key());
+
+    let get = |path_qs: &str, range: Option<&str>| -> String {
+        let range_hdr = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
+        http(
+            port,
+            &format!(
+                "GET /file?{path_qs} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{range_hdr}Connection: close\r\n\r\n"
+            ),
+        )
+    };
+    let qs = format!("path=render/clip.mp4&key={file_key}");
+
+    // Full file + MIME + inline disposition.
+    let full = get(&qs, None);
+    assert!(full.contains("200"), "{:.200}", full);
+    assert!(full.contains("video/mp4"), "{:.300}", full);
+    assert!(
+        full.contains("content-disposition: inline"),
+        "{:.400}",
+        full.to_lowercase()
+    );
+
+    // Range head / middle / tail -> 206 + Content-Range.
+    for (range, expect) in [
+        ("bytes=0-9", "bytes 0-9/1000"),
+        ("bytes=400-499", "bytes 400-499/1000"),
+        ("bytes=990-", "bytes 990-999/1000"),
+        ("bytes=-10", "bytes 990-999/1000"),
+    ] {
+        let r = get(&qs, Some(range));
+        assert!(r.contains("206"), "{range}: {:.200}", r);
+        assert!(
+            r.to_lowercase()
+                .contains(&format!("content-range: {expect}")),
+            "{range}: {:.400}",
+            r
+        );
+    }
+    // Invalid range -> 416.
+    let bad = get(&qs, Some("bytes=5000-6000"));
+    assert!(bad.contains("416"), "{:.200}", bad);
+
+    // Wrong / missing key -> 401, MCP key does NOT work as file key.
+    assert!(get("path=render/clip.mp4&key=wrong", None).contains("401"));
+    assert!(get("path=render/clip.mp4", None).contains("401"));
+    let mcp_qs = format!("path=render/clip.mp4&key={}", device.reveal_api_key());
+    assert!(get(&mcp_qs, None).contains("401"));
+
+    // Outside roots, traversal, symlink escape, directory, missing -> 404.
+    for p in [
+        "../data/config.json",
+        "/etc/passwd",
+        "render",
+        "nope.mp4",
+        #[cfg(unix)]
+        "escape/passwd",
+    ] {
+        let r = get(&format!("path={p}&key={file_key}"), None);
+        assert!(r.contains("404"), "{p}: {:.200}", r);
+    }
+
+    // Image MIME.
+    let img = get(&format!("path=pic.png&key={file_key}"), None);
+    assert!(img.contains("image/png"), "{:.300}", img);
+
+    // file_link tool builds the URL; history never contains the key.
+    let link = device
+        .call_tool("file_link", &serde_json::json!({"path": "render/clip.mp4"}))
+        .await
+        .unwrap();
+    assert!(link["url"].as_str().unwrap().contains(&file_key), "{link}");
+    assert_eq!(link["mime"], "video/mp4");
+    device.record_history_output(
+        "file_link",
+        serde_json::json!({"path": "render/clip.mp4"}),
+        1,
+        "ok",
+        "",
+        &link.to_string(),
+    );
+    let hist = device.state_snapshot()["history_total"].to_string();
+    let _ = hist;
+    let detail = device.history.list(5);
+    assert!(
+        !serde_json::to_string(&detail).unwrap().contains(&file_key),
+        "history leaked file key"
+    );
+
+    // Rotate: old link dies, new key works.
+    device.regenerate_file_key().unwrap();
+    assert!(get(&qs, None).contains("401"), "old link must die");
+    let new_qs = format!("path=render/clip.mp4&key={}", device.reveal_file_key());
+    assert!(get(&new_qs, None).contains("200"));
 }

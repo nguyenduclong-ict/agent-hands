@@ -10,8 +10,14 @@
      gradients/glow/shadows/pills/all-caps labels. See README design note. */
   :root{--bg:#f7f7f5;--panel:#ffffff;--text:#1b1b1b;--muted:#5d5d5d;--accent:#0f6cbd;--danger:#b3261e;--warn:#8a6100;--ok:#107c41;--border:#d8d8d3;--input-border:#8a8886}
   *{box-sizing:border-box}
-  body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.45}
-  header{display:flex;align-items:baseline;gap:16px;padding:14px 24px 10px;border-bottom:1px solid var(--border);background:var(--panel);flex-wrap:wrap}
+  /* App shell (boss 2026-12-20): header + sidebar stand still,
+     only the main content area scrolls. The main scroller reserves
+     its scrollbar track permanently (overflow-y:scroll +
+     scrollbar-gutter:stable) so switching between a scrolling tab
+     and a non-scrolling tab never shifts layout sideways. */
+  html,body{height:100%}
+  body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.45;display:flex;flex-direction:column;overflow:hidden}
+  header{flex:0 0 auto;display:flex;align-items:baseline;gap:16px;padding:14px 24px 10px;border-bottom:1px solid var(--border);background:var(--panel);flex-wrap:wrap}
   .logo{display:none}
   header h1{font-size:17px;font-weight:600;margin:0}
   header .sub{color:var(--muted);font-size:12px}
@@ -19,12 +25,12 @@
   .pill{font-size:12px;color:var(--muted);white-space:nowrap}
   .pill::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#a19f9d;margin-right:6px}
   .pill.ok::before{background:var(--ok)} .pill.bad::before{background:var(--danger)} .pill.warn::before{background:#d9a400}
-  .layout{display:flex;align-items:flex-start;max-width:1180px;margin:0 auto}
-  nav{flex:0 0 196px;padding:16px 8px 16px 16px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0}
+  .layout{flex:1 1 auto;min-height:0;display:flex;align-items:stretch;width:100%;max-width:1180px;margin:0 auto}
+  nav{flex:0 0 196px;padding:16px 8px 16px 16px;display:flex;flex-direction:column;gap:2px;overflow-y:auto;scrollbar-gutter:stable}
   nav button{background:none;border:none;border-left:3px solid transparent;text-align:left;color:var(--text);padding:7px 10px;cursor:pointer;font-size:14px;font-family:inherit}
   nav button:hover{background:#efefec}
   nav button.active{border-left-color:var(--accent);background:#efefec;font-weight:600}
-  main{flex:1;min-width:0;padding:16px 24px 40px}
+  main{flex:1;min-width:0;min-height:0;padding:16px 24px 40px;overflow-y:scroll;scrollbar-gutter:stable}
   section.tab{display:none}
   section.tab.active{display:block}
   h2{margin:4px 0 16px;font-size:17px;font-weight:600}
@@ -65,6 +71,31 @@
   .progress{height:6px;border-radius:3px;background:#e8e8e4;overflow:hidden;margin:10px 0}
   .progress>div{height:100%;background:var(--accent);transition:width .4s}
   .cfd-block{border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:12px 2px;margin:14px 0}
+  /* History master-detail: list scrolls on its own, detail stays
+     pinned beside it; narrow screens get a slide-over panel. */
+  .hist-layout{display:flex;gap:16px;align-items:flex-start}
+  .hist-list{flex:1 1 52%;min-width:0;max-height:calc(100vh - 250px);overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff}
+  .hist-detail{flex:1 1 48%;min-width:0;position:sticky;top:12px;max-height:calc(100vh - 130px);overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff;padding:12px 14px}
+  .hist-detail h3{border-top:none;margin-top:4px;padding-top:0}
+  .hist-list table{table-layout:fixed}
+  .hist-list th:nth-child(1){width:104px}
+  .hist-list th:nth-child(2){width:98px}
+  .hist-list th:nth-child(4){width:72px}
+  .hist-list td{overflow:hidden;text-overflow:ellipsis}
+  .hist-list td.mono{word-break:normal;white-space:nowrap}
+  .hist-list td.summary{white-space:nowrap}
+  .hist-row{cursor:pointer}
+  .hist-row:hover{background:#f3f3f0}
+  .hist-row.selected{background:#e5effa}
+  .hist-pager{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+  .hist-filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+  .hist-filters input[type=text]{flex:2 1 200px;width:auto}
+  .hist-filters select{flex:1 1 130px;width:auto}
+  @media (max-width:900px){
+    .hist-detail{position:fixed;top:0;right:0;bottom:0;width:min(92vw,520px);max-height:none;z-index:40;box-shadow:-2px 0 8px rgba(0,0,0,.18);transform:translateX(105%);transition:transform .18s}
+    .hist-detail.open{transform:none}
+    .hist-list{max-height:calc(100vh - 280px)}
+  }
 </style>
 </head>
 <body>
@@ -166,6 +197,16 @@
     </div>
     <div class="muted small">Gen lại sẽ làm key cũ mất hiệu lực ngay lập tức; Emi phải cập nhật key mới trong két an toàn.</div>
 
+    <h3>File key (link xem file trong chat)</h3>
+    <label>Key chỉ-đọc-file cho endpoint GET /file (che sẵn)</label>
+    <div class="row">
+      <input type="text" id="c-filekey" class="grow mono" readonly>
+      <button class="btn secondary" id="btn-reveal-filekey">Hiện</button>
+      <button class="btn secondary" id="btn-copy-filekey">Copy</button>
+      <button class="btn danger" id="btn-rotate-filekey">Xoay key</button>
+    </div>
+    <div class="muted small">Emi tự lấy key này qua kênh MCP để dựng link xem video/file trong chat — anh không phải nhập. Link không hết hạn; xoay key sẽ làm mọi link cũ chết ngay, key MCP không bị ảnh hưởng. Lộ link chỉ đọc được file trong thư mục được phép, không chạy được lệnh.</div>
+
     <h3>Khởi động cùng máy</h3>
     <label class="switch"><input type="checkbox" id="c-autostart"> Chạy muse-device-agent khi đăng nhập Windows (thu nhỏ xuống khay hệ thống)</label>
     <div class="muted small">Đóng cửa sổ = thu xuống khay, device agent vẫn chạy. Thoát hẳn bằng menu khay hệ thống → Quit.</div>
@@ -186,23 +227,52 @@
       <span class="muted small">JSON hiển thị trên màn hình đã che key; nút copy mới lấy key thật.</span>
     </div>
     <h3>Tools</h3>
-    <div class="muted mono" id="m-tools">system_status · run_command · run_background · get_job_output · list_jobs · kill_job · read_file · write_file · list_dir · glob · grep</div>
+    <div class="muted mono" id="m-tools">system_status · run_command · run_background · get_job_output · list_jobs · kill_job · read_file · write_file · list_dir · glob · grep · upload_begin/chunk/status/complete/abort · file_link · batch_call</div>
   </section>
 
   <!-- History -->
   <section class="tab" id="tab-history">
     <h2>Lịch sử thao tác MCP</h2>
-    <div class="row">
-      <input type="text" id="h-filter" class="grow" placeholder="Lọc theo tool, trạng thái, nội dung…">
+    <div class="hist-filters">
+      <input type="text" id="h-filter" placeholder="Tìm theo tool, lệnh, đường dẫn, output… (tìm phía backend)">
+      <select id="h-status">
+        <option value="">Mọi trạng thái</option>
+        <option value="ok">ok</option>
+        <option value="error">error</option>
+        <option value="denied">denied</option>
+        <option value="paused">paused</option>
+        <option value="auth_failure">auth_failure</option>
+        <option value="approval_timeout">approval_timeout</option>
+      </select>
+      <select id="h-tool">
+        <option value="">Mọi tool</option>
+      </select>
       <button class="btn secondary" id="btn-refresh-history">Làm mới</button>
     </div>
-    <div style="overflow:auto;margin-top:14px">
-    <table>
-      <thead><tr><th>Thời gian</th><th>Tool</th><th>Tham số (đã che secret)</th><th>Thời lượng</th><th>Trạng thái</th></tr></thead>
-      <tbody id="h-body"></tbody>
-    </table>
+    <div class="hist-layout">
+      <div style="flex:1 1 52%;min-width:0">
+        <div class="hist-list">
+          <table>
+            <thead><tr><th>Thời gian</th><th>Tool</th><th>Tóm tắt</th><th>Trạng thái</th></tr></thead>
+            <tbody id="h-body"></tbody>
+          </table>
+        </div>
+        <div class="hist-pager">
+          <button class="btn secondary small" id="h-prev">← Trang trước</button>
+          <span class="muted small" id="h-page-info">—</span>
+          <button class="btn secondary small" id="h-next">Trang sau →</button>
+          <span class="spacer"></span>
+          <label class="small muted" style="margin:0">Mỗi trang
+            <select id="h-pagesize" style="width:auto;display:inline-block;padding:3px 6px">
+              <option>25</option><option selected>50</option><option>100</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="hist-detail" id="h-detail">
+        <div class="muted">Chọn một thao tác ở danh sách để xem chi tiết và output.</div>
+      </div>
     </div>
-    <div id="h-detail"></div>
   </section>
 
   <!-- Jobs -->
@@ -257,20 +327,23 @@ const invoke = (window.__TAURI__ && window.__TAURI__.core) ? window.__TAURI__.co
 const MOCK = !invoke;
 let state = null;
 let revealedKey = null;
+let revealedFileKey = null;
 
 const mockState = {
   version:"0.2.0", device_name:"muse-device-1", port:8765, hostname:"device1.example.com",
   tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
   allowed_roots:["C:\\Users\\ADMIN\\muse-device-agent-workspace","D:\\projects"],
-  approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", paused:false,
+  approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", file_key_masked:"••••••••f9e8", history_total:5, paused:false,
   server_status:"listening on 127.0.0.1:8765",
   tunnel:{state:"running",detail:"cloudflared running",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
   uptime_secs:3725, last_call_time:"2026-12-19 12:41:03 UTC", running_jobs:1,
   history:[
-    {id:"1",time:"2026-12-19 12:41:03 UTC",tool:"run_background",args:{command:"npm run render:full",cwd:"D:\\projects\\seventh-chair"},duration_ms:42,status:"ok",detail:""},
+    {id:"1",time:"2026-12-19 12:41:03 UTC",tool:"run_background",args:{command:"npm run render:full",cwd:"D:\\projects\\seventh-chair"},duration_ms:42,status:"ok",detail:"",output:"{\n  \"job_id\": \"job-1\",\n  \"status\": \"running\",\n  \"pid\": 4212\n}"},
     {id:"2",time:"2026-12-19 12:40:31 UTC",tool:"system_status",args:{},duration_ms:118,status:"ok",detail:""},
-    {id:"3",time:"2026-12-19 12:39:55 UTC",tool:"read_file",args:{path:"D:\\projects\\seventh-chair\\script.md"},duration_ms:9,status:"ok",detail:""},
-    {id:"4",time:"2026-12-19 12:38:10 UTC",tool:"run_command",args:{command:"del /s /q build\\*.tmp"},duration_ms:120000,status:"approval_timeout",detail:"Approval timed out after 120s and was denied (delete/destructive command)"},
+    {id:"3",time:"2026-12-19 12:39:55 UTC",tool:"file_link",args:{path:"render/clip.mp4"},duration_ms:9,status:"ok",detail:"",output:"{\n  \"url\": \"https://device1.example.com/file?path=render/clip.mp4&key=•••\",\n  \"name\": \"clip.mp4\",\n  \"bytes\": 52428800,\n  \"mime\": \"video/mp4\"\n}"},
+    {id:"3b",time:"2026-12-19 12:39:20 UTC",tool:"batch_call",args:{mode:"parallel",calls:[{tool:"write_file",arguments:{path:"a.txt"}},{tool:"write_file",arguments:{path:"b.txt"}}]},duration_ms:31,status:"ok",detail:"",output:"{\n  \"mode\": \"parallel\", \"ok\": 2, \"failed\": 0\n}"},
+    {id:"3c",time:"2026-12-19 12:38:40 UTC",tool:"run_command",args:{command:"ffmpeg -i in.mp4 out.mp4"},duration_ms:8420,status:"ok",detail:"",output:"{\n  \"exit_code\": 0,\n  \"success\": true,\n  \"stdout\": \"\",\n  \"stderr\": \"frame=  720 fps= 48 time=00:00:30.00 speed=2x\"\n}"},
+    {id:"4",time:"2026-12-19 12:38:10 UTC",tool:"run_command",args:{command:"del /s /q build\\*.tmp"},duration_ms:120000,status:"approval_timeout",detail:"Approval timed out after 120s and was denied (delete/destructive command)",output:"Approval timed out after 120s and was denied (delete/destructive command)"},
     {id:"5",time:"2026-12-19 12:37:02 UTC",tool:"auth",args:{},duration_ms:0,status:"auth_failure",detail:"Invalid or missing API key"}
   ],
   jobs:[
@@ -287,6 +360,16 @@ const mockState = {
   data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data"
 };
 
+mockState.history.forEach((h,i)=>{h.ts=1797700863-i*32;});
+// Extra mock rows so pagination is visible in screenshots.
+for(let i=0;i<130;i++){
+  const tools=["read_file","run_command","list_dir","file_link","grep"];
+  const t=tools[i%tools.length];
+  mockState.history.push({id:"mx"+i,ts:1797700000-i*60,time:"2026-12-19 11:"+String(59-Math.floor(i/3)).padStart(2,"0")+":"+String(59-(i%60)).padStart(2,"0")+" UTC",
+    tool:t,args:t==="run_command"?{command:"node qa.js --scene "+i}:{path:"render/scene-"+i+".mp4"},
+    duration_ms:20+i,status:i%17===0?"error":"ok",detail:i%17===0?"File not found":"",output:"mock output "+i});
+}
+mockState.history_total=mockState.history.length;
 const mockParam=new URLSearchParams(location.search).get("mock");
 if(mockParam==="downloading"){
   Object.assign(mockState,{has_token:true,
@@ -324,6 +407,20 @@ async function call(cmd, args){
     if(cmd==="get_autostart") return true;
     if(cmd==="refresh_env"){mockState.diagnostics.env_source="PowerShell profile (pwsh)";mockState.diagnostics.env_harvested_at="2026-12-19 12:45:00 UTC";return "PowerShell profile (pwsh)";}
     if(cmd==="reveal_api_key") return "ma_mockkey_mockkey_mockkey_mockkey_0123456789abcdef";
+    if(cmd==="reveal_file_key") return "mf_mockfilekey_mockfilekey_0123456789abcdef";
+    if(cmd==="regenerate_file_key"){mockState.file_key_masked="••••••••77aa";return mockState.file_key_masked;}
+    if(cmd==="history_page"){
+      const q=(args.query||"").toLowerCase();
+      let rows=[...mockState.history].filter(h=>
+        (!args.status||h.status===args.status)&&(!args.tool||h.tool===args.tool)&&
+        (!q||JSON.stringify(h).toLowerCase().includes(q)));
+      const total=rows.length;
+      const items=rows.slice(args.page*args.pageSize,(args.page+1)*args.pageSize).map(h=>({
+        id:h.id,time:h.time,tool:h.tool,status:h.status,duration_ms:h.duration_ms,
+        summary:(h.args.command||h.args.path||h.detail||JSON.stringify(h.args)).slice(0,120)}));
+      return {total,page:args.page,page_size:args.pageSize,items};
+    }
+    if(cmd==="history_detail") return mockState.history.find(h=>h.id===args.id)||null;
     if(cmd==="test_connection") return {ok:true,steps:[
       {step:"Local server /health",ok:true,detail:'{"ok":true,"service":"muse-device-agent"}'},
       {step:"Local MCP tools/list (auth)",ok:true,detail:"tools/list OK"},
@@ -461,6 +558,7 @@ function render(){
     ? "Đã có token lưu trong "+s.secret_backend+" (không hiển thị lại)."
     : "Chưa có token. Dán Cloudflare Tunnel token ở dưới.";
   if(!revealedKey) document.getElementById("c-apikey").value=s.api_key_masked;
+  if(!revealedFileKey) document.getElementById("c-filekey").value=s.file_key_masked||"";
 
   // MCP params
   const endpoint=s.hostname?`https://${s.hostname}/mcp`:"(đặt hostname trước)";
@@ -499,23 +597,65 @@ function render(){
   document.getElementById("diag-tunnel-log").textContent=(s.tunnel.log_tail||[]).join("\n")||"(chưa có log cloudflared)";
 }
 
-function renderHistory(){
-  const filter=(document.getElementById("h-filter").value||"").toLowerCase();
-  const rows=(state.history||[]).filter(h=>!filter||JSON.stringify(h).toLowerCase().includes(filter));
-  document.getElementById("h-body").innerHTML=rows.map((h,i)=>`
-    <tr class="clickable" data-action="history-detail" data-index="${i}">
-      <td class="small">${esc(h.time)}</td><td class="mono">${esc(h.tool)}</td>
-      <td class="mono small">${esc(JSON.stringify(h.args))}</td>
-      <td>${h.duration_ms} ms</td>
-      <td class="status-${esc(h.status)}"><b>${esc(h.status)}</b></td>
-    </tr>`).join("")||'<tr><td colspan="5" class="muted">Chưa có thao tác nào.</td></tr>';
-  window._historyRows=rows;
+// History: backend pagination (light rows), detail lazy by id.
+let histPage=0, histTotal=0, histSelectedId=null, histDetail=null;
+const HIST_TOOLS=["system_status","run_command","run_background","get_job_output","list_jobs","kill_job","read_file","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","file_link","file_get","batch_call","auth"];
+async function loadHistory(){
+  const pageSize=parseInt(document.getElementById("h-pagesize").value,10)||50;
+  let res;
+  try{
+    res=await call("history_page",{page:histPage,pageSize,
+      query:document.getElementById("h-filter").value||"",
+      status:document.getElementById("h-status").value||"",
+      tool:document.getElementById("h-tool").value||""});
+  }catch(e){toast("Lỗi tải lịch sử: "+e);return;}
+  histTotal=res.total;
+  const pages=Math.max(1,Math.ceil(histTotal/pageSize));
+  if(histPage>=pages){histPage=pages-1;}
+  document.getElementById("h-body").innerHTML=res.items.map(h=>`
+    <tr class="hist-row${h.id===histSelectedId?" selected":""}" data-action="history-detail" data-id="${esc(h.id)}">
+      <td class="small" style="white-space:nowrap" title="${esc(h.time)}">${esc(h.time.slice(5,19))}</td>
+      <td class="mono">${esc(h.tool)}</td>
+      <td class="mono small summary" title="${esc(h.summary)}">${esc(h.summary)}</td>
+      <td class="status-${esc(h.status)}"><b>${esc(h.status)}</b><div class="muted small">${h.duration_ms} ms</div></td>
+    </tr>`).join("")||'<tr><td colspan="4" class="muted">Không có thao tác nào khớp.</td></tr>';
+  document.getElementById("h-page-info").textContent=
+    `Trang ${histPage+1}/${pages} · ${histTotal} mục`;
+  document.getElementById("h-prev").disabled=histPage<=0;
+  document.getElementById("h-next").disabled=histPage>=pages-1;
 }
-function showHistoryDetail(i){
-  const h=window._historyRows[i]; if(!h) return;
-  document.getElementById("h-detail").innerHTML=
-    `<h3>Chi tiết</h3><pre class="mono">${esc(JSON.stringify(h,null,2))}</pre>`;
+async function showHistoryDetail(id){
+  histSelectedId=id;
+  document.querySelectorAll(".hist-row").forEach(r=>
+    r.classList.toggle("selected",r.dataset.id===id));
+  const box=document.getElementById("h-detail");
+  box.classList.add("open");
+  box.innerHTML='<div class="muted">Đang tải chi tiết…</div>';
+  let h=null;
+  try{h=await call("history_detail",{id});}catch(e){toast("Lỗi: "+e);}
+  if(!h){box.innerHTML='<div class="muted">Không tìm thấy mục này (có thể đã bị đẩy khỏi bộ nhớ lịch sử).</div>';return;}
+  histDetail=h;
+  const endTime=h.time;
+  box.innerHTML=`
+    <div class="row"><h3 style="flex:1">Chi tiết thao tác</h3>
+      <button class="btn secondary small" data-action="history-copy-output">Copy output</button>
+      <button class="btn secondary small" data-action="history-copy-detail">Copy chi tiết</button>
+      <button class="btn secondary small" data-action="history-close">Đóng</button>
+    </div>
+    <div class="grid">
+      <div class="card"><div class="label">Tool</div><div class="value mono">${esc(h.tool)}</div></div>
+      <div class="card"><div class="label">Trạng thái</div><div class="value status-${esc(h.status)}">${esc(h.status)}</div></div>
+      <div class="card"><div class="label">Bắt đầu</div><div class="value">${esc(new Date((h.ts*1000)-h.duration_ms).toISOString().replace("T"," ").slice(0,19))} UTC</div></div>
+      <div class="card"><div class="label">Kết thúc</div><div class="value">${esc(endTime)}</div></div>
+      <div class="card"><div class="label">Thời lượng</div><div class="value">${h.duration_ms} ms</div></div>
+    </div>
+    <h3>Tham số đầu vào (đã che secret)</h3>
+    <pre class="mono">${esc(JSON.stringify(h.args,null,2))}</pre>
+    ${h.detail?`<h3>Lỗi / ghi chú</h3><pre class="mono">${esc(h.detail)}</pre>`:""}
+    <h3>Output</h3>
+    <pre class="mono">${esc(h.output||"(mục cũ chưa lưu output)")}</pre>`;
 }
+function renderHistory(){ /* rows load via loadHistory(); kept for render() hook */ }
 
 function renderJobs(){
   document.getElementById("j-body").innerHTML=(state.jobs||[]).map(j=>`
@@ -554,7 +694,10 @@ document.addEventListener("click",e=>{
   if(d.action==="download-cloudflared") downloadCloudflared(d.force==="true");
   else if(d.action==="resolve-approval") resolveApproval(d.id,d.approve==="true");
   else if(d.action==="bind-ip"){document.getElementById("c-bind").value=d.ip;updateBindWarning();}
-  else if(d.action==="history-detail") showHistoryDetail(Number(d.index));
+  else if(d.action==="history-detail") showHistoryDetail(d.id);
+  else if(d.action==="history-close") document.getElementById("h-detail").classList.remove("open");
+  else if(d.action==="history-copy-output") copyText(histDetail?(histDetail.output||""):"","output");
+  else if(d.action==="history-copy-detail") copyText(histDetail?JSON.stringify(histDetail,null,2):"","chi tiết");
   else if(d.action==="job-log") showJobLog(d.id);
   else if(d.action==="kill-job") killJob(d.id);
 });
@@ -587,7 +730,10 @@ function activateTab(name){
   document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("active",b.dataset.tab===name));
   document.querySelectorAll("section.tab").forEach(sec=>sec.classList.toggle("active",sec.id==="tab-"+name));
 }
-document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>activateTab(b.dataset.tab));
+document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{
+  activateTab(b.dataset.tab);
+  if(b.dataset.tab==="history") loadHistory();
+});
 const tabParam=new URLSearchParams(location.search).get("tab");
 if(tabParam) activateTab(tabParam);
 
@@ -647,6 +793,20 @@ document.getElementById("btn-regen-key").onclick=async()=>{
   try{await call("regenerate_api_key");revealedKey=null;toast("Đã gen key mới");refresh();}
   catch(e){toast("Lỗi: "+e);}
 };
+document.getElementById("btn-reveal-filekey").onclick=async()=>{
+  if(revealedFileKey){revealedFileKey=null;document.getElementById("btn-reveal-filekey").textContent="Hiện";refresh();return;}
+  revealedFileKey=await call("reveal_file_key");
+  document.getElementById("c-filekey").value=revealedFileKey;
+  document.getElementById("btn-reveal-filekey").textContent="Ẩn";
+};
+document.getElementById("btn-copy-filekey").onclick=async()=>{
+  copyText(revealedFileKey||await call("reveal_file_key"),"file key");
+};
+document.getElementById("btn-rotate-filekey").onclick=async()=>{
+  if(!confirm("Xoay file key? Mọi link xem file cũ trong chat sẽ chết NGAY. Key MCP không bị ảnh hưởng."))return;
+  try{await call("regenerate_file_key");revealedFileKey=null;toast("Đã xoay file key — link cũ đã chết");refresh();}
+  catch(e){toast("Lỗi: "+e);}
+};
 document.getElementById("c-autostart").onchange=async(e)=>{
   try{await call("set_autostart",{enabled:e.target.checked});toast(e.target.checked?"Đã bật autostart":"Đã tắt autostart");}
   catch(err){toast("Lỗi autostart: "+err);e.target.checked=!e.target.checked;}
@@ -662,8 +822,19 @@ document.getElementById("btn-copy-json").onclick=async()=>{
   const endpoint=state.hostname?`https://${state.hostname}/mcp`:"";
   copyText(JSON.stringify({mcpServers:{[state.device_name]:{url:endpoint,transport:"streamable-http",headers:{Authorization:"Bearer "+key}}}},null,2),"JSON MCP");
 };
-document.getElementById("h-filter").oninput=renderHistory;
-document.getElementById("btn-refresh-history").onclick=refresh;
+let histSearchTimer=null;
+document.getElementById("h-filter").oninput=()=>{
+  clearTimeout(histSearchTimer);
+  histSearchTimer=setTimeout(()=>{histPage=0;loadHistory();},300);
+};
+document.getElementById("h-status").onchange=()=>{histPage=0;loadHistory();};
+document.getElementById("h-tool").onchange=()=>{histPage=0;loadHistory();};
+document.getElementById("h-pagesize").onchange=()=>{histPage=0;loadHistory();};
+document.getElementById("h-prev").onclick=()=>{if(histPage>0){histPage--;loadHistory();}};
+document.getElementById("h-next").onclick=()=>{histPage++;loadHistory();};
+document.getElementById("btn-refresh-history").onclick=()=>{loadHistory();refresh();};
+document.getElementById("h-tool").innerHTML='<option value="">Mọi tool</option>'+
+  HIST_TOOLS.map(t=>`<option value="${t}">${t}</option>`).join("");
 document.getElementById("btn-save-permissions").onclick=async()=>{
   try{
     await call("save_permissions",{
@@ -686,6 +857,16 @@ document.getElementById("btn-copy-diag").onclick=()=>{
 
 (async()=>{
   await refresh();
+  await loadHistory();
+  const histParam=new URLSearchParams(location.search).get("hist");
+  if(histParam==="detail") showHistoryDetail("3");
+  if(histParam==="error") showHistoryDetail("4");
+  if(histParam==="page2"){histPage=1;await loadHistory();}
+  if(histParam==="filter"){
+    document.getElementById("h-filter").value="render";
+    document.getElementById("h-status").value="error";
+    await loadHistory();
+  }
   try{document.getElementById("c-autostart").checked=!!await call("get_autostart");}catch(e){}
   if(!MOCK) setInterval(refresh,3000);
 })();

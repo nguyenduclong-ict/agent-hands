@@ -22,7 +22,9 @@ pub fn tool_definitions() -> serde_json::Value {
         {"name":"get_job_output","description":"Get job status and log output from a byte offset","inputSchema":obj(serde_json::json!({"job_id":{"type":"string"},"offset":{"type":"integer"}}), serde_json::json!(["job_id"]))},
         {"name":"list_jobs","description":"List background jobs (newest first)","inputSchema":obj(serde_json::json!({}), serde_json::json!([]))},
         {"name":"kill_job","description":"Kill a running background job (whole process tree)","inputSchema":obj(serde_json::json!({"job_id":{"type":"string"}}), serde_json::json!(["job_id"]))},
-        {"name":"read_file","description":"Read a text file inside allowed roots (256KB cap)","inputSchema":obj(serde_json::json!({"path":{"type":"string"}}), serde_json::json!(["path"]))},
+        {"name":"read_file","description":"Read a text file inside allowed roots (256KB cap). Optional offset (1-based line) + limit (lines) to read a slice; returns sha256, total_lines, line_ending.","inputSchema":obj(serde_json::json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}}), serde_json::json!(["path"]))},
+        {"name":"edit_file","description":"Edit ONE file by exact string replacement (Claude Code mechanism): old_string must occur exactly once unless replace_all=true. Optional expected_sha256 (from read_file) refuses stale edits; dry_run returns the diff without writing. Returns diff + edit_id for undo_edit. Edit many files via repeated calls or batch_call.","inputSchema":obj(serde_json::json!({"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"expected_sha256":{"type":"string"},"dry_run":{"type":"boolean"}}), serde_json::json!(["path","old_string","new_string"]))},
+        {"name":"undo_edit","description":"Restore the snapshot taken before an edit_file call (by edit_id). Refuses if the file changed again after that edit.","inputSchema":obj(serde_json::json!({"edit_id":{"type":"string"}}), serde_json::json!(["edit_id"]))},
         {"name":"write_file","description":"Write a text file inside allowed roots (5MB cap)","inputSchema":obj(serde_json::json!({"path":{"type":"string"},"content":{"type":"string"}}), serde_json::json!(["path","content"]))},
         {"name":"list_dir","description":"List a directory inside allowed roots","inputSchema":obj(serde_json::json!({"path":{"type":"string"}}), serde_json::json!([]))},
         {"name":"glob","description":"Find files matching a glob pattern (relative to allowed roots)","inputSchema":obj(serde_json::json!({"pattern":{"type":"string"}}), serde_json::json!(["pattern"]))},
@@ -32,6 +34,8 @@ pub fn tool_definitions() -> serde_json::Value {
         {"name":"upload_status","description":"Upload progress: state, received/missing chunks and bytes.","inputSchema":obj(serde_json::json!({"upload_id":{"type":"string"}}), serde_json::json!(["upload_id"]))},
         {"name":"upload_complete","description":"Verify whole-file SHA-256 and atomically move the upload into place. Idempotent once completed.","inputSchema":obj(serde_json::json!({"upload_id":{"type":"string"}}), serde_json::json!(["upload_id"]))},
         {"name":"upload_abort","description":"Abort an upload and delete its temp file.","inputSchema":obj(serde_json::json!({"upload_id":{"type":"string"}}), serde_json::json!(["upload_id"]))},
+        {"name":"batch_call","description":"Call several tools in one request (max 20, no nested batch). mode: sequential (default) or parallel; stop_on_error stops a sequential batch at the first failure. Each item passes the same allowed-roots guard and permission classifier as a solo call; sensitive items share one approval for the whole batch. Returns per-item ok/result or error.","inputSchema":obj(serde_json::json!({"calls":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool"]}},"mode":{"type":"string","enum":["sequential","parallel"]},"stop_on_error":{"type":"boolean"}}), serde_json::json!(["calls"]))},
+        {"name":"file_link","description":"Get a chat-playable streaming link (GET /file, HTTP Range) for a file inside allowed roots. The URL carries the separate read-only file key, never the MCP API key; links do not expire and die when the file key is rotated in the UI.","inputSchema":obj(serde_json::json!({"path":{"type":"string"}}), serde_json::json!(["path"]))},
     ])
 }
 
@@ -165,7 +169,16 @@ async fn mcp_post(
             let duration_ms = started.elapsed().as_millis() as u64;
             match result {
                 Ok(value) => {
-                    device.record_history(&name, history_args.clone(), duration_ms, "ok", "");
+                    let output =
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                    device.record_history_output(
+                        &name,
+                        history_args.clone(),
+                        duration_ms,
+                        "ok",
+                        "",
+                        &output,
+                    );
                     Json(serde_json::json!({
                         "jsonrpc":"2.0","id":id,
                         "result":{
@@ -186,7 +199,7 @@ async fn mcp_post(
                     } else {
                         "error"
                     };
-                    device.record_history(&name, history_args, duration_ms, status, &e);
+                    device.record_history_output(&name, history_args, duration_ms, status, &e, &e);
                     Json(serde_json::json!({
                         "jsonrpc":"2.0","id":id,
                         "result":{
@@ -209,6 +222,19 @@ async fn mcp_post(
 /// History must never store upload payloads: replace base64 chunk
 /// data with its length before recording.
 fn sanitize_history_args(name: &str, args: &serde_json::Value) -> serde_json::Value {
+    if name == "edit_file" {
+        // Keep a short diff-sized trace, not whole old/new payloads.
+        let mut clean = args.clone();
+        if let Some(obj) = clean.as_object_mut() {
+            for key in ["old_string", "new_string"] {
+                if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+                    let short: String = v.chars().take(500).collect();
+                    obj.insert(key.into(), serde_json::Value::String(short));
+                }
+            }
+        }
+        return clean;
+    }
     if name != "upload_chunk" {
         return args.clone();
     }
@@ -225,9 +251,125 @@ fn sanitize_history_args(name: &str, args: &serde_json::Value) -> serde_json::Va
     clean
 }
 
+#[derive(serde::Deserialize)]
+struct FileQuery {
+    path: Option<String>,
+    key: Option<String>,
+}
+
+/// GET /file?path=<relative to allowed root>&key=<file key>
+/// Read-only streaming for chat playback, same server/port/hostname
+/// as MCP. Supports HTTP Range so video can seek. Wrong key is a
+/// plain 401 with no detail; directories are never listed.
+async fn file_get(
+    State(device): State<Arc<DeviceAgent>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FileQuery>,
+) -> impl IntoResponse {
+    use axum::http::header;
+    let started = Instant::now();
+    let fail = |status: StatusCode, msg: &'static str| (status, msg).into_response();
+    if !host_allowed(&device, &headers) {
+        return fail(StatusCode::FORBIDDEN, "Host header not allowed");
+    }
+    if device.paused.load(std::sync::atomic::Ordering::SeqCst) {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Paused");
+    }
+    if !device.check_file_key(q.key.as_deref()) {
+        device.record_history(
+            "file_get",
+            serde_json::json!({"path": q.path.clone().unwrap_or_default()}),
+            started.elapsed().as_millis() as u64,
+            "auth_failure",
+            "Invalid or missing file key",
+        );
+        return fail(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let Some(rel) = q.path.filter(|p| !p.trim().is_empty()) else {
+        return fail(StatusCode::BAD_REQUEST, "Missing path");
+    };
+    let cfg = device.config();
+    let resolved = match crate::guard::resolve_in_roots(&cfg.allowed_roots, &rel) {
+        Ok(p) => p,
+        Err(_) => return fail(StatusCode::NOT_FOUND, "Not found"),
+    };
+    let meta = match std::fs::metadata(&resolved) {
+        Ok(m) if m.is_file() => m,
+        _ => return fail(StatusCode::NOT_FOUND, "Not found"),
+    };
+    let len = meta.len();
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let range = match crate::filestream::parse_range(range_header, len) {
+        Ok(r) => r,
+        Err(()) => {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{len}"))],
+                "Range not satisfiable",
+            )
+                .into_response()
+        }
+    };
+    let (start, end) = range.unwrap_or((0, len.saturating_sub(1)));
+    let count = if len == 0 { 0 } else { end - start + 1 };
+    let mut file = match tokio::fs::File::open(&resolved).await {
+        Ok(f) => f,
+        Err(_) => return fail(StatusCode::NOT_FOUND, "Not found"),
+    };
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "Seek failed");
+    }
+    let stream = tokio_util::io::ReaderStream::new(file.take(count));
+    let name = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let mime = crate::filestream::mime_for(&resolved);
+    let status = if range.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    device.record_history_output(
+        "file_get",
+        serde_json::json!({"path": rel}),
+        started.elapsed().as_millis() as u64,
+        "ok",
+        "",
+        &format!(
+            "{} {} {} bytes{}",
+            status.as_u16(),
+            mime,
+            count,
+            if range.is_some() {
+                format!(" (range {start}-{end}/{len})")
+            } else {
+                String::new()
+            }
+        ),
+    );
+    let mut resp = axum::response::Response::new(axum::body::Body::from_stream(stream));
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, mime.parse().unwrap());
+    h.insert(header::CONTENT_LENGTH, count.into());
+    h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    if let Ok(v) = crate::filestream::content_disposition(&name).parse() {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if range.is_some() {
+        if let Ok(v) = format!("bytes {start}-{end}/{len}").parse() {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+    }
+    resp
+}
+
 pub fn router(device: Arc<DeviceAgent>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/file", get(file_get))
         .route("/mcp", post(mcp_post).get(mcp_get))
         // A max-size 2 MiB chunk is ~2.8 MB of base64 plus JSON
         // overhead; axum's 2 MB default would reject it.
