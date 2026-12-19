@@ -270,7 +270,7 @@ impl DeviceAgent {
         let project = crate::config::Project {
             id: crate::projects::unique_id(&crate::projects::slugify(&name), &cfg.projects),
             name,
-            path: canon.to_string_lossy().into_owned(),
+            path: crate::projects::display_path(&canon.to_string_lossy()),
             trusted: false,
             trusted_config_hash: None,
             added_at: crate::util::fmt_ts(crate::util::now_unix()),

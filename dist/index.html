@@ -16,7 +16,7 @@
      scrollbar-gutter:stable) so switching between a scrolling tab
      and a non-scrolling tab never shifts layout sideways. */
   html,body{height:100%}
-  body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.45;display:flex;flex-direction:column;overflow:hidden}
+  body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);font-size:13px;font-weight:400;line-height:1.5;-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;overflow:hidden}
   header{flex:0 0 auto;display:flex;align-items:baseline;gap:16px;padding:14px 24px 10px;border-bottom:1px solid var(--border);background:var(--panel);flex-wrap:wrap}
   .logo{display:none}
   header h1{font-size:17px;font-weight:600;margin:0}
@@ -27,25 +27,26 @@
   .pill.ok::before{background:var(--ok)} .pill.bad::before{background:var(--danger)} .pill.warn::before{background:#d9a400}
   .layout{flex:1 1 auto;min-height:0;display:flex;align-items:stretch;width:100%;max-width:1180px;margin:0 auto}
   nav{flex:0 0 196px;padding:16px 8px 16px 16px;display:flex;flex-direction:column;gap:2px;overflow-y:auto;scrollbar-gutter:stable}
-  nav button{background:none;border:none;border-left:3px solid transparent;text-align:left;color:var(--text);padding:7px 10px;cursor:pointer;font-size:14px;font-family:inherit}
+  nav button{background:none;border:none;border-left:3px solid transparent;text-align:left;color:var(--text);padding:6px 10px;cursor:pointer;font-size:13px;font-weight:400;font-family:inherit}
   nav button:hover{background:#efefec}
   nav button.active{border-left-color:var(--accent);background:#efefec;font-weight:600}
-  main{flex:1;min-width:0;min-height:0;padding:16px 24px;overflow-y:auto;scrollbar-gutter:stable}
+  main{flex:1;min-width:0;min-height:0;padding:20px 28px;overflow-y:auto;scrollbar-gutter:stable}
+  section.tab{max-width:880px}
   section.tab{display:none}
   section.tab.active{display:block}
-  h2{margin:4px 0 16px;font-size:17px;font-weight:600}
-  h3{margin:26px 0 8px;font-size:14px;font-weight:600;border-top:1px solid var(--border);padding-top:16px}
+  h2{margin:0 0 18px;font-size:16px;font-weight:600}
+  h3{margin:28px 0 6px;font-size:13px;font-weight:600;border-top:1px solid var(--border);padding-top:18px}
   .grid{display:block;border-top:1px solid var(--border)}
   .card{display:flex;align-items:baseline;gap:16px;padding:9px 2px;border-bottom:1px solid var(--border);flex-wrap:wrap}
   .card .label{flex:0 0 210px;color:var(--muted)}
-  .card .value{font-weight:600;word-break:break-word}
+  .card .value{font-weight:400;word-break:break-word}
   .card .hint{color:var(--muted);font-size:12px}
-  label{display:block;color:var(--text);margin:14px 0 5px}
-  input[type=text],input[type=number],input[type=password],textarea,select{width:100%;padding:7px 9px;border-radius:4px;border:1px solid var(--input-border);background:#fff;color:var(--text);font-size:14px;font-family:inherit}
+  label{display:block;color:var(--text);font-weight:600;margin:0 0 6px}
+  input[type=text],input[type=number],input[type=password],textarea,select{width:100%;padding:6px 9px;border-radius:4px;border:1px solid var(--input-border);background:#fff;color:var(--text);font-size:13px;font-weight:400;font-family:inherit}
   textarea{font-family:Consolas,monospace;min-height:84px}
   .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
   .row>*{flex:0 0 auto} .row .grow{flex:1 1 220px}
-  button.btn{background:var(--accent);color:#fff;border:1px solid var(--accent);padding:7px 16px;border-radius:4px;font-weight:600;cursor:pointer;font-family:inherit;font-size:14px}
+  button.btn{background:var(--accent);color:#fff;border:1px solid var(--accent);padding:6px 14px;border-radius:4px;font-weight:600;cursor:pointer;font-family:inherit;font-size:13px;white-space:nowrap}
   button.btn:hover{background:#0d5fa6}
   button.btn.secondary{background:#fff;color:var(--text);border:1px solid var(--input-border);font-weight:400}
   button.btn.secondary:hover{background:#efefec}
@@ -56,8 +57,8 @@
   .mono{font-family:Consolas,monospace;word-break:break-all}
   pre{background:#fbfbfa;border:1px solid var(--border);border-radius:4px;padding:12px;overflow:auto;max-height:340px;white-space:pre-wrap;word-break:break-word}
   table{width:100%;border-collapse:collapse;background:#fff}
-  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
-  th{color:var(--muted);font-weight:600;font-size:13px}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:middle;font-weight:400}
+  th{color:var(--muted);font-weight:600;font-size:12px}
   tr.clickable{cursor:pointer} tr.clickable:hover{background:#f3f3f0}
   .status-ok{color:var(--ok)} .status-error,.status-denied,.status-auth_failure{color:var(--danger)}
   .status-paused,.status-approval_timeout{color:var(--warn)}
@@ -117,6 +118,23 @@
     .hist-detail{position:fixed;top:0;right:0;bottom:0;width:min(92vw,520px);min-width:0;z-index:40;box-shadow:-2px 0 8px rgba(0,0,0,.18);transform:translateX(105%);transition:transform .18s}
     .hist-detail.open{transform:none}
   }
+  /* Settings page: form controls keep natural width, project table
+     columns fixed, actions inline right. */
+  .settings .desc{color:var(--muted);max-width:720px;margin:0 0 12px}
+  .settings select{width:420px;max-width:100%}
+  .settings .mode-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .settings table.projects{border:1px solid var(--border);table-layout:fixed}
+  .settings table.projects th:nth-child(1){width:44%}
+  .settings table.projects th:nth-child(2){width:20%}
+  .settings table.projects th:nth-child(3){width:18%}
+  .settings table.projects th:nth-child(4){width:18%}
+  .settings .proj-name{font-weight:600}
+  .settings .proj-path{color:var(--muted);font-size:12px;word-break:break-all;margin-top:1px}
+  .settings td.actions{text-align:right;white-space:nowrap}
+  .settings td.actions .switch{display:inline-flex;margin:0 10px 0 0;vertical-align:middle}
+  .settings .add-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) auto;gap:10px;align-items:start}
+  .settings .roots{color:var(--muted);font-size:12px;margin-top:12px}
+  @media (max-width:760px){.settings .add-grid{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
 <body>
@@ -336,32 +354,34 @@
   <!-- Settings: permission mode + project management.
        Project folders replace the old allowed-roots textarea: adding
        a project grants access to that folder, removing it revokes. -->
-  <section class="tab" id="tab-settings">
+  <section class="tab settings" id="tab-settings">
     <h2>Cài đặt</h2>
     <div id="p-approvals"></div>
     <label>Chế độ quyền</label>
-    <select id="p-mode">
-      <option value="read-only">Read-only — chỉ đọc</option>
-      <option value="normal">Normal — lệnh nguy hiểm cần duyệt</option>
-      <option value="full">Full — cho phép tất cả</option>
-    </select>
-    <div class="row" style="margin-top:12px"><button class="btn" id="btn-save-permissions">Lưu chế độ quyền</button></div>
+    <div class="mode-row">
+      <select id="p-mode">
+        <option value="read-only">Read-only — chỉ đọc</option>
+        <option value="normal">Normal — lệnh nguy hiểm cần duyệt</option>
+        <option value="full">Full — cho phép tất cả</option>
+      </select>
+      <button class="btn" id="btn-save-permissions">Lưu</button>
+    </div>
 
     <h3>Project</h3>
-    <div class="muted small" style="margin-bottom:10px">Emi làm việc theo project: chọn project rồi chạy lệnh và đọc/ghi file trong thư mục đó. Thêm project là cấp quyền vào thư mục của nó; xóa project là thu quyền. Chỉ project được đánh dấu tin cậy mới được chạy MCP server khai trong <span class="mono">.agents/mcp.json</span> của nó. Thư mục hệ thống và credential luôn bị chặn.</div>
-    <table>
+    <p class="desc">Emi làm việc theo project: chọn project rồi chạy lệnh và đọc/ghi file trong thư mục đó. Thêm project là cấp quyền vào thư mục của nó; xóa project là thu quyền. Chỉ project được đánh dấu tin cậy mới được chạy MCP server khai trong <span class="mono">.agents/mcp.json</span> của nó. Thư mục hệ thống và credential luôn bị chặn.</p>
+    <table class="projects">
       <thead><tr><th>Project</th><th>Trạng thái</th><th>MCP server</th><th></th></tr></thead>
       <tbody id="p-projects"></tbody>
     </table>
-    <label>Thêm project — đường dẫn thư mục trên máy này</label>
-    <div class="row">
-      <input type="text" id="p-project-path" class="grow" placeholder="C:\Users\Administrator\Desktop\Code\video-tools" spellcheck="false">
-      <input type="text" id="p-project-name" placeholder="Tên (để trống thì lấy tên thư mục)" spellcheck="false" style="flex:1 1 200px">
+    <label style="margin-top:18px">Thêm project</label>
+    <div class="add-grid">
+      <input type="text" id="p-project-path" placeholder="Đường dẫn thư mục, ví dụ C:\Users\Administrator\Desktop\Code\video-tools" spellcheck="false">
+      <input type="text" id="p-project-name" placeholder="Tên (để trống thì lấy tên thư mục)" spellcheck="false">
       <button class="btn" id="btn-add-project">Thêm project</button>
     </div>
-    <div class="muted small" id="p-roots-list" style="margin-top:14px"></div>
+    <div class="roots" id="p-roots-list"></div>
     <h3>MCP server toàn cục</h3>
-    <div class="muted small" style="margin-bottom:8px">Khai trong <span class="mono">~/.agents/mcp.json</span>, dùng cho mọi project. Project khai trùng tên server thì bản của project thắng.</div>
+    <p class="desc">Khai trong <span class="mono">~/.agents/mcp.json</span>, dùng cho mọi project. Project khai trùng tên server thì bản của project thắng.</p>
     <div id="p-global-mcp"></div>
   </section>
 
@@ -391,7 +411,7 @@ let revealedKey = null;
 let revealedFileKey = null;
 
 const mockState = {
-  version:"0.3.1", device_name:"muse-device-1", port:8765, hostname:"device1.example.com",
+  version:"0.4.1", device_name:"muse-device-1", port:8765, hostname:"device1.example.com",
   tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
   allowed_roots:["C:\\Users\\ADMIN\\muse-device-agent-workspace","C:\\Users\\Administrator\\Desktop\\Code"],
   projects:[
@@ -618,9 +638,10 @@ function renderProjects(s){
       ? '<label class="switch" style="margin:0"><input type="checkbox" data-action="project-trust" data-id="'+esc(p.id)+'"'+(p.trusted?' checked':'')+'> Tin cậy</label>'
         +' <button class="btn danger small" data-action="project-remove" data-id="'+esc(p.id)+'">Xóa</button>'
       : '<button class="btn secondary small" data-action="project-register" data-path="'+esc(p.path)+'">Đăng ký</button>';
-    return '<tr><td><b>'+esc(p.name)+'</b><div class="mono small muted">'+esc(p.path)+'</div></td>'
+    const shownPath=String(p.path||"").replace(/^\\\\\?\\/,"");
+    return '<tr><td><div class="proj-name">'+esc(p.name)+'</div><div class="proj-path">'+esc(shownPath)+'</div></td>'
       +'<td>'+(badges.join(" · ")||'<span class="muted">—</span>')+'</td>'
-      +'<td>'+mcp+'</td><td style="white-space:nowrap">'+actions+'</td></tr>';
+      +'<td>'+mcp+'</td><td class="actions">'+actions+'</td></tr>';
   }).join("");
   document.getElementById("p-projects").innerHTML=rows
     ||'<tr><td colspan="4" class="muted">Chưa có project nào. Thêm thư mục project ở dưới.</td></tr>';

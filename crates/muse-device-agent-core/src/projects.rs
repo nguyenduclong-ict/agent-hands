@@ -92,12 +92,18 @@ fn has_marker(dir: &Path) -> bool {
         || dir.join(".agents").is_dir()
 }
 
+/// Windows canonicalize() returns verbatim paths (\\?\C:\...). Strip
+/// the prefix for storage/display; the plain path is equivalent.
+pub fn display_path(path: &str) -> String {
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+}
+
 pub fn project_value(project: &Project, registered: bool) -> serde_json::Value {
     let path = Path::new(&project.path);
     serde_json::json!({
         "id": project.id,
         "name": project.name,
-        "path": project.path,
+        "path": display_path(&project.path),
         "registered": registered,
         "trusted": registered && project.trusted,
         "exists": path.is_dir(),
