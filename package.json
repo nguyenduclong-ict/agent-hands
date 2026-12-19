@@ -1,0 +1,15 @@
+{
+  "description": "Vanilla frontend in dist/ \u2014 no build step. Scripts are conveniences only.",
+  "name": "muse-agent",
+  "private": true,
+  "scripts": {
+    "check-app": "cargo check -p muse-agent",
+    "check-core": "cargo check -p muse-agent-core",
+    "test-core": "cargo test -p muse-agent-core",
+    "tauri": "tauri"
+  },
+  "version": "0.1.0",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

@@ -1,0 +1,115 @@
+name: Release
+
+# CD only (boss standing rule: NO CI on push/PR to save time; local
+# tests are recorded instead). This workflow runs on version tags
+# and manual dispatch: a check+test gate, then the Windows NSIS
+# installer build + GitHub Release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-test:
+    name: Check + test (ubuntu)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Tauri Linux deps
+        run: >
+          sudo apt-get update &&
+          sudo apt-get install -y
+          libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
+          librsvg2-dev patchelf
+      - name: Cargo test (core)
+        run: cargo test -p muse-agent-core
+      - name: Cargo check (workspace)
+        run: cargo check --workspace --all-targets
+
+  build-windows:
+    name: Build Windows (.exe / NSIS) + Release
+    needs: check-test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Assert tag version matches tauri.conf.json
+        id: version
+        shell: pwsh
+        run: |
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $version = $conf.version
+          "version=$version" >> $env:GITHUB_OUTPUT
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            if ($tag -ne "v$version") {
+              Write-Error "Tag $tag does not match tauri.conf.json version $version (expected v$version). Bump the version in src-tauri/tauri.conf.json, Cargo.toml files and package.json, then re-tag."
+              exit 1
+            }
+          }
+          Write-Host "Release version: $version"
+      - name: Build Tauri app + publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
+          releaseName: "muse-agent ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}"
+          releaseBody: |
+            ## muse-agent
+
+            Resident MCP agent for Emi's GPU VM / separate machine: a Rust + Tauri
+            desktop app exposing a local MCP server (Streamable HTTP, Bearer
+            API-key auth) through a Cloudflare Tunnel, so Emi can run commands,
+            background render jobs and file tools inside allowed folders —
+            with permission modes, approvals and a full operations history.
+
+            ### Tunnel model — one agent per machine, shared tunnel via gateway
+            - Exactly **one machine is the gateway**: it runs cloudflared with
+              the tunnel token and binds `127.0.0.1`.
+            - Every other machine uses **Behind shared tunnel**: it never runs
+              cloudflared, binds its LAN IP, and the gateway tunnel's ingress
+              routes its hostname to that IP:port. Never run the same token
+              on multiple machines (Cloudflare load-balances replicas to the
+              wrong machine).
+
+            ### cloudflared auto-download
+            Gateway mode only. On first tunnel start the app downloads the
+            pinned official cloudflared 2026.12.2 from
+            github.com/cloudflare/cloudflared, verifies its SHA-256 against
+            the official release digest before installing/running, shows
+            progress/errors/retry in the UI, and stores it in
+            `%LOCALAPPDATA%\muse-agent\bin\`. No manual install needed.
+
+            ### First run
+            1. Install the `.exe` below and launch muse-agent.
+            2. Tab **Kết nối**: set agent name, port, public hostname, tunnel
+               mode. Gateway: paste the Cloudflare Tunnel token. Behind
+               shared tunnel: bind the LAN IP, set Windows Firewall to allow
+               only the gateway IP.
+            3. Add each agent's Public Hostname ingress in Cloudflare exactly
+               as the copyable line in tab **Kết nối** shows.
+            4. Confirm permission mode + allowed roots, enable autostart.
+            5. Dashboard → **Test kết nối**, then hand Emi the endpoint + API
+               key via the secure vault.
+
+            > Honest note: this build is compile/test-verified on Linux and
+            > the cloudflared download path is real-download-verified there,
+            > but the app has **not yet been runtime-tested on Windows**.
+            > First Windows run is the real test — report anything odd.
+          releaseDraft: false
+          prerelease: false
+          args: --target x86_64-pc-windows-msvc

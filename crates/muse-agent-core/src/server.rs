@@ -1,0 +1,234 @@
+//! MCP Streamable-HTTP server bound to 127.0.0.1 only.
+//! POST /mcp JSON-RPC (initialize, ping, tools/list, tools/call),
+//! GET /health. Bearer auth, Host validation, no CORS.
+
+use crate::agent::{Agent, VERSION};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Json},
+    routing::{get, post},
+    Router,
+};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub fn tool_definitions() -> serde_json::Value {
+    let obj = |props: serde_json::Value, required: serde_json::Value| serde_json::json!({"type":"object","properties":props,"required":required});
+    serde_json::json!([
+        {"name":"system_status","description":"Machine status: OS, CPU, RAM, disk, GPU, uptime, running jobs, permission mode","inputSchema":obj(serde_json::json!({}), serde_json::json!([]))},
+        {"name":"run_command","description":"Run a short shell command inside allowed roots. Timeout + output cap. Use run_background for long work.","inputSchema":obj(serde_json::json!({"command":{"type":"string"},"cwd":{"type":"string"},"timeout_secs":{"type":"integer"}}), serde_json::json!(["command"]))},
+        {"name":"run_background","description":"Start a long command as a background job; returns job_id immediately","inputSchema":obj(serde_json::json!({"command":{"type":"string"},"cwd":{"type":"string"},"idempotency_key":{"type":"string"}}), serde_json::json!(["command"]))},
+        {"name":"get_job_output","description":"Get job status and log output from a byte offset","inputSchema":obj(serde_json::json!({"job_id":{"type":"string"},"offset":{"type":"integer"}}), serde_json::json!(["job_id"]))},
+        {"name":"list_jobs","description":"List background jobs (newest first)","inputSchema":obj(serde_json::json!({}), serde_json::json!([]))},
+        {"name":"kill_job","description":"Kill a running background job (whole process tree)","inputSchema":obj(serde_json::json!({"job_id":{"type":"string"}}), serde_json::json!(["job_id"]))},
+        {"name":"read_file","description":"Read a text file inside allowed roots (256KB cap)","inputSchema":obj(serde_json::json!({"path":{"type":"string"}}), serde_json::json!(["path"]))},
+        {"name":"write_file","description":"Write a text file inside allowed roots (5MB cap)","inputSchema":obj(serde_json::json!({"path":{"type":"string"},"content":{"type":"string"}}), serde_json::json!(["path","content"]))},
+        {"name":"list_dir","description":"List a directory inside allowed roots","inputSchema":obj(serde_json::json!({"path":{"type":"string"}}), serde_json::json!([]))},
+        {"name":"glob","description":"Find files matching a glob pattern (relative to allowed roots)","inputSchema":obj(serde_json::json!({"pattern":{"type":"string"}}), serde_json::json!(["pattern"]))},
+        {"name":"grep","description":"Search text (substring or regex) in files inside allowed roots","inputSchema":obj(serde_json::json!({"query":{"type":"string"},"path":{"type":"string"},"regex":{"type":"boolean"}}), serde_json::json!(["query"]))},
+    ])
+}
+
+fn host_allowed(agent: &Agent, headers: &HeaderMap) -> bool {
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let host_only = host.split(':').next().unwrap_or("");
+    if host_only == "127.0.0.1" || host_only == "localhost" {
+        return true;
+    }
+    let configured = agent.config().hostname.to_lowercase();
+    !configured.is_empty() && host_only == configured
+}
+
+async fn health(State(agent): State<Arc<Agent>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "muse-agent",
+        "version": VERSION,
+        "paused": agent.paused.load(std::sync::atomic::Ordering::SeqCst),
+    }))
+}
+
+async fn mcp_get() -> impl IntoResponse {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(
+            serde_json::json!({"error":"SSE stream not offered; use POST /mcp (Streamable HTTP)"}),
+        ),
+    )
+}
+
+async fn mcp_post(
+    State(agent): State<Arc<Agent>>,
+    headers: HeaderMap,
+    body: String,
+) -> impl IntoResponse {
+    if !host_allowed(&agent, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"Host header not allowed"})),
+        )
+            .into_response();
+    }
+    let presented = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        });
+    if let Err(code) = agent.check_auth(presented) {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED);
+        return (
+            status,
+            Json(serde_json::json!({"error": if code == 429 {"Too many auth failures; locked for 60s"} else {"Invalid or missing API key"}})),
+        )
+            .into_response();
+    }
+
+    let req: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Json(serde_json::json!({
+                "jsonrpc":"2.0","id":null,
+                "error":{"code":-32700,"message":format!("Parse error: {e}")}
+            }))
+            .into_response()
+        }
+    };
+    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+    match method {
+        "initialize" => Json(serde_json::json!({
+            "jsonrpc":"2.0","id":id,
+            "result":{
+                "protocolVersion":"2024-11-05",
+                "capabilities":{"tools":{}},
+                "serverInfo":{"name":"muse-agent","version":VERSION}
+            }
+        }))
+        .into_response(),
+        "notifications/initialized" | "notifications/cancelled" => {
+            StatusCode::ACCEPTED.into_response()
+        }
+        "ping" => Json(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})).into_response(),
+        "tools/list" => Json(serde_json::json!({
+            "jsonrpc":"2.0","id":id,"result":{"tools":tool_definitions()}
+        }))
+        .into_response(),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or_default();
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let started = Instant::now();
+            let result = agent.call_tool(&name, &args).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            match result {
+                Ok(value) => {
+                    agent.record_history(&name, args, duration_ms, "ok", "");
+                    Json(serde_json::json!({
+                        "jsonrpc":"2.0","id":id,
+                        "result":{
+                            "content":[{"type":"text","text":value.to_string()}],
+                            "structuredContent":value,
+                            "isError":false
+                        }
+                    }))
+                    .into_response()
+                }
+                Err(e) => {
+                    let status = if e.contains("PAUSED") {
+                        "paused"
+                    } else if e.contains("timed out") && e.contains("Approval") {
+                        "approval_timeout"
+                    } else if e.contains("Denied") || e.contains("Read-only") {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    agent.record_history(&name, args, duration_ms, status, &e);
+                    Json(serde_json::json!({
+                        "jsonrpc":"2.0","id":id,
+                        "result":{
+                            "content":[{"type":"text","text":e}],
+                            "isError":true
+                        }
+                    }))
+                    .into_response()
+                }
+            }
+        }
+        other => Json(serde_json::json!({
+            "jsonrpc":"2.0","id":id,
+            "error":{"code":-32601,"message":format!("Method not found: {other}")}
+        }))
+        .into_response(),
+    }
+}
+
+pub fn router(agent: Arc<Agent>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/mcp", post(mcp_post).get(mcp_get))
+        .with_state(agent)
+}
+
+/// Bind 127.0.0.1:<port> and serve in a background task.
+/// Returns once bound (or records the bind error in server_status).
+pub fn start(agent: Arc<Agent>) {
+    let cfg = agent.config();
+    let port = cfg.port;
+    let bind = cfg.bind_address.clone();
+    tokio::spawn(async move {
+        let ip: std::net::IpAddr = bind.parse().unwrap_or_else(|_| [127, 0, 0, 1].into());
+        let addr = std::net::SocketAddr::new(ip, port);
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                agent.set_server_status(format!("listening on {bind}:{port}"));
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                agent.set_server_shutdown(tx);
+                let app = router(agent.clone());
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = rx.await;
+                    })
+                    .await;
+                agent.set_server_status("stopped".into());
+            }
+            Err(e) => {
+                agent.set_server_status(format!("bind {bind}:{port} failed: {e}"));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn auth_and_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::new(dir.path().to_path_buf());
+        let key = agent.reveal_api_key();
+        assert!(agent.check_auth(Some(&key)).is_ok());
+        assert_eq!(agent.check_auth(Some("wrong")), Err(401));
+        assert_eq!(agent.check_auth(None), Err(401));
+        for _ in 0..12 {
+            let _ = agent.check_auth(Some("wrong"));
+        }
+        assert_eq!(agent.check_auth(Some(&key)), Err(429));
+    }
+}

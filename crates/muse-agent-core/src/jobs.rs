@@ -1,0 +1,362 @@
+//! Background jobs. Persistence: append-only `jobs.jsonl` (last record per
+//! id wins) + one log file per job under `logs/`. Chosen over rusqlite to
+//! keep the build lean; see README.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: String,
+    pub command: String,
+    pub cwd: String,
+    /// running | done | failed | killed | interrupted
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub started_at: i64,
+    pub started_time: String,
+    pub finished_at: Option<i64>,
+    #[serde(default)]
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
+pub struct JobManager {
+    data_dir: PathBuf,
+    records: Mutex<HashMap<String, JobRecord>>,
+    order: Mutex<Vec<String>>,
+    children: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Child>>>>,
+}
+
+pub fn shell_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    }
+}
+
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        // Jobs are spawned in their own process group; negative pid = group.
+        libc::kill(-(pid as i32), libc::SIGKILL);
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output();
+    }
+}
+
+impl JobManager {
+    pub fn load(data_dir: &std::path::Path) -> Arc<Self> {
+        let file = data_dir.join("jobs.jsonl");
+        let mut records: HashMap<String, JobRecord> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        if let Ok(content) = std::fs::read_to_string(&file) {
+            for line in content.lines() {
+                if let Ok(mut rec) = serde_json::from_str::<JobRecord>(line) {
+                    if !records.contains_key(&rec.id) {
+                        order.push(rec.id.clone());
+                    }
+                    // A job still "running" at load time died with the app.
+                    if rec.status == "running" {
+                        rec.status = "interrupted".into();
+                        rec.finished_at = Some(crate::util::now_unix());
+                    }
+                    records.insert(rec.id.clone(), rec);
+                }
+            }
+        }
+        let mgr = Arc::new(JobManager {
+            data_dir: data_dir.to_path_buf(),
+            records: Mutex::new(records),
+            order: Mutex::new(order),
+            children: Mutex::new(HashMap::new()),
+        });
+        // Persist interrupted markings.
+        let interrupted: Vec<JobRecord> = mgr
+            .records
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.status == "interrupted")
+            .cloned()
+            .collect();
+        for rec in interrupted {
+            mgr.append_record(&rec);
+        }
+        mgr
+    }
+
+    fn append_record(&self, rec: &JobRecord) {
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        if let Ok(line) = serde_json::to_string(rec) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.data_dir.join("jobs.jsonl"))
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    fn log_path(&self, id: &str) -> PathBuf {
+        self.data_dir.join("logs").join(format!("{id}.log"))
+    }
+
+    pub fn list(&self) -> Vec<JobRecord> {
+        let records = self.records.lock().unwrap();
+        let order = self.order.lock().unwrap();
+        order
+            .iter()
+            .rev()
+            .filter_map(|id| records.get(id).cloned())
+            .collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<JobRecord> {
+        self.records.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.records
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.status == "running")
+            .count()
+    }
+
+    pub fn output(&self, id: &str, offset: u64) -> Result<serde_json::Value, String> {
+        let rec = self
+            .get(id)
+            .ok_or_else(|| format!("Unknown job_id: {id}"))?;
+        let content = std::fs::read(self.log_path(id)).unwrap_or_default();
+        let total = content.len() as u64;
+        let start = (offset.min(total)) as usize;
+        let slice = &content[start..];
+        let (text, truncated) =
+            crate::util::truncate_output(String::from_utf8_lossy(slice).into_owned(), 64 * 1024);
+        Ok(serde_json::json!({
+            "job_id": rec.id,
+            "status": rec.status,
+            "exit_code": rec.exit_code,
+            "output": text,
+            "offset": offset,
+            "next_offset": total,
+            "total_bytes": total,
+            "truncated": truncated,
+        }))
+    }
+
+    pub async fn spawn(
+        self: &Arc<Self>,
+        command: &str,
+        cwd: &std::path::Path,
+        idempotency_key: &str,
+    ) -> Result<JobRecord, String> {
+        if !idempotency_key.is_empty() {
+            let existing = self
+                .records
+                .lock()
+                .unwrap()
+                .values()
+                .find(|r| r.idempotency_key == idempotency_key)
+                .cloned();
+            if let Some(rec) = existing {
+                return Ok(rec);
+            }
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut cmd = shell_command(command);
+        cmd.current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start command: {e}"))?;
+        let pid = child.id();
+
+        let rec = JobRecord {
+            id: id.clone(),
+            command: crate::util::redact_string(command),
+            cwd: cwd.to_string_lossy().into_owned(),
+            status: "running".into(),
+            exit_code: None,
+            started_at: crate::util::now_unix(),
+            started_time: crate::util::fmt_ts(crate::util::now_unix()),
+            finished_at: None,
+            idempotency_key: idempotency_key.to_string(),
+            pid,
+        };
+        self.append_record(&rec);
+        self.records.lock().unwrap().insert(id.clone(), rec.clone());
+        self.order.lock().unwrap().push(id.clone());
+
+        let log_path = self.log_path(&id);
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&log_path, "");
+
+        if let Some(stdout) = child.stdout.take() {
+            spawn_log_pump(stdout, log_path.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_log_pump(stderr, log_path.clone());
+        }
+
+        let child = Arc::new(tokio::sync::Mutex::new(child));
+        self.children
+            .lock()
+            .unwrap()
+            .insert(id.clone(), child.clone());
+
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let status = {
+                let mut guard = child.lock().await;
+                guard.wait().await
+            };
+            mgr.children.lock().unwrap().remove(&id);
+            let mut records = mgr.records.lock().unwrap();
+            if let Some(rec) = records.get_mut(&id) {
+                if rec.status == "running" {
+                    match status {
+                        Ok(s) if s.success() => {
+                            rec.status = "done".into();
+                            rec.exit_code = s.code();
+                        }
+                        Ok(s) => {
+                            rec.status = "failed".into();
+                            rec.exit_code = s.code();
+                        }
+                        Err(_) => {
+                            rec.status = "failed".into();
+                        }
+                    }
+                    rec.finished_at = Some(crate::util::now_unix());
+                    let snapshot = rec.clone();
+                    drop(records);
+                    mgr.append_record(&snapshot);
+                }
+            }
+        });
+
+        Ok(rec)
+    }
+
+    pub fn kill(&self, id: &str) -> Result<JobRecord, String> {
+        let mut records = self.records.lock().unwrap();
+        let rec = records
+            .get_mut(id)
+            .ok_or_else(|| format!("Unknown job_id: {id}"))?;
+        if rec.status != "running" {
+            return Ok(rec.clone());
+        }
+        if let Some(pid) = rec.pid {
+            kill_process_tree(pid);
+        }
+        rec.status = "killed".into();
+        rec.finished_at = Some(crate::util::now_unix());
+        let snapshot = rec.clone();
+        drop(records);
+        self.append_record(&snapshot);
+        Ok(snapshot)
+    }
+}
+
+fn spawn_log_pump<R>(reader: R, log_path: PathBuf)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn job_lifecycle_and_idempotency() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = JobManager::load(dir.path());
+        let rec = mgr
+            .spawn("echo hello-job", dir.path(), "key-1")
+            .await
+            .unwrap();
+        let dup = mgr
+            .spawn("echo hello-job", dir.path(), "key-1")
+            .await
+            .unwrap();
+        assert_eq!(rec.id, dup.id);
+        for _ in 0..50 {
+            if mgr.get(&rec.id).unwrap().status == "done" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let done = mgr.get(&rec.id).unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(done.exit_code, Some(0));
+        let out = mgr.output(&rec.id, 0).unwrap();
+        assert!(out["output"].as_str().unwrap().contains("hello-job"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_marking_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = JobRecord {
+            id: "job-x".into(),
+            command: "sleep 100".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            status: "running".into(),
+            exit_code: None,
+            started_at: 0,
+            started_time: String::new(),
+            finished_at: None,
+            idempotency_key: String::new(),
+            pid: None,
+        };
+        std::fs::write(
+            dir.path().join("jobs.jsonl"),
+            serde_json::to_string(&rec).unwrap() + "\n",
+        )
+        .unwrap();
+        let mgr = JobManager::load(dir.path());
+        assert_eq!(mgr.get("job-x").unwrap().status, "interrupted");
+    }
+}

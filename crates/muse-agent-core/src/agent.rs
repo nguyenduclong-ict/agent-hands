@@ -1,0 +1,881 @@
+use crate::classifier::{classify_command, classify_path_write, Verdict};
+use crate::config::{Config, PermissionMode, TunnelMode};
+use crate::history::{History, HistoryEntry};
+use crate::jobs::JobManager;
+use crate::secrets::{SecretStore, Secrets};
+use crate::cloudflared::CloudflaredManager;
+use crate::tunnel::TunnelSupervisor;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+use tokio::sync::oneshot;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const OUTPUT_CAP: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingApproval {
+    pub id: String,
+    pub tool: String,
+    pub summary: String,
+    pub reason: String,
+    pub requested_time: String,
+    pub timeout_secs: u64,
+}
+
+struct ApprovalSlot {
+    info: PendingApproval,
+    tx: oneshot::Sender<bool>,
+}
+
+pub struct Agent {
+    pub data_dir: PathBuf,
+    config: RwLock<Config>,
+    secrets: Mutex<Secrets>,
+    secret_store: SecretStore,
+    pub paused: AtomicBool,
+    started: Instant,
+    pub history: History,
+    pub jobs: Arc<JobManager>,
+    pub tunnel: Arc<TunnelSupervisor>,
+    pub cloudflared: Arc<CloudflaredManager>,
+    approvals: Mutex<HashMap<String, ApprovalSlot>>,
+    auth_failures: Mutex<Vec<Instant>>,
+    auth_locked_until: Mutex<Option<Instant>>,
+    server_status: Mutex<String>,
+    server_shutdown: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl Agent {
+    pub fn new(data_dir: PathBuf) -> Arc<Self> {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let config = Config::load(&data_dir.join("config.json"));
+        for root in &config.allowed_roots {
+            let _ = std::fs::create_dir_all(root);
+        }
+        let secret_store = SecretStore::new(&data_dir);
+        let mut secrets = secret_store.load();
+        if secrets.api_key.is_empty() {
+            secrets.api_key = crate::util::generate_api_key();
+            let _ = secret_store.save(&secrets);
+        }
+        Arc::new(Agent {
+            history: History::load(&data_dir),
+            jobs: JobManager::load(&data_dir),
+            tunnel: TunnelSupervisor::new(),
+            cloudflared: CloudflaredManager::new(&data_dir),
+            data_dir,
+            config: RwLock::new(config),
+            secrets: Mutex::new(secrets),
+            secret_store,
+            paused: AtomicBool::new(false),
+            started: Instant::now(),
+            approvals: Mutex::new(HashMap::new()),
+            auth_failures: Mutex::new(Vec::new()),
+            auth_locked_until: Mutex::new(None),
+            server_status: Mutex::new("stopped".into()),
+            server_shutdown: Mutex::new(None),
+        })
+    }
+
+    pub fn config(&self) -> Config {
+        self.config.read().unwrap().clone()
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    pub fn api_key_masked(&self) -> String {
+        crate::util::mask_secret(&self.secrets.lock().unwrap().api_key)
+    }
+
+    pub fn reveal_api_key(&self) -> String {
+        self.secrets.lock().unwrap().api_key.clone()
+    }
+
+    pub fn has_token(&self) -> bool {
+        !self.secrets.lock().unwrap().cloudflare_token.is_empty()
+    }
+
+    pub fn regenerate_api_key(&self) -> Result<String, String> {
+        let mut secrets = self.secrets.lock().unwrap();
+        secrets.api_key = crate::util::generate_api_key();
+        self.secret_store
+            .save(&secrets)
+            .map_err(|e| e.to_string())?;
+        Ok(crate::util::mask_secret(&secrets.api_key))
+    }
+
+    pub fn set_token(&self, token: &str) -> Result<(), String> {
+        let mut secrets = self.secrets.lock().unwrap();
+        secrets.cloudflare_token = token.trim().to_string();
+        self.secret_store.save(&secrets).map_err(|e| e.to_string())
+    }
+
+    pub fn delete_token(&self) -> Result<(), String> {
+        self.set_token("")?;
+        self.tunnel.stop();
+        Ok(())
+    }
+
+    /// Save connection settings; restarts MCP server if the port changed and
+    /// re-applies tunnel supervision.
+    pub async fn save_connection(
+        self: &Arc<Self>,
+        agent_name: String,
+        port: u16,
+        hostname: String,
+        tunnel_mode: TunnelMode,
+        bind_address: String,
+    ) -> Result<(), String> {
+        let old = self.config();
+        {
+            let mut cfg = self.config.write().unwrap();
+            cfg.agent_name = agent_name;
+            cfg.port = port;
+            cfg.hostname = hostname.trim().to_string();
+            cfg.tunnel_mode = tunnel_mode;
+            cfg.bind_address = bind_address.trim().to_string();
+            cfg.validate()?;
+            cfg.save(&self.data_dir.join("config.json"))
+                .map_err(|e| e.to_string())?;
+        }
+        if port != old.port || bind_address.trim() != old.bind_address {
+            self.restart_server().await;
+        }
+        self.apply_tunnel();
+        Ok(())
+    }
+
+    pub fn save_permissions(
+        &self,
+        mode: PermissionMode,
+        allowed_roots: Vec<String>,
+    ) -> Result<(), String> {
+        let mut cfg = self.config.write().unwrap();
+        cfg.permission_mode = mode;
+        cfg.allowed_roots = allowed_roots
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        cfg.validate()?;
+        for root in &cfg.allowed_roots {
+            let _ = std::fs::create_dir_all(root);
+        }
+        cfg.save(&self.data_dir.join("config.json"))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn apply_tunnel(self: &Arc<Self>) {
+        // Only the gateway machine runs cloudflared. Behind-shared-tunnel
+        // agents never download or run it (same token on multiple
+        // machines = replicas load-balanced to the wrong machine).
+        if self.config().tunnel_mode != TunnelMode::Gateway {
+            self.tunnel.stop();
+            return;
+        }
+        let token = self.secrets.lock().unwrap().cloudflare_token.clone();
+        if token.trim().is_empty() {
+            self.tunnel.stop();
+            self.tunnel.set_state(
+                "no-token",
+                "Chưa có Cloudflare token — dán token ở tab Kết nối (máy gateway).".into(),
+            );
+            return;
+        }
+        if let Some(binary) = self.cloudflared.locate_trusted() {
+            self.tunnel.start(token, binary);
+            return;
+        }
+        // No runnable cloudflared: auto-download the pinned,
+        // SHA-256-verified official binary, then start the tunnel.
+        if crate::cloudflared::current_asset().is_none() {
+            self.tunnel.stop();
+            self.tunnel.set_state(
+                "not-installed",
+                format!(
+                    "Không có binary cloudflared chính thức cho {}/{} — cài thủ công và đưa vào PATH.",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            );
+            return;
+        }
+        if self.cloudflared.is_downloading() {
+            self.tunnel.set_state(
+                "downloading",
+                "Đang tải cloudflared chính thức…".into(),
+            );
+            return;
+        }
+        self.spawn_cloudflared_download(false);
+    }
+
+    /// Manual download / re-download / retry from the UI.
+    /// Gateway-only; behind-shared-tunnel is refused plainly and
+    /// never downloads. Returns immediately; UI polls state.
+    pub fn download_cloudflared(self: &Arc<Self>, force: bool) -> Result<(), String> {
+        if self.config().tunnel_mode != TunnelMode::Gateway {
+            return Err(
+                "Máy Behind shared tunnel không tải và không chạy cloudflared — chỉ máy gateway mới cần."
+                    .into(),
+            );
+        }
+        if crate::cloudflared::current_asset().is_none() {
+            return Err(format!(
+                "Không có binary cloudflared chính thức cho {}/{} — cài thủ công và đưa vào PATH.",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
+        }
+        if self.cloudflared.is_downloading() {
+            return Err("Đang tải cloudflared rồi — chờ tải xong.".into());
+        }
+        self.spawn_cloudflared_download(force);
+        Ok(())
+    }
+
+    fn spawn_cloudflared_download(self: &Arc<Self>, force: bool) {
+        if let Err(e) = self.cloudflared.try_begin_download() {
+            self.tunnel.set_state("downloading", e);
+            return;
+        }
+        // A forced re-download replaces the binary file; stop the
+        // tunnel first so Windows does not lock the running exe.
+        if force {
+            self.tunnel.stop();
+        }
+        self.tunnel.set_state(
+            "downloading",
+            format!(
+                "Đang tải cloudflared {} chính thức (~40 MB, kiểm tra SHA-256)…",
+                crate::cloudflared::CLOUDFLARED_VERSION
+            ),
+        );
+        let agent = self.clone();
+        tokio::spawn(async move {
+            let manager = agent.cloudflared.clone();
+            let result = tokio::task::spawn_blocking(move || manager.download_blocking()).await;
+            match result {
+                Ok(Ok(_path)) => {
+                    // Binary verified + installed: (re)start tunnel
+                    // if still gateway with a token.
+                    agent.apply_tunnel();
+                }
+                Ok(Err(e)) => {
+                    agent.tunnel.set_state(
+                        "error",
+                        format!(
+                            "Tải cloudflared thất bại: {e} — bấm Thử tải lại ở Dashboard/Chẩn đoán."
+                        ),
+                    );
+                }
+                Err(e) => {
+                    agent.tunnel.set_state(
+                        "error",
+                        format!("Tải cloudflared bị lỗi nội bộ: {e}"),
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn ingress_line(&self) -> String {
+        let cfg = self.config();
+        let host = if cfg.hostname.is_empty() {
+            "<public-hostname>".to_string()
+        } else {
+            cfg.hostname.clone()
+        };
+        let ip = if cfg.bind_address != "127.0.0.1" && cfg.bind_address != "0.0.0.0" {
+            cfg.bind_address.clone()
+        } else {
+            crate::diagnostics::lan_ips()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "<lan-ip>".into())
+        };
+        format!("{host} -> http://{ip}:{}", cfg.port)
+    }
+
+    pub fn stop_tunnel(&self) -> Result<(), String> {
+        {
+            let mut cfg = self.config.write().unwrap();
+            cfg.tunnel_mode = TunnelMode::BehindSharedTunnel;
+            cfg.save(&self.data_dir.join("config.json"))
+                .map_err(|e| e.to_string())?;
+        }
+        self.tunnel.stop();
+        Ok(())
+    }
+
+    pub fn set_server_status(&self, status: String) {
+        *self.server_status.lock().unwrap() = status;
+    }
+    pub fn server_status(&self) -> String {
+        self.server_status.lock().unwrap().clone()
+    }
+    pub fn set_server_shutdown(&self, tx: oneshot::Sender<()>) {
+        *self.server_shutdown.lock().unwrap() = Some(tx);
+    }
+    pub async fn restart_server(self: &Arc<Self>) {
+        let tx = self.server_shutdown.lock().unwrap().take();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        crate::server::start(self.clone());
+    }
+
+    // ---- auth -----------------------------------------------------------
+    /// Returns Ok(()) on success; Err(status_code) on failure/lockout.
+    pub fn check_auth(&self, presented: Option<&str>) -> Result<(), u16> {
+        if let Some(until) = *self.auth_locked_until.lock().unwrap() {
+            if Instant::now() < until {
+                return Err(429);
+            }
+            *self.auth_locked_until.lock().unwrap() = None;
+        }
+        let expected = self.secrets.lock().unwrap().api_key.clone();
+        let ok = presented
+            .map(|p| crate::util::constant_time_eq(p.as_bytes(), expected.as_bytes()))
+            .unwrap_or(false);
+        if ok {
+            self.auth_failures.lock().unwrap().clear();
+            Ok(())
+        } else {
+            let mut failures = self.auth_failures.lock().unwrap();
+            let now = Instant::now();
+            failures.retain(|t| now.duration_since(*t).as_secs() < 60);
+            failures.push(now);
+            if failures.len() >= 10 {
+                *self.auth_locked_until.lock().unwrap() =
+                    Some(now + std::time::Duration::from_secs(60));
+                failures.clear();
+            }
+            self.record_history(
+                "auth",
+                serde_json::json!({}),
+                0,
+                "auth_failure",
+                "Invalid or missing API key",
+            );
+            Err(401)
+        }
+    }
+
+    pub fn record_history(
+        &self,
+        tool: &str,
+        args: serde_json::Value,
+        duration_ms: u64,
+        status: &str,
+        detail: &str,
+    ) {
+        self.history.record(HistoryEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            ts: crate::util::now_unix(),
+            time: crate::util::fmt_ts(crate::util::now_unix()),
+            tool: tool.to_string(),
+            args,
+            duration_ms,
+            status: status.to_string(),
+            detail: detail.to_string(),
+        });
+    }
+
+    // ---- approvals --------------------------------------------------------
+    pub fn pending_approvals(&self) -> Vec<PendingApproval> {
+        self.approvals
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| s.info.clone())
+            .collect()
+    }
+
+    pub fn resolve_approval(&self, id: &str, approve: bool) -> Result<(), String> {
+        let slot = self
+            .approvals
+            .lock()
+            .unwrap()
+            .remove(id)
+            .ok_or_else(|| "Approval not found (may have timed out)".to_string())?;
+        let _ = slot.tx.send(approve);
+        Ok(())
+    }
+
+    async fn request_approval(
+        &self,
+        tool: &str,
+        summary: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let timeout = self.config().approval_timeout_secs;
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel::<bool>();
+        self.approvals.lock().unwrap().insert(
+            id.clone(),
+            ApprovalSlot {
+                info: PendingApproval {
+                    id: id.clone(),
+                    tool: tool.to_string(),
+                    summary: crate::util::redact_string(summary),
+                    reason: reason.to_string(),
+                    requested_time: crate::util::fmt_ts(crate::util::now_unix()),
+                    timeout_secs: timeout,
+                },
+                tx,
+            },
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout), rx).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(format!("Denied by user in muse-agent UI ({reason})")),
+            _ => {
+                self.approvals.lock().unwrap().remove(&id);
+                Err(format!(
+                    "Approval timed out after {timeout}s and was denied ({reason})"
+                ))
+            }
+        }
+    }
+
+    // ---- permission gate --------------------------------------------------
+    async fn gate(
+        &self,
+        tool: &str,
+        summary: &str,
+        verdict: Verdict,
+        is_write_or_command: bool,
+    ) -> Result<(), String> {
+        match self.config().permission_mode {
+            PermissionMode::ReadOnly => {
+                if is_write_or_command {
+                    Err("Permission mode is Read-only: writes and commands are blocked".into())
+                } else {
+                    Ok(())
+                }
+            }
+            PermissionMode::Full => Ok(()),
+            PermissionMode::Normal => match verdict {
+                Verdict::Allow => Ok(()),
+                Verdict::NeedsApproval(reason) => {
+                    self.request_approval(tool, summary, &reason).await
+                }
+            },
+        }
+    }
+
+    // ---- tools ------------------------------------------------------------
+    pub async fn call_tool(
+        self: &Arc<Self>,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        if self.paused.load(Ordering::SeqCst) {
+            return Err("muse-agent is PAUSED (kill switch). Resume it in the UI/tray.".into());
+        }
+        let cfg = self.config();
+        let roots = &cfg.allowed_roots;
+        let get_str = |key: &str| -> Result<String, String> {
+            args.get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("Missing string argument: {key}"))
+        };
+
+        match name {
+            "system_status" => {
+                let diag = crate::diagnostics::collect(&self.data_dir, &self.cloudflared);
+                Ok(serde_json::json!({
+                    "agent_name": cfg.agent_name,
+                    "version": VERSION,
+                    "os": diag.os, "arch": diag.arch, "cpu_cores": diag.cpu_cores,
+                    "ram_total_mb": diag.ram_total_mb, "ram_available_mb": diag.ram_available_mb,
+                    "disk_free_mb": diag.disk_free_mb, "gpu": diag.gpu,
+                    "uptime_secs": self.uptime_secs(),
+                    "paused": self.paused.load(Ordering::SeqCst),
+                    "permission_mode": cfg.permission_mode.as_str(),
+                    "running_jobs": self.jobs.running_count(),
+                    "allowed_roots": cfg.allowed_roots,
+                }))
+            }
+            "read_file" => {
+                let path = crate::guard::resolve_in_roots(roots, &get_str("path")?)?;
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let (content, truncated) = crate::util::truncate_output(
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                    256 * 1024,
+                );
+                Ok(
+                    serde_json::json!({"path": path.to_string_lossy(), "content": content, "truncated": truncated, "bytes": bytes.len()}),
+                )
+            }
+            "list_dir" => {
+                let path = crate::guard::resolve_in_roots(
+                    roots,
+                    args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+                )?;
+                let mut entries = Vec::new();
+                for entry in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let meta = entry.metadata().ok();
+                    entries.push(serde_json::json!({
+                        "name": entry.file_name().to_string_lossy(),
+                        "is_dir": meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                        "bytes": meta.map(|m| m.len()).unwrap_or(0),
+                    }));
+                    if entries.len() >= 1000 {
+                        break;
+                    }
+                }
+                entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                Ok(serde_json::json!({"path": path.to_string_lossy(), "entries": entries}))
+            }
+            "glob" => {
+                let pattern = get_str("pattern")?;
+                let pat = glob::Pattern::new(&pattern)
+                    .map_err(|e| format!("Invalid glob pattern: {e}"))?;
+                let mut matches = Vec::new();
+                for root in roots {
+                    let root_path = crate::guard::resolve_in_roots(roots, root)?;
+                    for entry in walkdir::WalkDir::new(&root_path)
+                        .max_depth(12)
+                        .into_iter()
+                        .filter_map(|e| e.ok())
+                    {
+                        if let Ok(rel) = entry.path().strip_prefix(&root_path) {
+                            if pat.matches(&rel.to_string_lossy().replace('\\', "/")) {
+                                matches.push(entry.path().to_string_lossy().into_owned());
+                                if matches.len() >= 500 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(serde_json::json!({"pattern": pattern, "matches": matches}))
+            }
+            "grep" => {
+                let query = get_str("query")?;
+                let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+                let re = if use_regex {
+                    Some(regex::Regex::new(&query).map_err(|e| format!("Invalid regex: {e}"))?)
+                } else {
+                    None
+                };
+                let sub = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".")
+                    .to_string();
+                let base = crate::guard::resolve_in_roots(roots, &sub)?;
+                let mut matches = Vec::new();
+                'outer: for entry in walkdir::WalkDir::new(&base)
+                    .max_depth(12)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    if entry.metadata().map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
+                        continue;
+                    }
+                    if crate::guard::is_blocked_path(entry.path()) {
+                        continue;
+                    }
+                    if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                        for (i, line) in content.lines().enumerate() {
+                            let hit = match &re {
+                                Some(re) => re.is_match(line),
+                                None => line.contains(&query),
+                            };
+                            if hit {
+                                matches.push(serde_json::json!({
+                                    "path": entry.path().to_string_lossy(),
+                                    "line": i + 1,
+                                    "text": crate::util::redact_string(line.trim()),
+                                }));
+                                if matches.len() >= 200 {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(serde_json::json!({"query": query, "matches": matches}))
+            }
+            "write_file" => {
+                let path = crate::guard::resolve_in_roots(roots, &get_str("path")?)?;
+                let content = get_str("content")?;
+                if content.len() > 5 * 1024 * 1024 {
+                    return Err("write_file content exceeds 5 MB cap".into());
+                }
+                self.gate(
+                    name,
+                    &format!("write_file {}", path.display()),
+                    classify_path_write(&path),
+                    true,
+                )
+                .await?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&path, &content).map_err(|e| e.to_string())?;
+                Ok(serde_json::json!({"path": path.to_string_lossy(), "bytes": content.len()}))
+            }
+            "run_command" => {
+                let command = get_str("command")?;
+                let cwd = self.resolve_cwd(roots, args)?;
+                self.gate(name, &command, classify_command(&command), true)
+                    .await?;
+                let timeout_secs = args
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(60)
+                    .clamp(1, 600);
+                self.run_command(&command, &cwd, timeout_secs).await
+            }
+            "run_background" => {
+                let command = get_str("command")?;
+                let cwd = self.resolve_cwd(roots, args)?;
+                self.gate(name, &command, classify_command(&command), true)
+                    .await?;
+                let idem = args
+                    .get("idempotency_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let rec = self.jobs.spawn(&command, &cwd, &idem).await?;
+                Ok(serde_json::json!({"job_id": rec.id, "status": rec.status, "pid": rec.pid}))
+            }
+            "get_job_output" => {
+                let id = get_str("job_id")?;
+                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                self.jobs.output(&id, offset)
+            }
+            "list_jobs" => Ok(serde_json::json!({"jobs": self.jobs.list()})),
+            "kill_job" => {
+                let id = get_str("job_id")?;
+                self.gate(name, &format!("kill_job {id}"), Verdict::Allow, true)
+                    .await?;
+                let rec = self.jobs.kill(&id)?;
+                Ok(serde_json::json!({"job_id": rec.id, "status": rec.status}))
+            }
+            other => Err(format!("Unknown tool: {other}")),
+        }
+    }
+
+    fn resolve_cwd(&self, roots: &[String], args: &serde_json::Value) -> Result<PathBuf, String> {
+        match args.get("cwd").and_then(|v| v.as_str()) {
+            Some(cwd) if !cwd.trim().is_empty() => crate::guard::resolve_in_roots(roots, cwd),
+            _ => crate::guard::resolve_in_roots(roots, &roots[0]),
+        }
+    }
+
+    async fn run_command(
+        &self,
+        command: &str,
+        cwd: &std::path::Path,
+        timeout_secs: u64,
+    ) -> Result<serde_json::Value, String> {
+        let mut cmd = crate::jobs::shell_command(command);
+        cmd.current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let child = cmd.spawn().map_err(|e| format!("Failed to start: {e}"))?;
+        let pid = child.id();
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) => {
+                let (stdout, t1) = crate::util::truncate_output(
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    OUTPUT_CAP,
+                );
+                let (stderr, t2) = crate::util::truncate_output(
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                    OUTPUT_CAP,
+                );
+                Ok(serde_json::json!({
+                    "exit_code": out.status.code(),
+                    "success": out.status.success(),
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "truncated": t1 || t2,
+                }))
+            }
+            Ok(Err(e)) => Err(format!("Command failed: {e}")),
+            Err(_) => {
+                if let Some(pid) = pid {
+                    crate::jobs::kill_process_tree(pid);
+                }
+                Err(format!(
+                    "Command timed out after {timeout_secs}s and was killed. Use run_background for long work."
+                ))
+            }
+        }
+    }
+
+    // ---- UI state / test connection ---------------------------------------
+    pub fn state_snapshot(&self) -> serde_json::Value {
+        let cfg = self.config();
+        let diag = crate::diagnostics::collect(&self.data_dir, &self.cloudflared);
+        serde_json::json!({
+            "version": VERSION,
+            "agent_name": cfg.agent_name,
+            "port": cfg.port,
+            "hostname": cfg.hostname,
+            "tunnel_mode": cfg.tunnel_mode.as_str(),
+            "bind_address": cfg.bind_address,
+            "bind_beyond_localhost": cfg.bind_address != "127.0.0.1",
+            "lan_ips": crate::diagnostics::lan_ips(),
+            "ingress_line": self.ingress_line(),
+            "permission_mode": cfg.permission_mode.as_str(),
+            "allowed_roots": cfg.allowed_roots,
+            "approval_timeout_secs": cfg.approval_timeout_secs,
+            "has_token": self.has_token(),
+            "api_key_masked": self.api_key_masked(),
+            "paused": self.paused.load(Ordering::SeqCst),
+            "server_status": self.server_status(),
+            "tunnel": self.tunnel.status(),
+            "cloudflared": self.cloudflared.status(cfg.tunnel_mode == TunnelMode::Gateway),
+            "uptime_secs": self.uptime_secs(),
+            "last_call_time": self.history.last_call_time(),
+            "running_jobs": self.jobs.running_count(),
+            "history": self.history.list(200),
+            "jobs": self.jobs.list(),
+            "approvals": self.pending_approvals(),
+            "diagnostics": diag,
+            "secret_backend": crate::secrets::backend_name(),
+            "data_dir": self.data_dir.to_string_lossy(),
+        })
+    }
+
+    /// One-touch test: local /health + tools/list, then (if hostname set)
+    /// the same through the public HTTPS hostname, classifying the layer.
+    pub async fn test_connection(self: &Arc<Self>) -> serde_json::Value {
+        let cfg = self.config();
+        let api_key = self.reveal_api_key();
+        let port = cfg.port;
+        let hostname = cfg.hostname.clone();
+        let tunnel_mode = cfg.tunnel_mode;
+        let bind_address = cfg.bind_address.clone();
+        let ingress = self.ingress_line();
+        tokio::task::spawn_blocking(move || {
+            let mut steps: Vec<serde_json::Value> = Vec::new();
+            match tunnel_mode {
+                TunnelMode::Gateway => steps.push(serde_json::json!({"step":"Tunnel mode","ok":true,"detail":format!("Gateway — this machine runs cloudflared; server binds {bind_address}:{port}")})),
+                TunnelMode::BehindSharedTunnel => steps.push(serde_json::json!({"step":"Tunnel mode","ok":true,"detail":format!("Behind shared tunnel — no cloudflared on this machine; server binds {bind_address}:{port}; expected Cloudflare ingress on the gateway tunnel: {ingress}")})),
+            }
+            // Local health
+            match http_get_local(port, "/health") {
+                Ok(body) => steps.push(serde_json::json!({"step":"Local server /health","ok":true,"detail":body})),
+                Err(e) => steps.push(serde_json::json!({"step":"Local server /health","ok":false,"detail":e})),
+            }
+            // Local tools/list with auth
+            match http_post_local(port, "/mcp", &api_key, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#) {
+                Ok(body) => {
+                    let ok = body.contains("\"tools\"");
+                    steps.push(serde_json::json!({"step":"Local MCP tools/list (auth)","ok":ok,"detail": if ok {"tools/list OK".to_string()} else {body}}));
+                }
+                Err(e) => steps.push(serde_json::json!({"step":"Local MCP tools/list (auth)","ok":false,"detail":e})),
+            }
+            // Public hostname via HTTPS
+            if hostname.trim().is_empty() {
+                steps.push(serde_json::json!({"step":"Public hostname","ok":false,"detail":"Hostname not set yet — set it in Connection settings"}));
+            } else {
+                let url = format!("https://{hostname}/mcp");
+                let resp = ureq::post(&url)
+                    .set("Authorization", &format!("Bearer {api_key}"))
+                    .set("Content-Type", "application/json")
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send_string(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+                match resp {
+                    Ok(r) => {
+                        let body = r.into_string().unwrap_or_default();
+                        let ok = body.contains("\"tools\"");
+                        steps.push(serde_json::json!({"step":format!("Public {url} tools/list"),"ok":ok,"detail": if ok {"Reachable through tunnel, auth OK".to_string()} else {body}}));
+                    }
+                    Err(ureq::Error::Status(code, _)) => {
+                        let layer = match code {
+                            401 | 403 => "auth layer (API key rejected)",
+                            502 | 503 | 504 => "tunnel layer (cloudflared not connected / origin down)",
+                            404 => "routing layer (hostname not mapped to this port)",
+                            _ => "HTTP layer",
+                        };
+                        steps.push(serde_json::json!({"step":format!("Public {url} tools/list"),"ok":false,"detail":format!("HTTP {code} — {layer}")}));
+                    }
+                    Err(e) => {
+                        steps.push(serde_json::json!({"step":format!("Public {url} tools/list"),"ok":false,"detail":format!("Network/DNS/TLS layer: {e}")}));
+                    }
+                }
+            }
+            let all_ok = steps.iter().all(|s| s["ok"].as_bool().unwrap_or(false));
+            serde_json::json!({"ok": all_ok, "steps": steps})
+        })
+        .await
+        .unwrap_or_else(|e| serde_json::json!({"ok": false, "steps": [{"step":"test","ok":false,"detail":e.to_string()}]}))
+    }
+}
+
+fn http_get_local(port: u16, path: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("connect 127.0.0.1:{port} failed: {e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|e| e.to_string())?;
+    let mut body = String::new();
+    stream
+        .read_to_string(&mut body)
+        .map_err(|e| e.to_string())?;
+    Ok(body
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}
+
+fn http_post_local(port: u16, path: &str, api_key: &str, payload: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("connect 127.0.0.1:{port} failed: {e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .map_err(|e| e.to_string())?;
+    let mut body = String::new();
+    stream
+        .read_to_string(&mut body)
+        .map_err(|e| e.to_string())?;
+    Ok(body
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}

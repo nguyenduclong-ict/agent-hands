@@ -1,0 +1,13 @@
+/target
+**/secrets.dev.json
+*.log
+# Downloaded cloudflared binaries (auto-downloaded at runtime, never committed)
+**/bin/cloudflared
+**/bin/cloudflared.exe
+**/bin/cloudflared*.sha256
+cloudflared-*.exe
+cloudflared-linux-*
+cloudflared-darwin-*.tgz
+*.part
+*.part.exe
+node_modules/

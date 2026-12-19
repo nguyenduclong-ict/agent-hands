@@ -1,0 +1,247 @@
+# muse-agent v0.1
+
+Resident MCP agent for Emi's GPU VM (or a separate home machine). Boss approved
+`SPEC.md` on 2026-12-19; this is the v0.1 build developed on Emi's VM.
+**Not yet run on Windows** — see the honest list at the bottom.
+
+Target source folder on boss's machine / VM:
+`C:\Users\ADMIN\Desktop\Code\muse-agent`.
+Repo: https://github.com/nguyenduclong-ict/muse-agent (private; boss can
+flip it to public later). Windows installer releases are built by CD —
+see "Release process" below.
+
+## What it is
+
+A Rust + Tauri 2 desktop app with a small admin UI. Inside it runs an MCP
+server (axum + tokio, Streamable HTTP) bound to **127.0.0.1 only**, exposed to
+Emi through a Cloudflare Tunnel with Bearer API-key auth (bind address
+configurable, default 127.0.0.1). Emi calls tools to
+run commands, background render jobs, and file operations inside allowed
+folders — the operations the current system limits on boss's main PC.
+
+Defaults chosen for the spec's open questions: permission mode **Normal**,
+**one agent per machine, multiple machines sharing one tunnel via a
+gateway** (boss correction 2026-12-19), private GitHub repo with tag-triggered CD releases.
+
+## Architecture
+
+```
+crates/muse-agent-core/   testable core, no GUI dependency
+  agent.rs       state, permission gate, approvals, tool dispatch, test-connection
+  server.rs      axum MCP server: POST /mcp (initialize/ping/tools/list/tools/call), GET /health
+  jobs.rs        background jobs, JSONL persistence + per-job log files, tree kill
+  guard.rs       allowed-roots path guard (traversal, symlink escape, system/credential block)
+  classifier.rs  dangerous-command classifier for Normal mode (unit-tested)
+  tunnel.rs      cloudflared supervisor (spawn, log capture, restart with backoff)
+  cloudflared.rs pinned cloudflared auto-download (SHA-256 verified, sidecar trust)
+  secrets.rs     Windows Credential Manager (cfg(windows)) / DEV-ONLY 0600 file elsewhere
+  history.rs     operations history JSONL, secrets redacted before writing
+  diagnostics.rs OS/CPU/RAM/disk/GPU/cloudflared/ffmpeg/node probes
+  config.rs      config.json (no secrets), validation
+src-tauri/       Tauri shell: tray (Pause/Resume/Show/Quit), close-to-tray,
+                 single-instance, autostart plugin, UI commands
+dist/index.html  vanilla HTML/JS UI, no frontend build step; mock state when
+                 the Tauri API is absent (used for screenshots)
+screenshots/     UI screenshots for boss review (mock data, clearly labelled MOCK)
+```
+
+Persistence choice: **JSONL** (`jobs.jsonl`, `history.jsonl`, one log file per
+job) instead of rusqlite — lighter build, append-only, last record per job id
+wins, jobs left `running` at startup are marked `interrupted`.
+
+## Security model
+
+- Server binds `<bind_address>:<port>`, default `127.0.0.1`; no CORS; Host header must be
+  localhost or the configured public hostname (DNS-rebinding guard).
+- `Authorization: Bearer <api-key>`, constant-time compare, 10 auth failures
+  in 60 s locks auth for 60 s; failures are audit-logged.
+- API key + Cloudflare token: Windows Credential Manager on Windows;
+  on Linux dev a `secrets.dev.json` with 0600 permissions, labelled DEV-ONLY
+  in the UI. Secrets are never logged; history args are redacted.
+- Allowed roots confine every file tool and command cwd. Path traversal,
+  symlink escapes, `.ssh`/`.aws`/`.gnupg`, `Windows\System32` and credential
+  stores are always blocked, even in Full mode.
+- Permission modes (enforced server-side):
+  - **Read-only**: read tools only; writes/commands/kill blocked.
+  - **Normal** (default): ordinary work inside allowed roots auto-allows;
+    dangerous operations (delete, install, system config, browser/channel
+    profile, credential material) wait for UI approval, timeout = deny.
+  - **Full**: everything allowed (file tools still confined to allowed roots).
+- Pause kill-switch (UI + tray) rejects all tool calls; Stop tunnel separate.
+- `run_command`: timeout (default 60 s, max 600 s), 64 KB stdout/stderr caps
+  with explicit truncation note. Long work goes through `run_background`
+  (`job_id` immediately, poll `get_job_output` with byte offset, idempotency
+  key supported) so a Cloudflare Tunnel disconnect never loses a job.
+
+## Tools
+
+`system_status`, `run_command`, `run_background`, `get_job_output`,
+`list_jobs`, `kill_job`, `read_file`, `write_file`, `list_dir`, `glob`,
+`grep`. (`edit_file` is v0.2 per spec.)
+
+## Tunnel model (important) — one agent per machine, shared tunnel via gateway
+
+Boss decision 2026-12-19: **one agent per machine**. Multiple agents means
+multiple machines/VMs sharing **one** Cloudflare Tunnel to save cost.
+
+- Exactly **one machine is the gateway**: tunnel mode `Gateway`, it runs
+  cloudflared with the token, binds `127.0.0.1`.
+- Every other machine: tunnel mode `Behind shared tunnel`. It does **not**
+  run cloudflared and needs no token. It binds its **LAN IP** so the gateway
+  can reach it, and on the gateway tunnel's ingress each agent hostname
+  routes to that machine: `gpu-vm-2.example.com -> http://192.168.100.137:8765`.
+  The Connection tab shows this ingress line copy-ready and detects the
+  machine's LAN IP. The gateway must be able to reach those LAN IPs (same
+  LAN / Hyper-V virtual network, or Tailscale/VPN across networks).
+- **Never run the same token on multiple machines**: Cloudflare treats them
+  as replicas of one tunnel and load-balances requests to the wrong machine.
+- Binding beyond localhost: the UI warns clearly. Set **Windows Firewall**
+  to allow only the gateway machine's IP to that port. API-key auth is
+  mandatory in both modes; avoid `0.0.0.0` unless truly needed.
+- Test-connection/status are mode-aware: behind-mode reports server
+  listening + bind address + expected ingress instead of a tunnel process.
+
+## Build / run
+
+Prerequisites on Windows: Rust (stable, MSVC), WebView2 (preinstalled on
+Windows 11), Tauri CLI (`cargo install tauri-cli --version "^2"`).
+
+```powershell
+cd C:\Users\ADMIN\Desktop\Code\muse-agent
+cargo test -p muse-agent-core          # core tests
+cargo tauri dev                        # run the app in dev mode
+cargo tauri build                      # NSIS installer in target\release\bundle\nsis\
+```
+
+On Linux dev (Emi's VM): `export PATH="$HOME/.cargo/bin:$PATH"`,
+`CARGO_BUILD_JOBS=2 cargo test -p muse-agent-core`,
+`CARGO_BUILD_JOBS=2 cargo check -p muse-agent`.
+
+### cloudflared auto-download
+
+Implemented 2026-12-19 (boss order). **Gateway mode only** — a
+behind-shared-tunnel machine never downloads and never runs cloudflared.
+
+- Resolution order: user-managed copy next to the app exe, then the
+  app-managed copy in `<data dir>\bin\cloudflared.exe`
+  (`%LOCALAPPDATA%\muse-agent\bin\` on Windows) **only if it still
+  matches the verified-install sidecar** (`cloudflared.exe.sha256`) and
+  the pinned hash, then PATH (user-managed). An untrusted app-managed
+  copy is never run; it is replaced by a verified download.
+- If none is found when the tunnel starts (app start / token saved /
+  connection saved in Gateway mode), the app auto-downloads the pinned
+  official release **cloudflared 2026.12.2** from
+  `github.com/cloudflare/cloudflared/releases`, showing live progress
+  on Dashboard / Kết nối / Chẩn đoán. Manual **Tải cloudflared /
+  Thử tải lại / Tải lại-Cập nhật** buttons are in the same places;
+  concurrent downloads are rejected.
+- Every asset's SHA-256 is verified before install/run. Hash source:
+  the `digest` field of each asset in the official GitHub release
+  `2026.12.2`, read via `gh api` on 2026-12-19 and cross-checked by
+  downloading the windows-amd64 / linux-amd64 / linux-arm64 assets and
+  hashing them locally (exact match). Pinned assets: windows-amd64
+  (56,006,800 B), linux-amd64 (40,733,367 B), linux-arm64
+  (38,129,246 B), darwin-amd64/arm64 `.tgz`. No official windows-arm64
+  asset exists in the pinned release — that platform reports
+  "unsupported, install manually" plainly.
+- Download streams to a `.part` file, checksum mismatch deletes it and
+  surfaces a clear error (never executed), then atomic rename into
+  place, `--version` verification, sidecar written. Network/HTTP
+  errors surface in the UI with the reason and a retry button.
+- Verified end-to-end on Emi's Linux VM 2026-12-19: real download of
+  the linux-amd64 asset through the app's own download path,
+  40,733,367 bytes, SHA-256 verified, `cloudflared version 2026.12.2`
+  runs (ignored test `real_download_official_release`). The Windows
+  binary download/execution path is **not yet run on Windows**.
+
+## First-run checklist for boss
+
+1. Install/run muse-agent on the VM; it creates an API key automatically and
+   a default allowed root `~\muse-agent-workspace`.
+2. Tab **Kết nối**: set agent name, local port (default 8765), public
+   hostname, and tunnel mode. Gateway machine: bind `127.0.0.1`, paste the
+   Cloudflare Tunnel token (goes straight into Credential Manager, never
+   through chat). On first tunnel start the app auto-downloads the pinned
+   cloudflared (~56 MB on Windows, SHA-256 verified) with progress on the
+   Dashboard; no manual cloudflared install is needed. Behind-shared-tunnel machine: bind its LAN IP (UI detects
+   it), no token; set Windows Firewall to allow only the gateway IP.
+3. In Cloudflare (on the gateway tunnel), add each agent's Public Hostname
+   ingress exactly as the copyable line in tab **Kết nối** shows
+   (`<hostname> -> http://<lan-ip>:<port>`; gateway itself:
+   `http://localhost:<port>`).
+4. Tab **Quyền & thư mục**: confirm Normal mode and allowed roots.
+5. Enable autostart in tab **Kết nối**.
+6. Dashboard → **Test kết nối**: local health, local tools/list, and public
+   hostname tools/list must all pass; failures name the layer
+   (local / tunnel / DNS / auth / routing).
+7. Give Emi the endpoint + API key via the secure vault flow (MCP parameters
+   tab has copy buttons); Emi verifies with a harmless `system_status` call.
+
+## UI design note (anti-slop rules, boss 2026-12-19)
+
+Plain Windows utility, like Windows Settings / Tailscale / Syncthing
+admin. Keep future UI work inside these rules:
+
+- Light neutral background (white / #f7f7f5), dark text, Segoe UI
+  system stack, 13-14 px. Single light theme.
+- Left sidebar plain-text nav; content sections separated by 1 px
+  rules and whitespace. Status/history/jobs/diagnostics as tables or
+  definition rows — no nested cards.
+- Border radius 4-6 px max; no gradients, glow, or drop shadows; one
+  functional accent color for primary buttons/links only.
+- Status is a small colored dot + plain text, never pill badges.
+  Danger styling only on truly destructive actions.
+- No all-caps eyebrow labels, decorative badges, emoji icons, or
+  marketing copy. Labels short and literal (Vietnamese).
+- Buttons plain rectangular; inputs plain 1 px border; forms aligned
+  consistently. Dense but readable.
+
+## Release process (CD)
+
+`.github/workflows/release.yml` runs **only** on tags `v*` and manual
+dispatch (no CI on push/PR — boss's standing rule; local tests are
+recorded instead). Jobs: (1) check+test gate on ubuntu
+(`cargo test -p muse-agent-core`, `cargo check --workspace
+--all-targets`, Tauri Linux deps installed), (2) Windows NSIS build via
+tauri-apps/tauri-action publishing a non-draft GitHub Release with the
+`.exe` attached. The workflow fails if the tag does not match the
+version in `src-tauri/tauri.conf.json`.
+
+To release: bump the version in `src-tauri/tauri.conf.json`,
+`crates/muse-agent-core/Cargo.toml`, `src-tauri/Cargo.toml` and
+`package.json` (keep them in sync), commit, then tag and push:
+
+```bash
+git tag vX.Y.Z && git push origin main vX.Y.Z
+```
+
+CD does the rest; the installer appears on the repo's Releases page.
+
+## Real vs stubbed / untested (honest list)
+
+Real and tested on Emi's Linux VM (see test results in the build report):
+MCP server + auth + rate limiting, all 11 tools, allowed-roots guard,
+dangerous classifier, permission modes, approval queue with timeout-deny,
+background jobs with JSONL persistence/idempotency/interrupted marking,
+history with redaction, pause switch, tunnel supervisor logic, cloudflared
+auto-download (pinned + SHA-256 + sidecar trust + real official download),
+UI (mock-state screenshots), Tauri shell compile (Linux).
+
+Not yet verified / not done:
+
+- **Never run on Windows.** Tray, close-to-tray, single-instance, autostart,
+  NSIS installer, `cmd /C` command execution and `taskkill /T /F` tree-kill
+  are cfg-gated Windows code paths that have not executed on Windows.
+- **Windows Credential Manager secret storage is untested** (keyring crate,
+  cfg(windows)); Linux uses the DEV-ONLY 0600 file fallback.
+- **cloudflared auto-download** is implemented and real-download-verified
+  on Linux (see above), but the Windows download/execute path and the
+  supervisor against a real tunnel/token are not yet run on Windows.
+  No real token or API key was created or handled.
+- Disk-free and RAM diagnostics return "không đọc được" on Windows in v0.1
+  (Linux /proc + statvfs implemented; Windows probes are TODO).
+- GPU info depends on `nvidia-smi` being on PATH; untested on the VM.
+- Public-hostname test-connection uses ureq/rustls; untested against a real
+  tunnel.
+- Approval popup is in-app (Dashboard/Permissions tabs + pending list), not a
+  Windows toast notification (v0.2 item per spec).

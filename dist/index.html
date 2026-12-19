@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>muse-agent</title>
+<style>
+  /* Plain Windows-utility style (boss 2026-12-19: simple, no AI slop).
+     Light neutral, hairline rules, small radius, one accent, no
+     gradients/glow/shadows/pills/all-caps labels. See README design note. */
+  :root{--bg:#f7f7f5;--panel:#ffffff;--text:#1b1b1b;--muted:#5d5d5d;--accent:#0f6cbd;--danger:#b3261e;--warn:#8a6100;--ok:#107c41;--border:#d8d8d3;--input-border:#8a8886}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.45}
+  header{display:flex;align-items:baseline;gap:16px;padding:14px 24px 10px;border-bottom:1px solid var(--border);background:var(--panel);flex-wrap:wrap}
+  .logo{display:none}
+  header h1{font-size:17px;font-weight:600;margin:0}
+  header .sub{color:var(--muted);font-size:12px}
+  .spacer{flex:1}
+  .pill{font-size:12px;color:var(--muted);white-space:nowrap}
+  .pill::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#a19f9d;margin-right:6px}
+  .pill.ok::before{background:var(--ok)} .pill.bad::before{background:var(--danger)} .pill.warn::before{background:#d9a400}
+  .layout{display:flex;align-items:flex-start;max-width:1180px;margin:0 auto}
+  nav{flex:0 0 196px;padding:16px 8px 16px 16px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0}
+  nav button{background:none;border:none;border-left:3px solid transparent;text-align:left;color:var(--text);padding:7px 10px;cursor:pointer;font-size:14px;font-family:inherit}
+  nav button:hover{background:#efefec}
+  nav button.active{border-left-color:var(--accent);background:#efefec;font-weight:600}
+  main{flex:1;min-width:0;padding:16px 24px 40px}
+  section.tab{display:none}
+  section.tab.active{display:block}
+  h2{margin:4px 0 16px;font-size:17px;font-weight:600}
+  h3{margin:26px 0 8px;font-size:14px;font-weight:600;border-top:1px solid var(--border);padding-top:16px}
+  .grid{display:block;border-top:1px solid var(--border)}
+  .card{display:flex;align-items:baseline;gap:16px;padding:9px 2px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+  .card .label{flex:0 0 210px;color:var(--muted)}
+  .card .value{font-weight:600;word-break:break-word}
+  .card .hint{color:var(--muted);font-size:12px}
+  label{display:block;color:var(--text);margin:14px 0 5px}
+  input[type=text],input[type=number],input[type=password],textarea,select{width:100%;padding:7px 9px;border-radius:4px;border:1px solid var(--input-border);background:#fff;color:var(--text);font-size:14px;font-family:inherit}
+  textarea{font-family:Consolas,monospace;min-height:84px}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .row>*{flex:0 0 auto} .row .grow{flex:1 1 220px}
+  button.btn{background:var(--accent);color:#fff;border:1px solid var(--accent);padding:7px 16px;border-radius:4px;font-weight:600;cursor:pointer;font-family:inherit;font-size:14px}
+  button.btn:hover{background:#0d5fa6}
+  button.btn.secondary{background:#fff;color:var(--text);border:1px solid var(--input-border);font-weight:400}
+  button.btn.secondary:hover{background:#efefec}
+  button.btn.danger{background:#fff;color:var(--danger);border:1px solid var(--danger)}
+  button.btn.danger:hover{background:#fdf0ef}
+  button.btn.small{padding:4px 10px;font-size:13px}
+  button.btn:disabled{opacity:.55;cursor:not-allowed}
+  .mono{font-family:Consolas,monospace;word-break:break-all}
+  pre{background:#fbfbfa;border:1px solid var(--border);border-radius:4px;padding:12px;overflow:auto;max-height:340px;white-space:pre-wrap;word-break:break-word}
+  table{width:100%;border-collapse:collapse;background:#fff}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+  th{color:var(--muted);font-weight:600;font-size:13px}
+  tr.clickable{cursor:pointer} tr.clickable:hover{background:#f3f3f0}
+  .status-ok{color:var(--ok)} .status-error,.status-denied,.status-auth_failure{color:var(--danger)}
+  .status-paused,.status-approval_timeout{color:var(--warn)}
+  .notice{border-left:3px solid #d9a400;padding:8px 12px;margin:14px 0;background:#fffaf0}
+  .notice.info{border-left-color:var(--accent);background:#f0f6fc}
+  .switch{display:flex;align-items:center;gap:10px;margin-top:14px}
+  .switch input{width:16px;height:16px;accent-color:var(--accent)}
+  .muted{color:var(--muted)} .small{font-size:12px}
+  #toast{position:fixed;right:20px;bottom:20px;background:#fff;border:1px solid var(--input-border);color:var(--text);padding:10px 14px;border-radius:4px;display:none;max-width:420px;z-index:50}
+  .approval{border:1px solid #d9a400;border-radius:6px;padding:14px;margin-bottom:12px;background:#fffaf0}
+  .progress{height:6px;border-radius:3px;background:#e8e8e4;overflow:hidden;margin:10px 0}
+  .progress>div{height:100%;background:var(--accent);transition:width .4s}
+  .cfd-block{border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:12px 2px;margin:14px 0}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">M</div>
+  <div>
+    <h1>muse-agent <span class="muted" id="hdr-version"></span></h1>
+    <div class="sub" id="hdr-agent">Agent MCP thường trú cho máy ảo GPU của Emi</div>
+  </div>
+  <div class="spacer"></div>
+  <span class="pill" id="pill-server">server: …</span>
+  <span class="pill" id="pill-tunnel">tunnel: …</span>
+  <span class="pill" id="pill-paused">MCP: …</span>
+</header>
+
+<div class="layout">
+<nav id="tabs">
+  <button data-tab="dashboard" class="active">Dashboard</button>
+  <button data-tab="connection">Kết nối</button>
+  <button data-tab="mcp">Thông số MCP</button>
+  <button data-tab="history">Lịch sử thao tác</button>
+  <button data-tab="jobs">Jobs</button>
+  <button data-tab="permissions">Quyền &amp; thư mục</button>
+  <button data-tab="diagnostics">Chẩn đoán</button>
+</nav>
+
+<main>
+  <!-- Dashboard -->
+  <section class="tab active" id="tab-dashboard">
+    <h2>Dashboard</h2>
+    <div class="grid">
+      <div class="card"><div class="label">MCP server (local)</div><div class="value mono" id="d-server">—</div><div class="hint" id="d-server-hint">Bind mặc định 127.0.0.1; behind-shared-tunnel bind IP LAN</div></div>
+      <div class="card"><div class="label">Cloudflare Tunnel</div><div class="value" id="d-tunnel">—</div><div class="hint" id="d-tunnel-detail"></div></div>
+      <div class="card"><div class="label">Hostname công khai</div><div class="value mono" id="d-hostname">—</div><div class="hint" id="d-endpoint"></div></div>
+      <div class="card"><div class="label">Chế độ quyền</div><div class="value" id="d-mode">—</div><div class="hint">Đổi ở tab Quyền &amp; thư mục</div></div>
+      <div class="card"><div class="label">Job đang chạy</div><div class="value" id="d-jobs">—</div><div class="hint" id="d-lastcall"></div></div>
+      <div class="card"><div class="label">Uptime</div><div class="value" id="d-uptime">—</div><div class="hint" id="d-secret-backend"></div></div>
+    </div>
+    <div id="d-cloudflared"></div>
+    <div id="d-approvals"></div>
+    <h3>Điều khiển nhanh</h3>
+    <div class="row">
+      <button class="btn danger" id="btn-pause">Pause MCP (dừng khẩn cấp)</button>
+      <button class="btn secondary" id="btn-stop-tunnel">Stop tunnel</button>
+      <button class="btn" id="btn-test">Test kết nối</button>
+    </div>
+    <div id="test-result"></div>
+  </section>
+
+  <!-- Connection -->
+  <section class="tab" id="tab-connection">
+    <h2>Cài đặt kết nối</h2>
+    <div class="notice info"><b>Một máy một agent.</b> Nhiều máy dùng chung <b>một</b> tunnel để tiết kiệm: chỉ <b>một máy gateway</b> chạy cloudflared với token; các máy agent còn lại chọn “Behind shared tunnel”, không chạy cloudflared, và gateway trỏ hostname của từng agent về IP LAN của máy đó. <b>Không chạy cùng một token trên nhiều máy</b> — Cloudflare coi đó là các replica và phân tải request ngẫu nhiên vào sai máy.</div>
+    <label>Tên agent</label>
+    <input type="text" id="c-name" placeholder="muse-agent-1">
+    <div class="row">
+      <div class="grow"><label>Port local (map với ingress của tunnel)</label><input type="number" id="c-port" min="1024" max="65535"></div>
+      <div class="grow"><label>Public hostname</label><input type="text" id="c-hostname" placeholder="agent1.example.com"></div>
+    </div>
+    <label>Chế độ tunnel</label>
+    <select id="c-tunnel-mode">
+      <option value="gateway">Gateway — máy này chạy cloudflared với token</option>
+      <option value="behind-shared-tunnel">Behind shared tunnel — không chạy cloudflared; máy gateway trỏ hostname về IP LAN của máy này</option>
+    </select>
+    <label>Địa chỉ bind</label>
+    <div class="row">
+      <input type="text" id="c-bind" class="grow mono" placeholder="127.0.0.1">
+      <span class="muted small" id="c-lan-ips"></span>
+    </div>
+    <div class="notice" id="c-bind-warning" style="display:none"></div>
+    <h3>Dòng ingress khai trên Cloudflare dashboard</h3>
+    <div class="row">
+      <input type="text" id="c-ingress" class="grow mono" readonly>
+      <button class="btn secondary" id="btn-copy-ingress">Copy ingress</button>
+    </div>
+    <div class="muted small">Trên tunnel của máy gateway, thêm Public Hostname theo đúng dòng này. Máy gateway phải tới được IP LAN này (cùng LAN/mạng ảo Hyper-V, hoặc Tailscale/VPN).</div>
+    <div class="row" style="margin-top:16px"><button class="btn" id="btn-save-connection">Lưu cài đặt kết nối</button></div>
+
+    <h3>cloudflared binary</h3>
+    <div id="c-cloudflared"></div>
+
+    <h3>Cloudflare Tunnel token <span class="muted small">(chỉ máy gateway mới cần)</span></h3>
+    <div class="muted" id="c-token-status">—</div>
+    <label>Dán token mới (không hiển thị lại sau khi lưu)</label>
+    <div class="row">
+      <input type="password" id="c-token" class="grow" placeholder="eyJhIjoi…" autocomplete="off">
+      <button class="btn" id="btn-save-token">Lưu token</button>
+      <button class="btn danger" id="btn-delete-token">Xóa token</button>
+    </div>
+
+    <h3>API key</h3>
+    <label>Key hiện tại (che sẵn)</label>
+    <div class="row">
+      <input type="text" id="c-apikey" class="grow mono" readonly>
+      <button class="btn secondary" id="btn-reveal-key">Hiện</button>
+      <button class="btn secondary" id="btn-copy-key">Copy</button>
+      <button class="btn danger" id="btn-regen-key">Gen lại</button>
+    </div>
+    <div class="muted small">Gen lại sẽ làm key cũ mất hiệu lực ngay lập tức; Emi phải cập nhật key mới trong két an toàn.</div>
+
+    <h3>Khởi động cùng máy</h3>
+    <label class="switch"><input type="checkbox" id="c-autostart"> Chạy muse-agent khi đăng nhập Windows (thu nhỏ xuống khay hệ thống)</label>
+    <div class="muted small">Đóng cửa sổ = thu xuống khay, agent vẫn chạy. Thoát hẳn bằng menu khay hệ thống → Quit.</div>
+  </section>
+
+  <!-- MCP parameters -->
+  <section class="tab" id="tab-mcp">
+    <h2>Thông số cài đặt MCP</h2>
+    <div class="grid">
+      <div class="card"><div class="label">Endpoint</div><div class="value mono" id="m-endpoint">—</div><button class="btn secondary small" data-copy="m-endpoint" style="margin-top:10px">Copy</button></div>
+      <div class="card"><div class="label">Transport</div><div class="value">Streamable HTTP</div><div class="hint">POST /mcp, JSON-RPC 2.0</div></div>
+      <div class="card"><div class="label">Xác thực</div><div class="value mono" id="m-auth">Authorization: Bearer ••••••••</div><button class="btn secondary small" id="btn-copy-auth" style="margin-top:10px">Copy header (kèm key thật)</button></div>
+    </div>
+    <h3>JSON cấu hình mẫu</h3>
+    <pre id="m-json" class="mono">—</pre>
+    <div class="row">
+      <button class="btn" id="btn-copy-json">Copy JSON (kèm key thật)</button>
+      <span class="muted small">JSON hiển thị trên màn hình đã che key; nút copy mới lấy key thật.</span>
+    </div>
+    <h3>Tools</h3>
+    <div class="muted mono" id="m-tools">system_status · run_command · run_background · get_job_output · list_jobs · kill_job · read_file · write_file · list_dir · glob · grep</div>
+  </section>
+
+  <!-- History -->
+  <section class="tab" id="tab-history">
+    <h2>Lịch sử thao tác MCP</h2>
+    <div class="row">
+      <input type="text" id="h-filter" class="grow" placeholder="Lọc theo tool, trạng thái, nội dung…">
+      <button class="btn secondary" id="btn-refresh-history">Làm mới</button>
+    </div>
+    <div style="overflow:auto;margin-top:14px">
+    <table>
+      <thead><tr><th>Thời gian</th><th>Tool</th><th>Tham số (đã che secret)</th><th>Thời lượng</th><th>Trạng thái</th></tr></thead>
+      <tbody id="h-body"></tbody>
+    </table>
+    </div>
+    <div id="h-detail"></div>
+  </section>
+
+  <!-- Jobs -->
+  <section class="tab" id="tab-jobs">
+    <h2>Jobs nền</h2>
+    <div style="overflow:auto">
+    <table>
+      <thead><tr><th>Bắt đầu</th><th>Lệnh</th><th>Trạng thái</th><th>Mã thoát</th><th></th></tr></thead>
+      <tbody id="j-body"></tbody>
+    </table>
+    </div>
+    <h3>Log job</h3>
+    <pre id="j-log" class="mono">Chọn “Xem log” ở một job.</pre>
+  </section>
+
+  <!-- Permissions -->
+  <section class="tab" id="tab-permissions">
+    <h2>Quyền &amp; thư mục được phép</h2>
+    <div id="p-approvals"></div>
+    <label>Chế độ quyền</label>
+    <select id="p-mode">
+      <option value="read-only">Read-only — chỉ đọc, chặn ghi file và chạy lệnh</option>
+      <option value="normal">Normal — việc thường trong thư mục được phép chạy tự do; lệnh nguy hiểm xin duyệt</option>
+      <option value="full">Full — cho phép tất cả (chỉ dùng trong máy ảo riêng của Emi; file vẫn bị giới hạn trong thư mục được phép)</option>
+    </select>
+    <label>Thư mục được phép (allowed roots, mỗi dòng một thư mục tuyệt đối)</label>
+    <textarea id="p-roots" spellcheck="false"></textarea>
+    <div class="muted small">Mọi tool file và thư mục làm việc của lệnh đều bị khóa trong các thư mục này. Thư mục hệ thống/credential (.ssh, .aws, Windows\System32…) luôn bị chặn.</div>
+    <div class="row" style="margin-top:16px"><button class="btn" id="btn-save-permissions">Lưu quyền &amp; thư mục</button></div>
+  </section>
+
+  <!-- Diagnostics -->
+  <section class="tab" id="tab-diagnostics">
+    <h2>Chẩn đoán</h2>
+    <div class="grid" id="diag-grid"></div>
+    <div class="notice" id="diag-secret-warning" style="display:none"></div>
+    <h3>cloudflared binary</h3>
+    <div id="diag-cloudflared"></div>
+    <h3>Log cloudflared gần nhất</h3>
+    <pre id="diag-tunnel-log" class="mono">—</pre>
+    <div class="row"><button class="btn secondary" id="btn-copy-diag">Copy báo cáo chẩn đoán (không chứa secret)</button></div>
+  </section>
+</main>
+</div>
+<div id="toast"></div>
+
+<script>
+const invoke = (window.__TAURI__ && window.__TAURI__.core) ? window.__TAURI__.core.invoke : null;
+const MOCK = !invoke;
+let state = null;
+let revealedKey = null;
+
+const mockState = {
+  version:"0.1.0", agent_name:"muse-agent-1", port:8765, hostname:"agent1.example.com",
+  tunnel_mode:"gateway", bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"agent1.example.com -> http://192.168.100.136:8765", permission_mode:"normal",
+  allowed_roots:["C:\\Users\\ADMIN\\muse-agent-workspace","D:\\projects"],
+  approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", paused:false,
+  server_status:"listening on 127.0.0.1:8765",
+  tunnel:{state:"running",detail:"cloudflared running",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
+  uptime_secs:3725, last_call_time:"2026-12-19 12:41:03 UTC", running_jobs:1,
+  history:[
+    {id:"1",time:"2026-12-19 12:41:03 UTC",tool:"run_background",args:{command:"npm run render:full",cwd:"D:\\projects\\seventh-chair"},duration_ms:42,status:"ok",detail:""},
+    {id:"2",time:"2026-12-19 12:40:31 UTC",tool:"system_status",args:{},duration_ms:118,status:"ok",detail:""},
+    {id:"3",time:"2026-12-19 12:39:55 UTC",tool:"read_file",args:{path:"D:\\projects\\seventh-chair\\script.md"},duration_ms:9,status:"ok",detail:""},
+    {id:"4",time:"2026-12-19 12:38:10 UTC",tool:"run_command",args:{command:"del /s /q build\\*.tmp"},duration_ms:120000,status:"approval_timeout",detail:"Approval timed out after 120s and was denied (delete/destructive command)"},
+    {id:"5",time:"2026-12-19 12:37:02 UTC",tool:"auth",args:{},duration_ms:0,status:"auth_failure",detail:"Invalid or missing API key"}
+  ],
+  jobs:[
+    {id:"job-1",command:"npm run render:full",cwd:"D:\\projects\\seventh-chair",status:"running",exit_code:null,started_time:"2026-12-19 12:41:03 UTC"},
+    {id:"job-2",command:"ffmpeg -i in.mp4 -c:v h264_nvenc out.mp4",cwd:"D:\\projects",status:"done",exit_code:0,started_time:"2026-12-19 12:20:11 UTC"},
+    {id:"job-3",command:"node qa.js",cwd:"D:\\projects",status:"interrupted",exit_code:null,started_time:"2026-12-19 11:58:40 UTC"}
+  ],
+  approvals:[
+    {id:"ap-1",tool:"run_command",summary:"winget install Gyan.FFmpeg",reason:"software installation (matched 'winget install')",requested_time:"2026-12-19 12:41:20 UTC",timeout_secs:120}
+  ],
+  cloudflared:{state:"ready",detail:"cloudflared sẵn sàng tại C:\\Users\\ADMIN\\AppData\\Local\\muse-agent\\bin\\cloudflared.exe",pinned_version:"2026.12.2",version:"cloudflared version 2026.12.2 (built 2026-12-16-…)",path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent\\bin\\cloudflared.exe",downloaded_bytes:56006800,total_bytes:56006800,percent:100},
+  diagnostics:{os:"windows",arch:"x86_64",cpu_cores:12,ram_total_mb:32768,ram_available_mb:18944,disk_free_mb:412000,gpu:"NVIDIA GeForce RTX 4060, 8188 MiB, 2310 MiB",cloudflared_path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent\\bin\\cloudflared.exe",cloudflared_version:"cloudflared version 2026.12.2",ffmpeg_present:true,node_present:true},
+  secret_backend:"Windows Credential Manager",
+  data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent"
+};
+
+const mockParam=new URLSearchParams(location.search).get("mock");
+if(mockParam==="downloading"){
+  Object.assign(mockState,{has_token:true,
+    tunnel:{state:"downloading",detail:"Đang tải cloudflared 2026.12.2 chính thức (~40 MB, kiểm tra SHA-256)…",restarts:0,log_tail:[]},
+    cloudflared:{state:"downloading",detail:"Đang tải cloudflared 2026.12.2: 23 / 56 MB (42%)",pinned_version:"2026.12.2",version:null,path:null,downloaded_bytes:23520000,total_bytes:56006800,percent:42}});
+  mockState.diagnostics.cloudflared_path=null; mockState.diagnostics.cloudflared_version=null;
+}
+if(mockParam==="not-installed"){
+  Object.assign(mockState,{has_token:false,
+    tunnel:{state:"no-token",detail:"Chưa có Cloudflare token — dán token ở tab Kết nối (máy gateway).",restarts:0,log_tail:[]},
+    cloudflared:{state:"not-installed",detail:"Chưa có cloudflared. Bật tunnel (Gateway + token) hoặc bấm Tải cloudflared để tải bản chính thức 2026.12.2 (~56 MB, kiểm tra SHA-256).",pinned_version:"2026.12.2",version:null,path:null,downloaded_bytes:0,total_bytes:56006800,percent:0}});
+  mockState.diagnostics.cloudflared_path=null; mockState.diagnostics.cloudflared_version=null;
+}
+if(mockParam==="download-error"){
+  Object.assign(mockState,{has_token:true,
+    tunnel:{state:"error",detail:"Tải cloudflared thất bại: lỗi mạng khi tải cloudflared từ https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe: … — bấm Thử tải lại ở Dashboard/Chẩn đoán.",restarts:0,log_tail:[]},
+    cloudflared:{state:"error",detail:"Tải cloudflared thất bại: lỗi mạng khi tải cloudflared từ GitHub (kết nối bị ngắt sau 12 MB). File tải dở đã bị xóa, không chạy binary chưa kiểm tra SHA-256.",pinned_version:"2026.12.2",version:null,path:null,downloaded_bytes:12000000,total_bytes:56006800,percent:21}});
+  mockState.diagnostics.cloudflared_path=null; mockState.diagnostics.cloudflared_version=null;
+}
+if(mockParam==="behind"){
+  Object.assign(mockState,{tunnel_mode:"behind-shared-tunnel",bind_address:"192.168.100.137",
+    bind_beyond_localhost:true,lan_ips:["192.168.100.137"],hostname:"gpu-vm-2.example.com",agent_name:"muse-agent-gpu2",
+    ingress_line:"gpu-vm-2.example.com -> http://192.168.100.137:8765",has_token:false,
+    server_status:"listening on 192.168.100.137:8765",
+    tunnel:{state:"stopped",detail:"Behind shared tunnel — cloudflared runs on the gateway machine",restarts:0,log_tail:[]},
+    cloudflared:{state:"disabled",detail:"Behind shared tunnel — máy này không tải và không chạy cloudflared; tunnel chạy trên máy gateway.",pinned_version:"2026.12.2",version:null,path:null,downloaded_bytes:0,total_bytes:56006800,percent:0}});
+}
+async function call(cmd, args){
+  if(MOCK){
+    if(cmd==="get_state") return structuredClone(mockState);
+    if(cmd==="get_autostart") return true;
+    if(cmd==="reveal_api_key") return "ma_mockkey_mockkey_mockkey_mockkey_0123456789abcdef";
+    if(cmd==="test_connection") return {ok:true,steps:[
+      {step:"Local server /health",ok:true,detail:'{"ok":true,"service":"muse-agent"}'},
+      {step:"Local MCP tools/list (auth)",ok:true,detail:"tools/list OK"},
+      {step:"Public https://agent1.example.com/mcp tools/list",ok:true,detail:"Reachable through tunnel, auth OK"}]};
+    if(cmd==="get_job_output") return {job_id:args.id,status:"running",output:"[render] chunk 7/14 done\n[render] chunk 8/14 …",next_offset:1024};
+    return null;
+  }
+  return invoke(cmd, args||{});
+}
+
+function toast(msg){
+  const t=document.getElementById("toast");
+  t.textContent=msg; t.style.display="block";
+  setTimeout(()=>t.style.display="none", 4200);
+}
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function fmtUptime(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h}h ${m}m`:`${m}m ${s%60}s`}
+async function copyText(text,label){
+  try{await navigator.clipboard.writeText(text);toast("Đã copy "+(label||""));}
+  catch(e){toast("Copy thất bại: "+e);}
+}
+
+function approvalsHtml(list){
+  if(!list||!list.length) return "";
+  return "<h3>Lệnh đang chờ duyệt</h3>"+list.map(a=>`
+    <div class="approval">
+      <div><b>${esc(a.tool)}</b> — ${esc(a.reason)}</div>
+      <div class="mono" style="margin:8px 0">${esc(a.summary)}</div>
+      <div class="muted small">Yêu cầu lúc ${esc(a.requested_time)} · tự từ chối sau ${a.timeout_secs}s nếu không duyệt</div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" onclick="resolveApproval('${a.id}',true)">Duyệt cho chạy</button>
+        <button class="btn danger" onclick="resolveApproval('${a.id}',false)">Từ chối</button>
+      </div>
+    </div>`).join("");
+}
+async function resolveApproval(id,approve){
+  try{await call("resolve_approval",{id,approve});toast(approve?"Đã duyệt":"Đã từ chối");refresh();}
+  catch(e){toast("Lỗi: "+e);}
+}
+
+function cloudflaredHtml(s){
+  const c=s.cloudflared||{state:"not-installed",detail:"",pinned_version:"",percent:0};
+  const behind=s.tunnel_mode==="behind-shared-tunnel";
+  let btn="";
+  if(behind||c.state==="disabled"){
+    btn='<span class="muted small">Máy Behind shared tunnel không cần cloudflared.</span>';
+  } else if(c.state==="downloading"){
+    btn='<button class="btn secondary" disabled>Đang tải… '+c.percent+'%</button>';
+  } else if(c.state==="error"){
+    btn='<button class="btn" onclick="downloadCloudflared(false)">Thử tải lại cloudflared</button>';
+  } else if(c.state==="not-installed"){
+    btn='<button class="btn" onclick="downloadCloudflared(false)">Tải cloudflared '+esc(c.pinned_version)+'</button>';
+  } else if(c.state==="ready"){
+    btn='<button class="btn secondary" onclick="downloadCloudflared(true)">Tải lại / Cập nhật cloudflared</button>';
+  }
+  const bar=c.state==="downloading"
+    ? '<div class="progress"><div style="width:'+c.percent+'%"></div></div>'
+      +'<div class="muted small">'+Math.round((c.downloaded_bytes||0)/1000000)+' / '+Math.round((c.total_bytes||0)/1000000)+' MB · kiểm tra SHA-256 trước khi cài và chạy</div>'
+    : "";
+  const color=c.state==="ready"?"status-ok":c.state==="error"?"status-error":c.state==="downloading"?"status-paused":"";
+  return '<div class="cfd-block">'
+    +'<div class="row"><b>cloudflared</b> <span class="'+color+'"><b>'+esc(c.state)+'</b></span>'
+    +(c.version?'<span class="mono small">'+esc(c.version)+'</span>':"")
+    +'<span class="muted small">bản ghim: '+esc(c.pinned_version)+'</span></div>'
+    +'<div class="muted" style="margin:8px 0">'+esc(c.detail||"")+'</div>'
+    +bar
+    +'<div class="row" style="margin-top:10px">'+btn+'</div></div>';
+}
+async function downloadCloudflared(force){
+  try{
+    await call("download_cloudflared",{force:!!force});
+    toast("Đang tải cloudflared chính thức, kiểm tra SHA-256…");
+    if(MOCK){mockState.cloudflared={state:"downloading",detail:"Đang tải cloudflared 2026.12.2: 0 / 56 MB (0%)",pinned_version:"2026.12.2",version:null,path:null,downloaded_bytes:0,total_bytes:56006800,percent:0};}
+    refresh();
+  }catch(e){toast("Lỗi tải cloudflared: "+e);}
+}
+
+function render(){
+  if(!state) return;
+  const s=state;
+  document.getElementById("hdr-version").textContent="v"+s.version+(MOCK?" · MOCK":"");
+  document.getElementById("hdr-agent").textContent=s.agent_name+" · Agent MCP thường trú cho máy ảo GPU của Emi";
+  const pillServer=document.getElementById("pill-server");
+  pillServer.textContent="server: "+s.server_status;
+  pillServer.className="pill "+(s.server_status.startsWith("listening")?"ok":"bad");
+  const pillTunnel=document.getElementById("pill-tunnel");
+  pillTunnel.textContent=s.tunnel_mode==="behind-shared-tunnel"?"tunnel: behind shared":"tunnel: "+s.tunnel.state;
+  pillTunnel.className="pill "+(s.tunnel_mode==="behind-shared-tunnel"?"warn":s.tunnel.state==="running"?"ok":(s.tunnel.state==="stopped"||s.tunnel.state==="disabled"||s.tunnel.state==="downloading"||s.tunnel.state==="no-token")?"warn":"bad");
+  const pillPaused=document.getElementById("pill-paused");
+  pillPaused.textContent=s.paused?"MCP: PAUSED":"MCP: đang nhận lệnh";
+  pillPaused.className="pill "+(s.paused?"bad":"ok");
+
+  document.getElementById("d-server").textContent=s.server_status;
+  document.getElementById("d-server-hint").textContent=s.bind_beyond_localhost?("Bind "+s.bind_address+" (ngoài localhost) — Firewall chỉ cho IP gateway"):"Chỉ nghe 127.0.0.1, ra ngoài qua Cloudflare Tunnel";
+  document.getElementById("d-tunnel").textContent=s.tunnel_mode==="behind-shared-tunnel"?"Behind shared tunnel (không chạy cloudflared)":s.tunnel.state+(s.tunnel.restarts?` (restart ${s.tunnel.restarts} lần)`:"");
+  document.getElementById("d-tunnel-detail").textContent=s.tunnel.detail||"";
+  document.getElementById("d-hostname").textContent=s.hostname||"(chưa đặt)";
+  document.getElementById("d-endpoint").textContent=s.hostname?`https://${s.hostname}/mcp`:"Đặt hostname ở tab Kết nối";
+  document.getElementById("d-mode").textContent=s.permission_mode;
+  document.getElementById("d-jobs").textContent=s.running_jobs;
+  document.getElementById("d-lastcall").textContent=s.last_call_time?("Lần gọi gần nhất: "+s.last_call_time):"Chưa có lần gọi nào";
+  document.getElementById("d-uptime").textContent=fmtUptime(s.uptime_secs);
+  document.getElementById("d-secret-backend").textContent="Lưu secret: "+s.secret_backend;
+  const cfdHtml=cloudflaredHtml(s);
+  document.getElementById("d-cloudflared").innerHTML=cfdHtml;
+  document.getElementById("c-cloudflared").innerHTML=cfdHtml;
+  document.getElementById("diag-cloudflared").innerHTML=cfdHtml;
+  document.getElementById("d-approvals").innerHTML=approvalsHtml(s.approvals);
+  document.getElementById("btn-pause").textContent=s.paused?"Resume MCP":"Pause MCP (dừng khẩn cấp)";
+
+  // Connection (only fill when not being edited)
+  if(document.activeElement.id!=="c-name") document.getElementById("c-name").value=s.agent_name;
+  if(document.activeElement.id!=="c-port") document.getElementById("c-port").value=s.port;
+  if(document.activeElement.id!=="c-hostname") document.getElementById("c-hostname").value=s.hostname;
+  if(document.activeElement.id!=="c-tunnel-mode") document.getElementById("c-tunnel-mode").value=s.tunnel_mode;
+  if(document.activeElement.id!=="c-bind") document.getElementById("c-bind").value=s.bind_address;
+  document.getElementById("c-ingress").value=s.ingress_line||"";
+  document.getElementById("c-lan-ips").innerHTML=(s.lan_ips&&s.lan_ips.length)
+    ? "IP LAN phát hiện: "+s.lan_ips.map(ip=>`<button class="btn secondary small" onclick="document.getElementById('c-bind').value='${ip}';updateBindWarning()">${ip}</button>`).join(" ")
+    : "Không phát hiện IP LAN";
+  updateBindWarning();
+  document.getElementById("c-token-status").textContent=s.has_token
+    ? "Đã có token lưu trong "+s.secret_backend+" (không hiển thị lại)."
+    : "Chưa có token. Dán Cloudflare Tunnel token ở dưới.";
+  if(!revealedKey) document.getElementById("c-apikey").value=s.api_key_masked;
+
+  // MCP params
+  const endpoint=s.hostname?`https://${s.hostname}/mcp`:"(đặt hostname trước)";
+  document.getElementById("m-endpoint").textContent=endpoint;
+  document.getElementById("m-json").textContent=JSON.stringify({
+    mcpServers:{[s.agent_name]:{url:endpoint,transport:"streamable-http",
+      headers:{Authorization:"Bearer "+s.api_key_masked}}}
+  },null,2);
+
+  renderHistory(); renderJobs();
+  document.getElementById("p-approvals").innerHTML=approvalsHtml(s.approvals);
+  if(document.activeElement.id!=="p-mode") document.getElementById("p-mode").value=s.permission_mode;
+  if(document.activeElement.id!=="p-roots") document.getElementById("p-roots").value=(s.allowed_roots||[]).join("\n");
+
+  const d=s.diagnostics||{};
+  const cards=[
+    ["Hệ điều hành",`${d.os} · ${d.arch}`],["CPU cores",d.cpu_cores],
+    ["RAM",d.ram_total_mb?`${d.ram_available_mb} / ${d.ram_total_mb} MB trống`:"không đọc được"],
+    ["Ổ đĩa trống",d.disk_free_mb?`${Math.round(d.disk_free_mb/1024)} GB`:"không đọc được"],
+    ["GPU",d.gpu||"không thấy NVIDIA GPU / nvidia-smi"],
+    ["cloudflared",d.cloudflared_path||"chưa có — bấm Tải cloudflared (chỉ máy gateway)"],
+    ["cloudflared version",d.cloudflared_version||"—"],
+    ["ffmpeg / node",`${d.ffmpeg_present?"ffmpeg: có":"ffmpeg: không"} · ${d.node_present?"node: có":"node: không"}`],
+    ["Thư mục dữ liệu",s.data_dir],["Lưu secret",s.secret_backend],
+  ];
+  document.getElementById("diag-grid").innerHTML=cards.map(([l,v])=>
+    `<div class="card"><div class="label">${esc(l)}</div><div class="value" style="font-size:15px">${esc(v)}</div></div>`).join("");
+  const warn=document.getElementById("diag-secret-warning");
+  if(String(s.secret_backend).includes("DEV-ONLY")){
+    warn.style.display="block";
+    warn.textContent="Bản dev trên Linux: secret lưu file 0600 (DEV-ONLY). Trên Windows sẽ dùng Windows Credential Manager.";
+  } else warn.style.display="none";
+  document.getElementById("diag-tunnel-log").textContent=(s.tunnel.log_tail||[]).join("\n")||"(chưa có log cloudflared)";
+}
+
+function renderHistory(){
+  const filter=(document.getElementById("h-filter").value||"").toLowerCase();
+  const rows=(state.history||[]).filter(h=>!filter||JSON.stringify(h).toLowerCase().includes(filter));
+  document.getElementById("h-body").innerHTML=rows.map((h,i)=>`
+    <tr class="clickable" onclick="showHistoryDetail(${i})">
+      <td class="small">${esc(h.time)}</td><td class="mono">${esc(h.tool)}</td>
+      <td class="mono small">${esc(JSON.stringify(h.args))}</td>
+      <td>${h.duration_ms} ms</td>
+      <td class="status-${esc(h.status)}"><b>${esc(h.status)}</b></td>
+    </tr>`).join("")||'<tr><td colspan="5" class="muted">Chưa có thao tác nào.</td></tr>';
+  window._historyRows=rows;
+}
+function showHistoryDetail(i){
+  const h=window._historyRows[i]; if(!h) return;
+  document.getElementById("h-detail").innerHTML=
+    `<h3>Chi tiết</h3><pre class="mono">${esc(JSON.stringify(h,null,2))}</pre>`;
+}
+
+function renderJobs(){
+  document.getElementById("j-body").innerHTML=(state.jobs||[]).map(j=>`
+    <tr>
+      <td class="small">${esc(j.started_time)}</td>
+      <td class="mono small">${esc(j.command)}<div class="muted">${esc(j.cwd)}</div></td>
+      <td><b>${esc(j.status)}</b></td>
+      <td>${j.exit_code??"—"}</td>
+      <td><div class="row">
+        <button class="btn secondary small" onclick="showJobLog('${j.id}')">Xem log</button>
+        ${j.status==="running"?`<button class="btn danger small" onclick="killJob('${j.id}')">Kill</button>`:""}
+      </div></td>
+    </tr>`).join("")||'<tr><td colspan="5" class="muted">Chưa có job nào.</td></tr>';
+}
+async function showJobLog(id){
+  try{
+    const out=await call("get_job_output",{id});
+    document.getElementById("j-log").textContent=
+      `[${out.status}] job ${id}\n`+(out.output||"(log trống)");
+  }catch(e){toast("Lỗi: "+e);}
+}
+async function killJob(id){
+  try{await call("kill_job",{id});toast("Đã kill job");refresh();}
+  catch(e){toast("Lỗi: "+e);}
+}
+
+async function refresh(){
+  try{ state=await call("get_state"); render(); }
+  catch(e){ toast("Không đọc được trạng thái: "+e); }
+}
+
+function updateBindWarning(){
+  const bind=document.getElementById("c-bind").value.trim();
+  const mode=document.getElementById("c-tunnel-mode").value;
+  const box=document.getElementById("c-bind-warning");
+  if(bind && bind!=="127.0.0.1"){
+    box.style.display="block";
+    box.innerHTML="<b>Bind ngoài localhost ("+esc(bind)+")</b>: mọi máy tới được địa chỉ này đều gọi được MCP server (vẫn bắt buộc API key). "+
+      "Hãy đặt <b>Windows Firewall</b>: chỉ cho phép đúng <b>IP của máy gateway</b> gọi vào port này, chặn các nguồn khác. "+
+      "Không bind 0.0.0.0 nếu không thật cần.";
+  } else if(mode==="behind-shared-tunnel"){
+    box.style.display="block";
+    box.innerHTML="Chế độ Behind shared tunnel mà bind 127.0.0.1 thì máy gateway <b>không tới được</b> agent này. Hãy bind IP LAN của máy (bấm IP LAN phát hiện ở trên) và đặt Windows Firewall chỉ cho IP gateway gọi vào.";
+  } else box.style.display="none";
+}
+document.getElementById("c-bind").oninput=updateBindWarning;
+document.getElementById("c-tunnel-mode").onchange=updateBindWarning;
+document.getElementById("btn-copy-ingress").onclick=()=>copyText(document.getElementById("c-ingress").value,"dòng ingress");
+
+// Tabs (also via ?tab=jobs for screenshots)
+function activateTab(name){
+  document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("active",b.dataset.tab===name));
+  document.querySelectorAll("section.tab").forEach(sec=>sec.classList.toggle("active",sec.id==="tab-"+name));
+}
+document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>activateTab(b.dataset.tab));
+const tabParam=new URLSearchParams(location.search).get("tab");
+if(tabParam) activateTab(tabParam);
+
+// Actions
+document.getElementById("btn-pause").onclick=async()=>{
+  await call("set_paused",{paused:!state.paused});
+  if(MOCK) mockState.paused=!mockState.paused;
+  toast(state.paused?"Đã Resume MCP":"Đã Pause MCP — mọi tool call bị từ chối");
+  refresh();
+};
+document.getElementById("btn-stop-tunnel").onclick=async()=>{
+  try{await call("stop_tunnel");toast("Đã stop tunnel");refresh();}catch(e){toast("Lỗi: "+e);}
+};
+document.getElementById("btn-test").onclick=async()=>{
+  const box=document.getElementById("test-result");
+  box.innerHTML='<div class="notice info">Đang test…</div>';
+  const res=await call("test_connection");
+  box.innerHTML="<h3>Kết quả test kết nối</h3>"+res.steps.map(st=>
+    `<div class="card" style="margin-bottom:10px"><b class="${st.ok?"status-ok":"status-error"}">${st.ok?"Đạt":"Lỗi"} — ${esc(st.step)}</b><div class="muted mono small" style="margin-top:6px">${esc(st.detail)}</div></div>`).join("");
+};
+document.getElementById("btn-save-connection").onclick=async()=>{
+  try{
+    await call("save_connection",{
+      agentName:document.getElementById("c-name").value,
+      port:parseInt(document.getElementById("c-port").value,10),
+      hostname:document.getElementById("c-hostname").value,
+      tunnelMode:document.getElementById("c-tunnel-mode").value,
+      bindAddress:document.getElementById("c-bind").value});
+    toast("Đã lưu cài đặt kết nối");refresh();
+  }catch(e){toast("Lỗi: "+e);}
+};
+document.getElementById("btn-save-token").onclick=async()=>{
+  const token=document.getElementById("c-token").value;
+  try{await call("set_token",{token});document.getElementById("c-token").value="";toast("Đã lưu token");refresh();}
+  catch(e){toast("Lỗi: "+e);}
+};
+document.getElementById("btn-delete-token").onclick=async()=>{
+  if(!confirm("Xóa Cloudflare token đã lưu và stop tunnel?"))return;
+  try{await call("delete_token");toast("Đã xóa token");refresh();}catch(e){toast("Lỗi: "+e);}
+};
+document.getElementById("btn-reveal-key").onclick=async()=>{
+  if(revealedKey){revealedKey=null;document.getElementById("btn-reveal-key").textContent="Hiện";refresh();return;}
+  revealedKey=await call("reveal_api_key");
+  document.getElementById("c-apikey").value=revealedKey;
+  document.getElementById("btn-reveal-key").textContent="Ẩn";
+};
+document.getElementById("btn-copy-key").onclick=async()=>{
+  copyText(revealedKey||await call("reveal_api_key"),"API key");
+};
+document.getElementById("btn-regen-key").onclick=async()=>{
+  if(!confirm("Gen API key mới? Key cũ mất hiệu lực NGAY, Emi sẽ không gọi được nữa cho tới khi cập nhật key mới."))return;
+  try{await call("regenerate_api_key");revealedKey=null;toast("Đã gen key mới");refresh();}
+  catch(e){toast("Lỗi: "+e);}
+};
+document.getElementById("c-autostart").onchange=async(e)=>{
+  try{await call("set_autostart",{enabled:e.target.checked});toast(e.target.checked?"Đã bật autostart":"Đã tắt autostart");}
+  catch(err){toast("Lỗi autostart: "+err);e.target.checked=!e.target.checked;}
+};
+document.querySelectorAll("[data-copy]").forEach(b=>b.onclick=()=>{
+  copyText(document.getElementById(b.dataset.copy).textContent,"endpoint");
+});
+document.getElementById("btn-copy-auth").onclick=async()=>{
+  copyText("Authorization: Bearer "+(revealedKey||await call("reveal_api_key")),"header xác thực");
+};
+document.getElementById("btn-copy-json").onclick=async()=>{
+  const key=revealedKey||await call("reveal_api_key");
+  const endpoint=state.hostname?`https://${state.hostname}/mcp`:"";
+  copyText(JSON.stringify({mcpServers:{[state.agent_name]:{url:endpoint,transport:"streamable-http",headers:{Authorization:"Bearer "+key}}}},null,2),"JSON MCP");
+};
+document.getElementById("h-filter").oninput=renderHistory;
+document.getElementById("btn-refresh-history").onclick=refresh;
+document.getElementById("btn-save-permissions").onclick=async()=>{
+  try{
+    await call("save_permissions",{
+      mode:document.getElementById("p-mode").value,
+      allowedRoots:document.getElementById("p-roots").value.split("\n")});
+    toast("Đã lưu quyền & thư mục");refresh();
+  }catch(e){toast("Lỗi: "+e);}
+};
+document.getElementById("btn-copy-diag").onclick=()=>{
+  const d=state.diagnostics;
+  copyText(JSON.stringify({version:state.version,agent_name:state.agent_name,server_status:state.server_status,
+    tunnel_state:state.tunnel.state,permission_mode:state.permission_mode,diagnostics:d},null,2),"báo cáo chẩn đoán");
+};
+
+(async()=>{
+  await refresh();
+  try{document.getElementById("c-autostart").checked=!!await call("get_autostart");}catch(e){}
+  if(!MOCK) setInterval(refresh,3000);
+})();
+</script>
+</body>
+</html>

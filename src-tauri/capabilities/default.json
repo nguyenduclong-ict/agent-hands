@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Main window capability. App-defined commands are not ACL-gated; autostart is driven from Rust.","identifier":"default","permissions":["core:default"],"windows":["main"]}
