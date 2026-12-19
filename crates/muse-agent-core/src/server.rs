@@ -30,6 +30,27 @@ pub fn tool_definitions() -> serde_json::Value {
     ])
 }
 
+/// MCP protocol versions this server can speak, newest first.
+/// Muse's custom-connector MCP client only accepts the 2025-* versions,
+/// so echoing a fixed 2024-11-05 made initialize fail before any tool call.
+const SUPPORTED_PROTOCOLS: [&str; 4] = [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+fn negotiate_protocol(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(v) => SUPPORTED_PROTOCOLS
+            .iter()
+            .copied()
+            .find(|supported| *supported == v)
+            .unwrap_or(SUPPORTED_PROTOCOLS[0]),
+        None => SUPPORTED_PROTOCOLS[0],
+    }
+}
+
 fn host_allowed(agent: &Agent, headers: &HeaderMap) -> bool {
     let host = headers
         .get("host")
@@ -104,15 +125,21 @@ async fn mcp_post(
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
     match method {
-        "initialize" => Json(serde_json::json!({
-            "jsonrpc":"2.0","id":id,
-            "result":{
-                "protocolVersion":"2024-11-05",
-                "capabilities":{"tools":{}},
-                "serverInfo":{"name":"muse-agent","version":VERSION}
-            }
-        }))
-        .into_response(),
+        "initialize" => {
+            let requested = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str());
+            Json(serde_json::json!({
+                "jsonrpc":"2.0","id":id,
+                "result":{
+                    "protocolVersion":negotiate_protocol(requested),
+                    "capabilities":{"tools":{}},
+                    "serverInfo":{"name":"muse-agent","version":VERSION}
+                }
+            }))
+            .into_response()
+        }
         "notifications/initialized" | "notifications/cancelled" => {
             StatusCode::ACCEPTED.into_response()
         }
@@ -217,6 +244,19 @@ pub fn start(agent: Arc<Agent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_negotiation_matches_muse_client() {
+        // Muse's custom-connector MCP client accepts only these three.
+        for v in ["2025-11-25", "2025-06-18", "2025-03-26"] {
+            assert_eq!(negotiate_protocol(Some(v)), v);
+        }
+        // Older clients still get the version they asked for.
+        assert_eq!(negotiate_protocol(Some("2024-11-05")), "2024-11-05");
+        // Unknown or missing: offer our newest; client decides.
+        assert_eq!(negotiate_protocol(Some("1999-01-01")), "2025-11-25");
+        assert_eq!(negotiate_protocol(None), "2025-11-25");
+    }
 
     #[tokio::test]
     async fn auth_and_pause() {

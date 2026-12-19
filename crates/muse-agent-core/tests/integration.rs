@@ -88,13 +88,27 @@ async fn health_tools_list_and_call() {
     assert!(list.contains("system_status"), "{list}");
     assert!(list.contains("run_background"), "{list}");
 
-    // initialize.
+    // initialize exactly as Muse's custom-connector MCP client does:
+    // it rejects any negotiated protocol outside 2025-11-25/2025-06-18/2025-03-26.
     let init = post_mcp(
         port,
         Some(&key),
-        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"muse-custom-connector","version":"1"}}}"#,
     );
     assert!(init.contains("muse-agent"), "{init}");
+    assert!(
+        init.contains(r#""protocolVersion":"2025-11-25""#),
+        "initialize must negotiate a Muse-supported protocol: {init}"
+    );
+    assert!(init.contains(r#""capabilities":{"tools":{}}"#), "{init}");
+
+    // notifications/initialized must be accepted with 202 (no body needed).
+    let notified = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+    );
+    assert!(notified.contains("202"), "{notified}");
 
     // tools/call read_file inside allowed root.
     let call = post_mcp(
