@@ -369,11 +369,8 @@ first; install over it so migration sources stay intact.
 
 `.github/workflows/release.yml` runs **only** on tags `v*` and manual
 dispatch (no CI on push/PR — boss's standing rule; local tests are
-recorded instead). Jobs run **in parallel** (2026-12-20: they used
-to be sequential, adding the whole ubuntu job — 4m22s of a 15m14s
-v0.2.0 release — to the wall clock): (1) check+test on ubuntu
-(`cargo test -p muse-device-agent-core`, `cargo check --workspace
---all-targets`, Tauri Linux deps installed), (2) Windows NSIS build via
+recorded instead). Jobs: only the Windows build (check+test removed 2026-12-20; they used
+to run check+test on ubuntu in parallel): Windows NSIS build via
 tauri-apps/tauri-action publishing a non-draft GitHub Release with the
 `.exe` attached. The workflow fails if the tag does not match the
 version in `src-tauri/tauri.conf.json`.
