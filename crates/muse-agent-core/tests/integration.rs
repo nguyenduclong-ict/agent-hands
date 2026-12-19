@@ -3,7 +3,19 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 fn http(port: u16, request: &str) -> String {
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // Server binds asynchronously; retry connect briefly instead of
+    // racing it (flaky ConnectionRefused on CI).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut stream = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => break s,
+            Err(e) if std::time::Instant::now() < deadline => {
+                let _ = e;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => panic!("connect to test server failed: {e}"),
+        }
+    };
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
