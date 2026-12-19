@@ -30,7 +30,7 @@
   nav button{background:none;border:none;border-left:3px solid transparent;text-align:left;color:var(--text);padding:7px 10px;cursor:pointer;font-size:14px;font-family:inherit}
   nav button:hover{background:#efefec}
   nav button.active{border-left-color:var(--accent);background:#efefec;font-weight:600}
-  main{flex:1;min-width:0;min-height:0;padding:16px 24px 40px;overflow-y:scroll;scrollbar-gutter:stable}
+  main{flex:1;min-width:0;min-height:0;padding:16px 24px;overflow-y:auto;scrollbar-gutter:stable}
   section.tab{display:none}
   section.tab.active{display:block}
   h2{margin:4px 0 16px;font-size:17px;font-weight:600}
@@ -71,30 +71,46 @@
   .progress{height:6px;border-radius:3px;background:#e8e8e4;overflow:hidden;margin:10px 0}
   .progress>div{height:100%;background:var(--accent);transition:width .4s}
   .cfd-block{border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:12px 2px;margin:14px 0}
-  /* History master-detail: list scrolls on its own, detail stays
-     pinned beside it; narrow screens get a slide-over panel. */
-  .hist-layout{display:flex;gap:16px;align-items:flex-start}
-  .hist-list{flex:1 1 52%;min-width:0;max-height:calc(100vh - 250px);overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff}
-  .hist-detail{flex:1 1 48%;min-width:0;position:sticky;top:12px;max-height:calc(100vh - 130px);overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff;padding:12px 14px}
+  /* History master-detail (fix 2026-12-20, v0.3.0 narrow-window bug):
+     grid with a hard floor under the detail column — the old flex
+     52/48 split let the long nowrap summary column squeeze detail
+     down to a one-character-wide strip in WebView2. The tab is a
+     full-height column so the pager is always visible; only the
+     list (and detail) scroll, never the page. Below 1100px the
+     detail becomes a slide-over panel instead of a squeezed column. */
+  #tab-history.active,#tab-jobs.active{display:flex;flex-direction:column;height:100%}
+  #tab-history h2,#tab-history .hist-filters,#tab-jobs h2{flex:0 0 auto}
+  .hist-layout,.jobs-layout{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(340px,400px);gap:16px;align-items:stretch}
+  .jobs-list th:nth-child(1){width:92px}
+  .jobs-list th:nth-child(3){width:92px}
+  .jobs-list th:nth-child(4){width:64px}
+  .job-row{cursor:pointer}
+  .job-row:hover{background:#f3f3f0}
+  .job-row.selected{background:#e5effa}
+  .hist-main{min-width:0;min-height:0;display:flex;flex-direction:column}
+  .hist-list{flex:1 1 auto;min-height:0;overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff}
+  .hist-detail{min-width:340px;min-height:0;overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff;padding:12px 14px}
   .hist-detail h3{border-top:none;margin-top:4px;padding-top:0}
-  .hist-list table{table-layout:fixed}
-  .hist-list th:nth-child(1){width:104px}
-  .hist-list th:nth-child(2){width:98px}
+  .hist-detail .card .label{flex:0 0 110px}
+  .hist-list table{table-layout:fixed;width:100%}
+  .hist-list th,.hist-list td{padding:8px}
+  .hist-list th:nth-child(1){width:92px}
+  .hist-list th:nth-child(2){width:138px}
   .hist-list th:nth-child(4){width:72px}
   .hist-list td{overflow:hidden;text-overflow:ellipsis}
   .hist-list td.mono{word-break:normal;white-space:nowrap}
-  .hist-list td.summary{white-space:nowrap}
+  .hist-list td.summary{white-space:nowrap;max-width:0}
   .hist-row{cursor:pointer}
   .hist-row:hover{background:#f3f3f0}
   .hist-row.selected{background:#e5effa}
-  .hist-pager{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+  .hist-pager{flex:0 0 auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:10px}
   .hist-filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
   .hist-filters input[type=text]{flex:2 1 200px;width:auto}
   .hist-filters select{flex:1 1 130px;width:auto}
-  @media (max-width:900px){
-    .hist-detail{position:fixed;top:0;right:0;bottom:0;width:min(92vw,520px);max-height:none;z-index:40;box-shadow:-2px 0 8px rgba(0,0,0,.18);transform:translateX(105%);transition:transform .18s}
+  @media (max-width:1100px){
+    .hist-layout,.jobs-layout{grid-template-columns:minmax(0,1fr)}
+    .hist-detail{position:fixed;top:0;right:0;bottom:0;width:min(92vw,520px);min-width:0;z-index:40;box-shadow:-2px 0 8px rgba(0,0,0,.18);transform:translateX(105%);transition:transform .18s}
     .hist-detail.open{transform:none}
-    .hist-list{max-height:calc(100vh - 280px)}
   }
 </style>
 </head>
@@ -250,7 +266,7 @@
       <button class="btn secondary" id="btn-refresh-history">Làm mới</button>
     </div>
     <div class="hist-layout">
-      <div style="flex:1 1 52%;min-width:0">
+      <div class="hist-main">
         <div class="hist-list">
           <table>
             <thead><tr><th>Thời gian</th><th>Tool</th><th>Tóm tắt</th><th>Trạng thái</th></tr></thead>
@@ -278,14 +294,19 @@
   <!-- Jobs -->
   <section class="tab" id="tab-jobs">
     <h2>Jobs nền</h2>
-    <div style="overflow:auto">
-    <table>
-      <thead><tr><th>Bắt đầu</th><th>Lệnh</th><th>Trạng thái</th><th>Mã thoát</th><th></th></tr></thead>
-      <tbody id="j-body"></tbody>
-    </table>
+    <div class="jobs-layout">
+      <div class="hist-main">
+        <div class="hist-list jobs-list">
+          <table>
+            <thead><tr><th>Bắt đầu</th><th>Lệnh</th><th>Trạng thái</th><th>Mã thoát</th></tr></thead>
+            <tbody id="j-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="hist-detail" id="j-detail">
+        <div class="muted">Chọn một job ở danh sách để xem log đầy đủ.</div>
+      </div>
     </div>
-    <h3>Log job</h3>
-    <pre id="j-log" class="mono">Chọn “Xem log” ở một job.</pre>
   </section>
 
   <!-- Permissions -->
@@ -347,7 +368,7 @@ const mockState = {
     {id:"5",time:"2026-12-19 12:37:02 UTC",tool:"auth",args:{},duration_ms:0,status:"auth_failure",detail:"Invalid or missing API key"}
   ],
   jobs:[
-    {id:"job-1",command:"npm run render:full",cwd:"D:\\projects\\seventh-chair",status:"running",exit_code:null,started_time:"2026-12-19 12:41:03 UTC"},
+    {id:"job-1",command:"cd C:\\Users\\Administrator\\Desktop\\Code\\video-tools && npm run render:full -- --project two-loose-strings-sandbag-elevator --chunks 14",cwd:"D:\\projects\\seventh-chair",status:"running",exit_code:null,started_time:"2026-12-19 12:41:03 UTC"},
     {id:"job-2",command:"ffmpeg -i in.mp4 -c:v h264_nvenc out.mp4",cwd:"D:\\projects",status:"done",exit_code:0,started_time:"2026-12-19 12:20:11 UTC"},
     {id:"job-3",command:"node qa.js",cwd:"D:\\projects",status:"interrupted",exit_code:null,started_time:"2026-12-19 11:58:40 UTC"}
   ],
@@ -614,7 +635,7 @@ async function loadHistory(){
   if(histPage>=pages){histPage=pages-1;}
   document.getElementById("h-body").innerHTML=res.items.map(h=>`
     <tr class="hist-row${h.id===histSelectedId?" selected":""}" data-action="history-detail" data-id="${esc(h.id)}">
-      <td class="small" style="white-space:nowrap" title="${esc(h.time)}">${esc(h.time.slice(5,19))}</td>
+      <td class="small" style="white-space:nowrap" title="${esc(h.time)}">${esc(h.time.slice(5,16))}</td>
       <td class="mono">${esc(h.tool)}</td>
       <td class="mono small summary" title="${esc(h.summary)}">${esc(h.summary)}</td>
       <td class="status-${esc(h.status)}"><b>${esc(h.status)}</b><div class="muted small">${h.duration_ms} ms</div></td>
@@ -657,24 +678,44 @@ async function showHistoryDetail(id){
 }
 function renderHistory(){ /* rows load via loadHistory(); kept for render() hook */ }
 
+let jobSelectedId=null;
 function renderJobs(){
   document.getElementById("j-body").innerHTML=(state.jobs||[]).map(j=>`
-    <tr>
-      <td class="small">${esc(j.started_time)}</td>
-      <td class="mono small">${esc(j.command)}<div class="muted">${esc(j.cwd)}</div></td>
+    <tr class="job-row${j.id===jobSelectedId?" selected":""}" data-action="job-detail" data-id="${esc(j.id)}">
+      <td class="small" style="white-space:nowrap" title="${esc(j.started_time)}">${esc(j.started_time.slice(5,16))}</td>
+      <td class="mono small summary" title="${esc(j.command)}">${esc(j.command)}</td>
       <td><b>${esc(j.status)}</b></td>
       <td>${j.exit_code??"—"}</td>
-      <td><div class="row">
-        <button class="btn secondary small" data-action="job-log" data-id="${esc(j.id)}">Xem log</button>
-        ${j.status==="running"?`<button class="btn danger small" data-action="kill-job" data-id="${esc(j.id)}">Kill</button>`:""}
-      </div></td>
-    </tr>`).join("")||'<tr><td colspan="5" class="muted">Chưa có job nào.</td></tr>';
+    </tr>`).join("")||'<tr><td colspan="4" class="muted">Chưa có job nào.</td></tr>';
 }
-async function showJobLog(id){
+async function showJobDetail(id){
+  jobSelectedId=id;
+  document.querySelectorAll(".job-row").forEach(r=>
+    r.classList.toggle("selected",r.dataset.id===id));
+  const box=document.getElementById("j-detail");
+  box.classList.add("open");
+  const j=(state.jobs||[]).find(x=>x.id===id)||{id,command:"",cwd:"",status:"",exit_code:null,started_time:""};
+  box.innerHTML=`
+    <div class="row"><h3 style="flex:1">Chi tiết job</h3>
+      <button class="btn secondary small" data-action="job-detail" data-id="${esc(id)}">Làm mới log</button>
+      ${j.status==="running"?`<button class="btn danger small" data-action="kill-job" data-id="${esc(id)}">Kill</button>`:""}
+      <button class="btn secondary small" data-action="job-close">Đóng</button>
+    </div>
+    <div class="grid">
+      <div class="card"><div class="label">Lệnh</div><div class="value mono">${esc(j.command)}</div></div>
+      <div class="card"><div class="label">Thư mục</div><div class="value mono">${esc(j.cwd)}</div></div>
+      <div class="card"><div class="label">Trạng thái</div><div class="value" id="j-detail-status">${esc(j.status)}</div></div>
+      <div class="card"><div class="label">Bắt đầu</div><div class="value">${esc(j.started_time)}</div></div>
+      <div class="card"><div class="label">Mã thoát</div><div class="value">${j.exit_code??"—"}</div></div>
+    </div>
+    <h3>Log</h3>
+    <pre class="mono" id="j-log">Đang tải log…</pre>`;
   try{
     const out=await call("get_job_output",{id});
-    document.getElementById("j-log").textContent=
-      `[${out.status}] job ${id}\n`+(out.output||"(log trống)");
+    const log=document.getElementById("j-log");
+    if(log) log.textContent=out.output||"(log trống)";
+    const st=document.getElementById("j-detail-status");
+    if(st&&out.status) st.textContent=out.status;
   }catch(e){toast("Lỗi: "+e);}
 }
 async function killJob(id){
@@ -698,7 +739,8 @@ document.addEventListener("click",e=>{
   else if(d.action==="history-close") document.getElementById("h-detail").classList.remove("open");
   else if(d.action==="history-copy-output") copyText(histDetail?(histDetail.output||""):"","output");
   else if(d.action==="history-copy-detail") copyText(histDetail?JSON.stringify(histDetail,null,2):"","chi tiết");
-  else if(d.action==="job-log") showJobLog(d.id);
+  else if(d.action==="job-detail") showJobDetail(d.id);
+  else if(d.action==="job-close") document.getElementById("j-detail").classList.remove("open");
   else if(d.action==="kill-job") killJob(d.id);
 });
 
@@ -860,6 +902,7 @@ document.getElementById("btn-copy-diag").onclick=()=>{
   await loadHistory();
   const histParam=new URLSearchParams(location.search).get("hist");
   if(histParam==="detail") showHistoryDetail("3");
+  if(new URLSearchParams(location.search).get("job")==="detail") showJobDetail("job-1");
   if(histParam==="error") showHistoryDetail("4");
   if(histParam==="page2"){histPage=1;await loadHistory();}
   if(histParam==="filter"){
