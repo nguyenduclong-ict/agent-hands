@@ -215,10 +215,13 @@ pub fn router(agent: Arc<Agent>) -> Router {
 /// Bind 127.0.0.1:<port> and serve in a background task.
 /// Returns once bound (or records the bind error in server_status).
 pub fn start(agent: Arc<Agent>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        crate::util::register_runtime_handle(handle);
+    }
     let cfg = agent.config();
     let port = cfg.port;
     let bind = cfg.bind_address.clone();
-    tokio::spawn(async move {
+    crate::util::spawn_detached(async move {
         let ip: std::net::IpAddr = bind.parse().unwrap_or_else(|_| [127, 0, 0, 1].into());
         let addr = std::net::SocketAddr::new(ip, port);
         match tokio::net::TcpListener::bind(addr).await {

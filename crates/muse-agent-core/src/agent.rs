@@ -47,6 +47,7 @@ pub struct Agent {
     auth_locked_until: Mutex<Option<Instant>>,
     server_status: Mutex<String>,
     server_shutdown: Mutex<Option<oneshot::Sender<()>>>,
+    diag_cache: Mutex<Option<(Instant, crate::diagnostics::Diagnostics)>>,
 }
 
 impl Agent {
@@ -78,6 +79,7 @@ impl Agent {
             auth_locked_until: Mutex::new(None),
             server_status: Mutex::new("stopped".into()),
             server_shutdown: Mutex::new(None),
+            diag_cache: Mutex::new(None),
         })
     }
 
@@ -258,7 +260,9 @@ impl Agent {
             ),
         );
         let agent = self.clone();
-        tokio::spawn(async move {
+        // Sync Tauri commands have no Tokio runtime: never bare
+        // tokio::spawn here (v0.1.1 download-button bug).
+        crate::util::spawn_detached(async move {
             let manager = agent.cloudflared.clone();
             let result = tokio::task::spawn_blocking(move || manager.download_blocking()).await;
             match result {
@@ -491,7 +495,7 @@ impl Agent {
 
         match name {
             "system_status" => {
-                let diag = crate::diagnostics::collect(&self.data_dir, &self.cloudflared);
+                let diag = self.diagnostics_fresh();
                 Ok(serde_json::json!({
                     "agent_name": cfg.agent_name,
                     "version": VERSION,
@@ -729,10 +733,30 @@ impl Agent {
         }
     }
 
+    /// Fresh diagnostics (spawns nvidia-smi / cloudflared --version);
+    /// refreshes the cache. Used by the system_status tool.
+    fn diagnostics_fresh(&self) -> crate::diagnostics::Diagnostics {
+        let diag = crate::diagnostics::collect(&self.data_dir, &self.cloudflared);
+        *self.diag_cache.lock().unwrap() = Some((Instant::now(), diag.clone()));
+        diag
+    }
+
+    /// Cached diagnostics for the 3s UI refresh: probes run at most
+    /// once per 60s instead of on every get_state (v0.1.1 flashing
+    /// terminal bug; CREATE_NO_WINDOW is the other half of the fix).
+    fn diagnostics_cached(&self) -> crate::diagnostics::Diagnostics {
+        if let Some((at, diag)) = &*self.diag_cache.lock().unwrap() {
+            if at.elapsed() < std::time::Duration::from_secs(60) {
+                return diag.clone();
+            }
+        }
+        self.diagnostics_fresh()
+    }
+
     // ---- UI state / test connection ---------------------------------------
     pub fn state_snapshot(&self) -> serde_json::Value {
         let cfg = self.config();
-        let diag = crate::diagnostics::collect(&self.data_dir, &self.cloudflared);
+        let diag = self.diagnostics_cached();
         serde_json::json!({
             "version": VERSION,
             "agent_name": cfg.agent_name,

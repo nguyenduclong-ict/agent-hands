@@ -73,13 +73,13 @@ fn disk_free_mb(path: &std::path::Path) -> Option<u64> {
 }
 
 fn gpu_info() -> Option<String> {
-    let out = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total,memory.used",
-            "--format=csv,noheader",
-        ])
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.total,memory.used",
+        "--format=csv,noheader",
+    ]);
+    crate::util::no_window_std(&mut cmd);
+    let out = cmd.output().ok()?;
     if out.status.success() {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !s.is_empty() {
@@ -112,9 +112,10 @@ pub fn collect(
 ) -> Diagnostics {
     let cloudflared_path = cloudflared.locate_trusted();
     let cloudflared_version = cloudflared_path.as_ref().and_then(|p| {
-        std::process::Command::new(p)
-            .arg("--version")
-            .output()
+        let mut cmd = std::process::Command::new(p);
+        cmd.arg("--version");
+        crate::util::no_window_std(&mut cmd);
+        cmd.output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())

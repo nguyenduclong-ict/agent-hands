@@ -39,6 +39,7 @@ pub fn shell_command(command: &str) -> Command {
     {
         let mut c = Command::new("cmd");
         c.args(["/C", command]);
+        crate::util::no_window_tokio(&mut c);
         c
     }
     #[cfg(not(windows))]
@@ -58,9 +59,10 @@ pub fn kill_process_tree(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output();
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        crate::util::no_window_std(&mut cmd);
+        let _ = cmd.output();
     }
 }
 
@@ -235,7 +237,7 @@ impl JobManager {
             .insert(id.clone(), child.clone());
 
         let mgr = self.clone();
-        tokio::spawn(async move {
+        crate::util::spawn_detached(async move {
             let status = {
                 let mut guard = child.lock().await;
                 guard.wait().await
@@ -292,7 +294,7 @@ fn spawn_log_pump<R>(reader: R, log_path: PathBuf)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
+    crate::util::spawn_detached(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Ok(mut f) = std::fs::OpenOptions::new()

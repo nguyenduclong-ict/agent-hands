@@ -164,8 +164,10 @@ pub fn local_copy_trusted(
 
 /// Run `<binary> --version`; Ok(trimmed stdout) on success.
 pub fn binary_version(path: &Path) -> Result<String, String> {
-    let out = std::process::Command::new(path)
-        .arg("--version")
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version");
+    crate::util::no_window_std(&mut cmd);
+    let out = cmd
         .output()
         .map_err(|e| format!("cannot run {} --version: {e}", path.display()))?;
     if !out.status.success() {
@@ -542,11 +544,14 @@ impl CloudflaredManager {
             let _ = std::fs::remove_dir_all(&extract_dir);
             std::fs::create_dir_all(&extract_dir)
                 .map_err(|e| format!("không tạo được thư mục giải nén: {e}"))?;
-            let status = std::process::Command::new("tar")
+            let mut tar_cmd = std::process::Command::new("tar");
+            tar_cmd
                 .arg("-xzf")
                 .arg(&part)
                 .arg("-C")
-                .arg(&extract_dir)
+                .arg(&extract_dir);
+            crate::util::no_window_std(&mut tar_cmd);
+            let status = tar_cmd
                 .status()
                 .map_err(|e| format!("không chạy được tar để giải nén cloudflared: {e}"))?;
             let extracted = extract_dir.join(cloudflared_file_name());

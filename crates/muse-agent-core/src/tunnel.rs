@@ -107,7 +107,8 @@ impl TunnelSupervisor {
         };
 
         let inner = self.inner.clone();
-        tokio::spawn(async move {
+        // Reachable from sync Tauri commands: no bare tokio::spawn.
+        crate::util::spawn_detached(async move {
             let mut backoff_secs = 2u64;
             loop {
                 {
@@ -125,6 +126,7 @@ impl TunnelSupervisor {
                     .stderr(std::process::Stdio::piped());
                 #[cfg(unix)]
                 cmd.process_group(0);
+                crate::util::no_window_tokio(&mut cmd);
 
                 match cmd.spawn() {
                     Ok(mut child) => {
@@ -137,7 +139,7 @@ impl TunnelSupervisor {
                         Self::push_log(&inner, "cloudflared started".into());
                         if let Some(stdout) = child.stdout.take() {
                             let inner2 = inner.clone();
-                            tokio::spawn(async move {
+                            crate::util::spawn_detached(async move {
                                 let mut lines = BufReader::new(stdout).lines();
                                 while let Ok(Some(line)) = lines.next_line().await {
                                     Self::push_log(&inner2, line);
@@ -146,7 +148,7 @@ impl TunnelSupervisor {
                         }
                         if let Some(stderr) = child.stderr.take() {
                             let inner2 = inner.clone();
-                            tokio::spawn(async move {
+                            crate::util::spawn_detached(async move {
                                 let mut lines = BufReader::new(stderr).lines();
                                 while let Ok(Some(line)) = lines.next_line().await {
                                     Self::push_log(&inner2, line);
@@ -185,5 +187,40 @@ impl TunnelSupervisor {
                 backoff_secs = (backoff_secs * 2).min(30);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (v0.1.1): TunnelSupervisor::start is reachable from
+    /// sync Tauri commands (set_token) with no Tokio runtime on the
+    /// calling thread; it must not panic and must leave "stopped".
+    #[cfg(not(windows))]
+    #[test]
+    fn start_from_plain_thread_does_not_panic() {
+        let sup = TunnelSupervisor::new();
+        let sup2 = sup.clone();
+        let caller = std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            sup2.start("test-token".into(), std::path::PathBuf::from("/bin/true"));
+        });
+        caller.join().unwrap();
+        // /bin/true exits immediately: state moves starting -> error
+        // (restart backoff). Either proves the supervisor task ran.
+        let mut state = String::new();
+        for _ in 0..50 {
+            state = sup.status().state;
+            if state == "error" || state == "running" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        sup.stop();
+        assert!(
+            state == "error" || state == "running" || state == "starting",
+            "unexpected tunnel state: {state}"
+        );
     }
 }

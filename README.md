@@ -229,9 +229,17 @@ UI (mock-state screenshots), Tauri shell compile (Linux).
 
 Not yet verified / not done:
 
-- **Never run on Windows.** Tray, close-to-tray, single-instance, autostart,
-  NSIS installer, `cmd /C` command execution and `taskkill /T /F` tree-kill
-  are cfg-gated Windows code paths that have not executed on Windows.
+- **Windows runtime: first run was v0.1.1 in GPU-VM-1 (2026-12-19).** It
+  surfaced two bugs, both fixed in v0.1.2 but not yet retested on Windows:
+  (1) the cloudflared download button did nothing — sync Tauri commands
+  called `tokio::spawn` with no runtime and panicked; all detached tasks
+  now go through a runtime-safe spawn helper; (2) a terminal window
+  flashed every few seconds — diagnostics probes (nvidia-smi,
+  cloudflared --version) spawned console children without
+  CREATE_NO_WINDOW on every 3s UI refresh; every child spawn now sets
+  CREATE_NO_WINDOW and diagnostics are cached for 60s. Tray,
+  close-to-tray, single-instance, autostart, `cmd /C` and
+  `taskkill /T /F` remain unexercised on Windows.
 - **Windows Credential Manager secret storage is untested** (keyring crate,
   cfg(windows)); Linux uses the DEV-ONLY 0600 file fallback.
 - **cloudflared auto-download** is implemented and real-download-verified

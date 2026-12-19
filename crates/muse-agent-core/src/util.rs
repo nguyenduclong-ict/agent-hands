@@ -166,3 +166,103 @@ mod tests {
         assert!(!r.contains("ma_x"), "{r}");
     }
 }
+
+// ---- runtime-safe spawning --------------------------------------------
+// Sync Tauri commands run outside any Tokio runtime; a bare
+// tokio::spawn there panics ("no reactor running") and the work
+// silently never starts (v0.1.1 download-button bug). All detached
+// tasks go through spawn_detached instead.
+
+static RUNTIME_HANDLE: std::sync::OnceLock<tokio::runtime::Handle> =
+    std::sync::OnceLock::new();
+
+/// Remember the app runtime so sync contexts can spawn onto it.
+/// Called from server::start (inside the Tauri async runtime).
+pub fn register_runtime_handle(handle: tokio::runtime::Handle) {
+    let _ = RUNTIME_HANDLE.set(handle);
+}
+
+/// Spawn a detached future from ANY thread: current runtime if
+/// inside one, else the registered app runtime, else a dedicated
+/// thread running its own current-thread runtime.
+pub fn spawn_detached<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+        return;
+    }
+    if let Some(handle) = RUNTIME_HANDLE.get() {
+        handle.spawn(fut);
+        return;
+    }
+    std::thread::spawn(move || {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(fut),
+            Err(e) => eprintln!("muse-agent: cannot build fallback runtime: {e}"),
+        }
+    });
+}
+
+// ---- hidden console windows -------------------------------------------
+// The GUI app has no console; without CREATE_NO_WINDOW every console
+// child (nvidia-smi, cloudflared, cmd, taskkill...) flashes a new
+// terminal window on Windows (v0.1.1 bug: flashing every UI refresh).
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn no_window_std(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+pub fn no_window_tokio(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::*;
+
+    /// Regression (v0.1.1): spawning from a plain std thread with no
+    /// Tokio runtime context must not panic and must run the future.
+    #[test]
+    fn spawn_detached_from_plain_thread() {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let caller = std::thread::spawn(move || {
+            // No runtime on this thread: bare tokio::spawn panics here.
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            spawn_detached(async move {
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(42);
+                })
+                .await
+                .unwrap();
+            });
+        });
+        caller.join().unwrap();
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+            42
+        );
+    }
+}
