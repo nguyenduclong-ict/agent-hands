@@ -10,11 +10,14 @@
      gradients/glow/shadows/pills/all-caps labels. See README design note. */
   :root{--bg:#f7f7f5;--panel:#ffffff;--text:#1b1b1b;--muted:#5d5d5d;--accent:#0f6cbd;--danger:#b3261e;--warn:#8a6100;--ok:#107c41;--border:#d8d8d3;--input-border:#8a8886}
   *{box-sizing:border-box}
-  /* Reserve the scrollbar track permanently: switching between a
-     scrolling tab and a non-scrolling tab must not shift layout. */
-  html{overflow-y:scroll;scrollbar-gutter:stable}
-  body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.45}
-  header{display:flex;align-items:baseline;gap:16px;padding:14px 24px 10px;border-bottom:1px solid var(--border);background:var(--panel);flex-wrap:wrap}
+  /* App shell (boss 2026-12-20): header + sidebar stand still,
+     only the main content area scrolls. The main scroller reserves
+     its scrollbar track permanently (overflow-y:scroll +
+     scrollbar-gutter:stable) so switching between a scrolling tab
+     and a non-scrolling tab never shifts layout sideways. */
+  html,body{height:100%}
+  body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.45;display:flex;flex-direction:column;overflow:hidden}
+  header{flex:0 0 auto;display:flex;align-items:baseline;gap:16px;padding:14px 24px 10px;border-bottom:1px solid var(--border);background:var(--panel);flex-wrap:wrap}
   .logo{display:none}
   header h1{font-size:17px;font-weight:600;margin:0}
   header .sub{color:var(--muted);font-size:12px}
@@ -22,12 +25,12 @@
   .pill{font-size:12px;color:var(--muted);white-space:nowrap}
   .pill::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#a19f9d;margin-right:6px}
   .pill.ok::before{background:var(--ok)} .pill.bad::before{background:var(--danger)} .pill.warn::before{background:#d9a400}
-  .layout{display:flex;align-items:flex-start;max-width:1180px;margin:0 auto}
-  nav{flex:0 0 196px;padding:16px 8px 16px 16px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0}
+  .layout{flex:1 1 auto;min-height:0;display:flex;align-items:stretch;width:100%;max-width:1180px;margin:0 auto}
+  nav{flex:0 0 196px;padding:16px 8px 16px 16px;display:flex;flex-direction:column;gap:2px;overflow-y:auto;scrollbar-gutter:stable}
   nav button{background:none;border:none;border-left:3px solid transparent;text-align:left;color:var(--text);padding:7px 10px;cursor:pointer;font-size:14px;font-family:inherit}
   nav button:hover{background:#efefec}
   nav button.active{border-left-color:var(--accent);background:#efefec;font-weight:600}
-  main{flex:1;min-width:0;padding:16px 24px 40px}
+  main{flex:1;min-width:0;min-height:0;padding:16px 24px 40px;overflow-y:scroll;scrollbar-gutter:stable}
   section.tab{display:none}
   section.tab.active{display:block}
   h2{margin:4px 0 16px;font-size:17px;font-weight:600}
@@ -72,7 +75,7 @@
      pinned beside it; narrow screens get a slide-over panel. */
   .hist-layout{display:flex;gap:16px;align-items:flex-start}
   .hist-list{flex:1 1 52%;min-width:0;max-height:calc(100vh - 250px);overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff}
-  .hist-detail{flex:1 1 48%;min-width:0;position:sticky;top:12px;max-height:calc(100vh - 90px);overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff;padding:12px 14px}
+  .hist-detail{flex:1 1 48%;min-width:0;position:sticky;top:12px;max-height:calc(100vh - 130px);overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff;padding:12px 14px}
   .hist-detail h3{border-top:none;margin-top:4px;padding-top:0}
   .hist-list table{table-layout:fixed}
   .hist-list th:nth-child(1){width:104px}
