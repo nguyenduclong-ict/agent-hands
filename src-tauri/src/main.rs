@@ -80,6 +80,15 @@ fn start_tunnel(state: State<AppState>) -> Result<(), String> {
 
 /// Manual cloudflared download / re-download / retry (gateway only;
 /// core refuses in behind-shared-tunnel mode). Async: UI polls state.
+/// Re-harvest the PowerShell profile environment (blocking up to
+/// 15s, so run it off the UI thread).
+#[tauri::command]
+async fn refresh_env() -> Result<String, String> {
+    tokio::task::spawn_blocking(muse_agent_core::shell_env::harvest)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn download_cloudflared(state: State<AppState>, force: bool) -> Result<(), String> {
     state.agent.download_cloudflared(force)
@@ -162,6 +171,7 @@ fn main() {
             stop_tunnel,
             start_tunnel,
             download_cloudflared,
+            refresh_env,
             test_connection,
             save_permissions,
             resolve_approval,

@@ -39,6 +39,12 @@ pub fn shell_command(command: &str) -> Command {
     {
         let mut c = Command::new("cmd");
         c.args(["/C", command]);
+        // Refreshed PATH (registry + version managers): the agent's
+        // process PATH is a stale logon snapshot, node installed via
+        // fnm/nvm/volta or added later would not be found otherwise.
+        // Full harvested PowerShell env (profile + version managers),
+        // falling back to refreshed registry PATH. See shell_env.rs.
+        c.envs(crate::shell_env::applied_env());
         crate::util::no_window_tokio(&mut c);
         c
     }

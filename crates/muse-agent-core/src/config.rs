@@ -182,10 +182,50 @@ pub fn data_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    // data_local_dir: %LOCALAPPDATA%\muse-agent on Windows (the
-    // auto-downloaded cloudflared lives in <data dir>\bin), same as
-    // data_dir on Linux/macOS.
+    // %LOCALAPPDATA%\muse-agent-data on Windows. NOT "muse-agent":
+    // the NSIS currentUser installer installs the app itself into
+    // %LOCALAPPDATA%\muse-agent, so a data dir with the same name was
+    // wiped by uninstall/upgrade (boss lost settings, v0.1.3).
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("muse-agent")
+        .join("muse-agent-data")
+}
+
+/// One-time migration from the pre-v0.1.5 data dir
+/// (%LOCALAPPDATA%\muse-agent, which collides with the install dir).
+/// Copies settings/history/jobs/cloudflared if the new dir has no
+/// config yet. Best-effort; never deletes the legacy copy.
+pub fn migrate_legacy_data_dir(new_dir: &std::path::Path) {
+    if std::env::var_os("MUSE_AGENT_DATA_DIR").is_some() {
+        return;
+    }
+    if new_dir.join("config.json").exists() {
+        return;
+    }
+    let Some(base) = dirs::data_local_dir() else { return };
+    let legacy = base.join("muse-agent");
+    if !legacy.join("config.json").exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(new_dir);
+    for file in ["config.json", "history.jsonl", "jobs.jsonl"] {
+        let src = legacy.join(file);
+        if src.exists() {
+            let _ = std::fs::copy(&src, new_dir.join(file));
+        }
+    }
+    for sub in ["bin", "logs"] {
+        let src = legacy.join(sub);
+        if src.is_dir() {
+            let dst = new_dir.join(sub);
+            let _ = std::fs::create_dir_all(&dst);
+            if let Ok(entries) = std::fs::read_dir(&src) {
+                for entry in entries.flatten() {
+                    if entry.path().is_file() {
+                        let _ = std::fs::copy(entry.path(), dst.join(entry.file_name()));
+                    }
+                }
+            }
+        }
+    }
 }

@@ -52,6 +52,9 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(data_dir: PathBuf) -> Arc<Self> {
+        crate::config::migrate_legacy_data_dir(&data_dir);
+        // Match boss's interactive PowerShell env for commands/jobs.
+        crate::shell_env::harvest_in_background();
         let _ = std::fs::create_dir_all(&data_dir);
         let config = Config::load(&data_dir.join("config.json"));
         for root in &config.allowed_roots {

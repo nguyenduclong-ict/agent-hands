@@ -243,7 +243,10 @@
     <div id="diag-cloudflared"></div>
     <h3>Log cloudflared gần nhất</h3>
     <pre id="diag-tunnel-log" class="mono">—</pre>
-    <div class="row"><button class="btn secondary" id="btn-copy-diag">Copy báo cáo chẩn đoán (không chứa secret)</button></div>
+    <h3>Môi trường shell</h3>
+    <div class="muted small" style="margin-bottom:10px">Agent harvest môi trường từ PowerShell kèm profile (giống khi anh mở PowerShell) để lệnh/job nhận đủ PATH và biến của fnm/nvm/volta. Harvest sẽ chạy script profile của anh. Nếu harvest lỗi, agent dùng PATH từ registry.</div>
+    <div class="row"><button class="btn secondary" id="btn-refresh-env">Làm mới môi trường</button>
+    <button class="btn secondary" id="btn-copy-diag">Copy báo cáo chẩn đoán (không chứa secret)</button></div>
   </section>
 </main>
 </div>
@@ -256,7 +259,7 @@ let state = null;
 let revealedKey = null;
 
 const mockState = {
-  version:"0.1.4", agent_name:"muse-agent-1", port:8765, hostname:"agent1.example.com",
+  version:"0.1.5", agent_name:"muse-agent-1", port:8765, hostname:"agent1.example.com",
   tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"agent1.example.com -> http://localhost:8765", permission_mode:"normal",
   allowed_roots:["C:\\Users\\ADMIN\\muse-agent-workspace","D:\\projects"],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", paused:false,
@@ -278,10 +281,10 @@ const mockState = {
   approvals:[
     {id:"ap-1",tool:"run_command",summary:"winget install Gyan.FFmpeg",reason:"software installation (matched 'winget install')",requested_time:"2026-12-19 12:41:20 UTC",timeout_secs:120}
   ],
-  cloudflared:{state:"ready",detail:"cloudflared sẵn sàng tại C:\\Users\\ADMIN\\AppData\\Local\\muse-agent\\bin\\cloudflared.exe",pinned_version:"2026.12.2",version:"cloudflared version 2026.12.2 (built 2026-12-16-…)",path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent\\bin\\cloudflared.exe",downloaded_bytes:56006800,total_bytes:56006800,percent:100},
-  diagnostics:{os:"windows",arch:"x86_64",cpu_cores:12,ram_total_mb:32768,ram_available_mb:18944,disk_free_mb:412000,gpu:"NVIDIA GeForce RTX 4060, 8188 MiB, 2310 MiB",cloudflared_path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent\\bin\\cloudflared.exe",cloudflared_version:"cloudflared version 2026.12.2",ffmpeg_present:true,node_present:true},
+  cloudflared:{state:"ready",detail:"cloudflared sẵn sàng tại C:\\Users\\ADMIN\\AppData\\Local\\muse-agent-data\\bin\\cloudflared.exe",pinned_version:"2026.12.2",version:"cloudflared version 2026.12.2 (built 2026-12-16-…)",path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent-data\\bin\\cloudflared.exe",downloaded_bytes:56006800,total_bytes:56006800,percent:100},
+  diagnostics:{os:"windows",arch:"x86_64",cpu_cores:12,ram_total_mb:32768,ram_available_mb:18944,disk_free_mb:412000,gpu:"NVIDIA GeForce RTX 4060, 8188 MiB, 2310 MiB",cloudflared_path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent-data\\bin\\cloudflared.exe",cloudflared_version:"cloudflared version 2026.12.2",ffmpeg_present:true,node_present:true,node_path:"C:\\Users\\ADMIN\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe",ffmpeg_path:"C:\\Users\\ADMIN\\scoop\\shims\\ffmpeg.exe",env_source:"PowerShell profile (pwsh)",env_harvested_at:"2026-12-19 12:40:05 UTC"},
   secret_backend:"Windows Credential Manager",
-  data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent"
+  data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent-data"
 };
 
 const mockParam=new URLSearchParams(location.search).get("mock");
@@ -319,6 +322,7 @@ async function call(cmd, args){
   if(MOCK){
     if(cmd==="get_state") return structuredClone(mockState);
     if(cmd==="get_autostart") return true;
+    if(cmd==="refresh_env"){mockState.diagnostics.env_source="PowerShell profile (pwsh)";mockState.diagnostics.env_harvested_at="2026-12-19 12:45:00 UTC";return "PowerShell profile (pwsh)";}
     if(cmd==="reveal_api_key") return "ma_mockkey_mockkey_mockkey_mockkey_0123456789abcdef";
     if(cmd==="test_connection") return {ok:true,steps:[
       {step:"Local server /health",ok:true,detail:'{"ok":true,"service":"muse-agent"}'},
@@ -480,6 +484,9 @@ function render(){
     ["cloudflared",d.cloudflared_path||"chưa có — bấm Tải cloudflared (chỉ máy gateway)"],
     ["cloudflared version",d.cloudflared_version||"—"],
     ["ffmpeg / node",`${d.ffmpeg_present?"ffmpeg: có":"ffmpeg: không"} · ${d.node_present?"node: có":"node: không"}`],
+    ["node path",d.node_path||"không tìm thấy"],
+    ["ffmpeg path",d.ffmpeg_path||"không tìm thấy"],
+    ["Nguồn môi trường",(d.env_source||"—")+(d.env_harvested_at?` · harvest lúc ${d.env_harvested_at}`:"")],
     ["Thư mục dữ liệu",s.data_dir],["Lưu secret",s.secret_backend],
   ];
   document.getElementById("diag-grid").innerHTML=cards.map(([l,v])=>
@@ -664,6 +671,12 @@ document.getElementById("btn-save-permissions").onclick=async()=>{
       allowedRoots:document.getElementById("p-roots").value.split("\n")});
     toast("Đã lưu quyền & thư mục");refresh();
   }catch(e){toast("Lỗi: "+e);}
+};
+document.getElementById("btn-refresh-env").onclick=async()=>{
+  const b=document.getElementById("btn-refresh-env"); b.disabled=true; b.textContent="Đang harvest môi trường PowerShell…";
+  try{const src=await call("refresh_env");toast("Đã làm mới môi trường: "+src);refresh();}
+  catch(e){toast("Harvest env lỗi: "+e);}
+  b.disabled=false; b.textContent="Làm mới môi trường";
 };
 document.getElementById("btn-copy-diag").onclick=()=>{
   const d=state.diagnostics;

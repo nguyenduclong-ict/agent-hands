@@ -124,7 +124,7 @@ behind-shared-tunnel machine never downloads and never runs cloudflared.
 
 - Resolution order: user-managed copy next to the app exe, then the
   app-managed copy in `<data dir>\bin\cloudflared.exe`
-  (`%LOCALAPPDATA%\muse-agent\bin\` on Windows) **only if it still
+  (`%LOCALAPPDATA%\muse-agent-data\bin\` on Windows) **only if it still
   matches the verified-install sidecar** (`cloudflared.exe.sha256`) and
   the pinned hash, then PATH (user-managed). An untrusted app-managed
   copy is never run; it is replaced by a verified download.
@@ -257,9 +257,30 @@ Not yet verified / not done:
   on Linux (see above), but the Windows download/execute path and the
   supervisor against a real tunnel/token are not yet run on Windows.
   No real token or API key was created or handled.
-- Disk-free and RAM diagnostics return "không đọc được" on Windows in v0.1
-  (Linux /proc + statvfs implemented; Windows probes are TODO).
-- GPU info depends on `nvidia-smi` being on PATH; untested on the VM.
+- Disk-free and RAM diagnostics on Windows use GetDiskFreeSpaceExW /
+  GlobalMemoryStatusEx (v0.1.5, compile-verified by CD; not yet
+  Windows-retested). GPU: nvidia-smi permission-denied in a
+  passthrough VM is distinguished from no-GPU and falls back to the
+  registry display-adapter name (VRAM unavailable without admin; the
+  agent does not need elevation). Diagnostics and spawned commands
+  use a refreshed PATH (registry Machine+User + fnm/nvm/volta/scoop
+  locations) because the autostarted agent's process PATH is a stale
+  logon snapshot. On top of that, the agent harvests the full
+  environment from PowerShell WITH profile at startup and on demand
+  (Diagnostics → "Làm mới môi trường"), VS Code style, so commands
+  and jobs match boss's interactive PowerShell (fnm/nvm/volta vars
+  included). Harvesting runs his own profile scripts, exactly like
+  opening PowerShell; if it fails, the registry PATH fallback stays
+  active and Diagnostics shows which source is in use.
+- **Installer/settings (v0.1.5):** data dir moved to
+  `%LOCALAPPDATA%\muse-agent-data` — it previously collided with the
+  NSIS currentUser install dir `%LOCALAPPDATA%\muse-agent`, so
+  uninstall/upgrade wiped settings. First v0.1.5 start migrates
+  config/history/jobs/cloudflared from the legacy dir. Settings and
+  the Credential Manager secrets now survive uninstall/upgrade. The
+  Tauri NSIS wizard still shows its reinstall page on upgrade
+  (template behaviour, no config to skip it): choose the keep/
+  reinstall option, not uninstall-first.
 - Public-hostname test-connection uses ureq/rustls; untested against a real
   tunnel.
 - Approval popup is in-app (Dashboard/Permissions tabs + pending list), not a

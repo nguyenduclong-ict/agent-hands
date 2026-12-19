@@ -8,6 +8,7 @@ pub mod history;
 pub mod jobs;
 pub mod secrets;
 pub mod server;
+pub mod shell_env;
 pub mod tunnel;
 pub mod util;
 
