@@ -466,6 +466,20 @@ function toast(msg){
 }
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function fmtUptime(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h}h ${m}m`:`${m}m ${s%60}s`}
+// Backend timestamps are UTC strings ("YYYY-MM-DD HH:MM:SS UTC") or unix
+// seconds; the app always shows the machine's local time.
+function fmtLocal(v){
+  let d=null;
+  if(typeof v==="number"&&v>0) d=new Date(v*1000);
+  else if(typeof v==="string"&&v){
+    const m=v.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+    if(m) d=new Date(Date.UTC(+m[1],+m[2]-1,+m[3],+m[4],+m[5],+m[6]));
+  }
+  if(!d||isNaN(d)) return v?String(v):"";
+  const p2=n=>String(n).padStart(2,"0");
+  return `${d.getFullYear()}-${p2(d.getMonth()+1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+}
+function fmtLocalShort(v){return fmtLocal(v).slice(5,16)}
 async function copyText(text,label){
   try{await navigator.clipboard.writeText(text);toast("Đã copy "+(label||""));}
   catch(e){toast("Copy thất bại: "+e);}
@@ -477,7 +491,7 @@ function approvalsHtml(list){
     <div class="approval">
       <div><b>${esc(a.tool)}</b> — ${esc(a.reason)}</div>
       <div class="mono" style="margin:8px 0">${esc(a.summary)}</div>
-      <div class="muted small">Yêu cầu lúc ${esc(a.requested_time)} · tự từ chối sau ${a.timeout_secs}s nếu không duyệt</div>
+      <div class="muted small">Yêu cầu lúc ${esc(fmtLocal(a.requested_time))} · tự từ chối sau ${a.timeout_secs}s nếu không duyệt</div>
       <div class="row" style="margin-top:10px">
         <button class="btn" data-action="resolve-approval" data-id="${esc(a.id)}" data-approve="true">Duyệt cho chạy</button>
         <button class="btn danger" data-action="resolve-approval" data-id="${esc(a.id)}" data-approve="false">Từ chối</button>
@@ -549,7 +563,7 @@ function render(){
   document.getElementById("d-endpoint").textContent=s.hostname?`https://${s.hostname}/mcp`:"Đặt hostname ở tab Kết nối";
   document.getElementById("d-mode").textContent=s.permission_mode;
   document.getElementById("d-jobs").textContent=s.running_jobs;
-  document.getElementById("d-lastcall").textContent=s.last_call_time?("Lần gọi gần nhất: "+s.last_call_time):"Chưa có lần gọi nào";
+  document.getElementById("d-lastcall").textContent=s.last_call_time?("Lần gọi gần nhất: "+fmtLocal(s.last_call_time)):"Chưa có lần gọi nào";
   document.getElementById("d-uptime").textContent=fmtUptime(s.uptime_secs);
   document.getElementById("d-secret-backend").textContent="Lưu secret: "+s.secret_backend;
   const cfdHtml=cloudflaredHtml(s);
@@ -610,7 +624,7 @@ function render(){
     ["ffmpeg / node",`${d.ffmpeg_present?"ffmpeg: có":"ffmpeg: không"} · ${d.node_present?"node: có":"node: không"}`],
     ["node path",d.node_path||"không tìm thấy"],
     ["ffmpeg path",d.ffmpeg_path||"không tìm thấy"],
-    ["Nguồn môi trường",(d.env_source||"—")+(d.env_harvested_at?` · harvest lúc ${d.env_harvested_at}`:"")],
+    ["Nguồn môi trường",(d.env_source||"—")+(d.env_harvested_at?` · harvest lúc ${fmtLocal(d.env_harvested_at)}`:"")],
     ["Thư mục dữ liệu",s.data_dir],["Lưu secret",s.secret_backend],
   ];
   document.getElementById("diag-grid").innerHTML=cards.map(([l,v])=>
@@ -640,7 +654,7 @@ async function loadHistory(){
   if(histPage>=pages){histPage=pages-1;}
   document.getElementById("h-body").innerHTML=res.items.map(h=>`
     <tr class="hist-row${h.id===histSelectedId?" selected":""}" data-action="history-detail" data-id="${esc(h.id)}">
-      <td class="small" style="white-space:nowrap" title="${esc(h.time)}">${esc(h.time.slice(5,16))}</td>
+      <td class="small" style="white-space:nowrap" title="${esc(fmtLocal(h.time))}">${esc(fmtLocalShort(h.time))}</td>
       <td class="mono">${esc(h.tool)}</td>
       <td class="mono small summary" title="${esc(h.summary)}">${esc(h.summary)}</td>
       <td class="status-${esc(h.status)}"><b>${esc(h.status)}</b><div class="muted small">${h.duration_ms} ms</div></td>
@@ -661,7 +675,7 @@ async function showHistoryDetail(id){
   try{h=await call("history_detail",{id});}catch(e){toast("Lỗi: "+e);}
   if(!h){box.innerHTML='<div class="muted">Không tìm thấy mục này (có thể đã bị đẩy khỏi bộ nhớ lịch sử).</div>';return;}
   histDetail=h;
-  const endTime=h.time;
+  const endTime=fmtLocal(h.time);
   box.innerHTML=`
     <div class="row"><h3 style="flex:1">Chi tiết thao tác</h3>
       <button class="btn secondary small" data-action="history-copy-output">Copy output</button>
@@ -671,7 +685,7 @@ async function showHistoryDetail(id){
     <div class="grid">
       <div class="card"><div class="label">Tool</div><div class="value mono">${esc(h.tool)}</div></div>
       <div class="card"><div class="label">Trạng thái</div><div class="value status-${esc(h.status)}">${esc(h.status)}</div></div>
-      <div class="card"><div class="label">Bắt đầu</div><div class="value">${esc(new Date((h.ts*1000)-h.duration_ms).toISOString().replace("T"," ").slice(0,19))} UTC</div></div>
+      <div class="card"><div class="label">Bắt đầu</div><div class="value">${esc(fmtLocal(((h.ts*1000)-h.duration_ms)/1000))}</div></div>
       <div class="card"><div class="label">Kết thúc</div><div class="value">${esc(endTime)}</div></div>
       <div class="card"><div class="label">Thời lượng</div><div class="value">${h.duration_ms} ms</div></div>
     </div>
@@ -699,7 +713,7 @@ function renderJobs(){
     running?`${running} job đang chạy`:"";
   document.getElementById("j-body").innerHTML=jobs.map(j=>`
     <tr class="job-row${j.status==="running"?" running":""}${j.id===jobSelectedId?" selected":""}" data-action="job-detail" data-id="${esc(j.id)}">
-      <td class="small" style="white-space:nowrap" title="${esc(j.started_time)}">${esc(j.started_time.slice(5,16))}</td>
+      <td class="small" style="white-space:nowrap" title="${esc(fmtLocal(j.started_time))}">${esc(fmtLocalShort(j.started_time))}</td>
       <td class="mono small summary" title="${esc(j.command)}">${esc(j.command)}</td>
       <td>${j.status==="running"
         ?`<span class="job-status-running">đang chạy${jobElapsed(j)}</span>`
@@ -745,7 +759,7 @@ async function showJobDetail(id){
       <div class="card"><div class="label">Lệnh</div><div class="value mono">${esc(j.command)}</div></div>
       <div class="card"><div class="label">Thư mục</div><div class="value mono">${esc(j.cwd)}</div></div>
       <div class="card"><div class="label">Trạng thái</div><div class="value" id="j-detail-status">${j.status==="running"?"đang chạy"+jobElapsed(j):esc(j.status)}</div></div>
-      <div class="card"><div class="label">Bắt đầu</div><div class="value">${esc(j.started_time)}</div></div>
+      <div class="card"><div class="label">Bắt đầu</div><div class="value">${esc(fmtLocal(j.started_time))}</div></div>
       <div class="card"><div class="label">Mã thoát</div><div class="value">${j.exit_code??"—"}</div></div>
     </div>
     <h3>Log</h3>
