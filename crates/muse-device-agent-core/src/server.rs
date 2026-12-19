@@ -239,7 +239,13 @@ async fn mcp_post(
             }
             let duration_ms = started.elapsed().as_millis() as u64;
             match result {
-                Ok(value) => {
+                Ok(mut value) => {
+                    // Image results become a real MCP image content
+                    // block; the base64 payload never enters history
+                    // or structuredContent.
+                    let image = value
+                        .as_object_mut()
+                        .and_then(|obj| obj.remove("_image"));
                     let output =
                         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
                     device.record_history_output(
@@ -250,10 +256,18 @@ async fn mcp_post(
                         "",
                         &output,
                     );
+                    let mut content = vec![serde_json::json!({"type":"text","text":value.to_string()})];
+                    if let Some(image) = image {
+                        content.insert(0, serde_json::json!({
+                            "type":"image",
+                            "data":image["data"],
+                            "mimeType":image["mimeType"],
+                        }));
+                    }
                     Json(serde_json::json!({
                         "jsonrpc":"2.0","id":id,
                         "result":{
-                            "content":[{"type":"text","text":value.to_string()}],
+                            "content":content,
                             "structuredContent":value,
                             "isError":false
                         }

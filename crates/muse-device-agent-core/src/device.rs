@@ -1019,6 +1019,38 @@ impl DeviceAgent {
                 let path =
                     crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), &get_str("path")?)?;
                 let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                // Images return an MCP image content block (handled in
+                // server.rs) so the agent can actually see the picture
+                // for review instead of lossy text.
+                let image_mime = match path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("png") => Some("image/png"),
+                    Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+                    Some("webp") => Some("image/webp"),
+                    Some("gif") => Some("image/gif"),
+                    _ => None,
+                };
+                if let Some(mime) = image_mime {
+                    if bytes.len() > 8 * 1024 * 1024 {
+                        return Err(format!(
+                            "Image too large to return inline ({} bytes, cap 8 MiB); use file_link",
+                            bytes.len()
+                        ));
+                    }
+                    return Ok(serde_json::json!({
+                        "path": crate::projects::display_path(&path.to_string_lossy()),
+                        "bytes": bytes.len(),
+                        "sha256": crate::editfile::sha256_hex(&bytes),
+                        "_image": {
+                            "data": crate::uploads::encode_base64(&bytes),
+                            "mimeType": mime,
+                        },
+                    }));
+                }
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let total_lines = text.lines().count();
                 let offset = args

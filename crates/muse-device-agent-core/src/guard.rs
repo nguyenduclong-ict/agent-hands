@@ -93,7 +93,14 @@ pub fn resolve_in_roots(roots: &[String], input: &str) -> Result<PathBuf, String
     let joined = if raw.is_absolute() {
         raw
     } else {
-        canon[0].join(raw)
+        // Relative paths (e.g. /file links, which are relative to the
+        // containing root) must be tried against every root, not just
+        // the first — a file in the second root otherwise 404s.
+        canon
+            .iter()
+            .map(|root| root.join(&raw))
+            .find(|candidate| candidate.exists())
+            .unwrap_or_else(|| canon[0].join(&raw))
     };
 
     // Canonicalize nearest existing ancestor, then re-append the remainder
