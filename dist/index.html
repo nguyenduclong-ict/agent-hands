@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>muse-agent</title>
+<title>muse-device-agent</title>
 <style>
   /* Plain Windows-utility style (boss 2026-12-19: simple, no AI slop).
      Light neutral, hairline rules, small radius, one accent, no
@@ -71,8 +71,8 @@
 <header>
   <div class="logo">M</div>
   <div>
-    <h1>muse-agent <span class="muted" id="hdr-version"></span></h1>
-    <div class="sub" id="hdr-agent">Agent MCP thường trú cho máy ảo GPU của Emi</div>
+    <h1>muse-device-agent <span class="muted" id="hdr-version"></span></h1>
+    <div class="sub" id="hdr-device">Device agent MCP thường trú cho local-vm của Emi</div>
   </div>
   <div class="spacer"></div>
   <span class="pill" id="pill-server">server: …</span>
@@ -118,12 +118,12 @@
   <!-- Connection -->
   <section class="tab" id="tab-connection">
     <h2>Cài đặt kết nối</h2>
-    <div class="notice info"><b>Một máy một agent.</b> Nhiều máy dùng chung <b>một</b> tunnel để tiết kiệm: chỉ <b>một máy gateway</b> chạy cloudflared với token; các máy agent còn lại chọn “Behind shared tunnel”, không chạy cloudflared, và gateway trỏ hostname của từng agent về IP LAN của máy đó. <b>Không chạy cùng một token trên nhiều máy</b> — Cloudflare coi đó là các replica và phân tải request ngẫu nhiên vào sai máy.</div>
-    <label>Tên agent</label>
-    <input type="text" id="c-name" placeholder="muse-agent-1">
+    <div class="notice info"><b>Một máy một device agent.</b> Nhiều máy dùng chung <b>một</b> tunnel để tiết kiệm: chỉ <b>một máy gateway</b> chạy cloudflared với token; các máy device còn lại chọn “Behind shared tunnel”, không chạy cloudflared, và gateway trỏ hostname của từng device về IP LAN của máy đó. <b>Không chạy cùng một token trên nhiều máy</b> — Cloudflare coi đó là các replica và phân tải request ngẫu nhiên vào sai máy.</div>
+    <label>Tên device</label>
+    <input type="text" id="c-name" placeholder="muse-device-1">
     <div class="row">
       <div class="grow"><label>Port local (map với ingress của tunnel)</label><input type="number" id="c-port" min="1024" max="65535"></div>
-      <div class="grow"><label>Public hostname</label><input type="text" id="c-hostname" placeholder="agent1.example.com"></div>
+      <div class="grow"><label>Public hostname</label><input type="text" id="c-hostname" placeholder="device1.example.com"></div>
     </div>
     <label>Chế độ tunnel</label>
     <select id="c-tunnel-mode">
@@ -167,8 +167,8 @@
     <div class="muted small">Gen lại sẽ làm key cũ mất hiệu lực ngay lập tức; Emi phải cập nhật key mới trong két an toàn.</div>
 
     <h3>Khởi động cùng máy</h3>
-    <label class="switch"><input type="checkbox" id="c-autostart"> Chạy muse-agent khi đăng nhập Windows (thu nhỏ xuống khay hệ thống)</label>
-    <div class="muted small">Đóng cửa sổ = thu xuống khay, agent vẫn chạy. Thoát hẳn bằng menu khay hệ thống → Quit.</div>
+    <label class="switch"><input type="checkbox" id="c-autostart"> Chạy muse-device-agent khi đăng nhập Windows (thu nhỏ xuống khay hệ thống)</label>
+    <div class="muted small">Đóng cửa sổ = thu xuống khay, device agent vẫn chạy. Thoát hẳn bằng menu khay hệ thống → Quit.</div>
   </section>
 
   <!-- MCP parameters -->
@@ -244,7 +244,7 @@
     <h3>Log cloudflared gần nhất</h3>
     <pre id="diag-tunnel-log" class="mono">—</pre>
     <h3>Môi trường shell</h3>
-    <div class="muted small" style="margin-bottom:10px">Agent harvest môi trường từ PowerShell kèm profile (giống khi anh mở PowerShell) để lệnh/job nhận đủ PATH và biến của fnm/nvm/volta. Harvest sẽ chạy script profile của anh. Nếu harvest lỗi, agent dùng PATH từ registry.</div>
+    <div class="muted small" style="margin-bottom:10px">Device agent harvest môi trường từ PowerShell kèm profile (giống khi anh mở PowerShell) để lệnh/job nhận đủ PATH và biến của fnm/nvm/volta. Harvest sẽ chạy script profile của anh. Nếu harvest lỗi, device agent dùng PATH từ registry.</div>
     <div class="row"><button class="btn secondary" id="btn-refresh-env">Làm mới môi trường</button>
     <button class="btn secondary" id="btn-copy-diag">Copy báo cáo chẩn đoán (không chứa secret)</button></div>
   </section>
@@ -259,9 +259,9 @@ let state = null;
 let revealedKey = null;
 
 const mockState = {
-  version:"0.1.5", agent_name:"muse-agent-1", port:8765, hostname:"agent1.example.com",
-  tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"agent1.example.com -> http://localhost:8765", permission_mode:"normal",
-  allowed_roots:["C:\\Users\\ADMIN\\muse-agent-workspace","D:\\projects"],
+  version:"0.2.0", device_name:"muse-device-1", port:8765, hostname:"device1.example.com",
+  tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
+  allowed_roots:["C:\\Users\\ADMIN\\muse-device-agent-workspace","D:\\projects"],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", paused:false,
   server_status:"listening on 127.0.0.1:8765",
   tunnel:{state:"running",detail:"cloudflared running",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
@@ -281,10 +281,10 @@ const mockState = {
   approvals:[
     {id:"ap-1",tool:"run_command",summary:"winget install Gyan.FFmpeg",reason:"software installation (matched 'winget install')",requested_time:"2026-12-19 12:41:20 UTC",timeout_secs:120}
   ],
-  cloudflared:{state:"ready",detail:"cloudflared sẵn sàng tại C:\\Users\\ADMIN\\AppData\\Local\\muse-agent-data\\bin\\cloudflared.exe",pinned_version:"2026.12.2",version:"cloudflared version 2026.12.2 (built 2026-12-16-…)",path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent-data\\bin\\cloudflared.exe",downloaded_bytes:56006800,total_bytes:56006800,percent:100},
-  diagnostics:{os:"windows",arch:"x86_64",cpu_cores:12,ram_total_mb:32768,ram_available_mb:18944,disk_free_mb:412000,gpu:"NVIDIA GeForce RTX 4060, 8188 MiB, 2310 MiB",cloudflared_path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent-data\\bin\\cloudflared.exe",cloudflared_version:"cloudflared version 2026.12.2",ffmpeg_present:true,node_present:true,node_path:"C:\\Users\\ADMIN\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe",ffmpeg_path:"C:\\Users\\ADMIN\\scoop\\shims\\ffmpeg.exe",env_source:"PowerShell profile (pwsh)",env_harvested_at:"2026-12-19 12:40:05 UTC"},
+  cloudflared:{state:"ready",detail:"cloudflared sẵn sàng tại C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",pinned_version:"2026.12.2",version:"cloudflared version 2026.12.2 (built 2026-12-16-…)",path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",downloaded_bytes:56006800,total_bytes:56006800,percent:100},
+  diagnostics:{os:"windows",arch:"x86_64",cpu_cores:12,ram_total_mb:32768,ram_available_mb:18944,disk_free_mb:412000,gpu:"NVIDIA GeForce RTX 4060, 8188 MiB, 2310 MiB",cloudflared_path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",cloudflared_version:"cloudflared version 2026.12.2",ffmpeg_present:true,node_present:true,node_path:"C:\\Users\\ADMIN\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe",ffmpeg_path:"C:\\Users\\ADMIN\\scoop\\shims\\ffmpeg.exe",env_source:"PowerShell profile (pwsh)",env_harvested_at:"2026-12-19 12:40:05 UTC"},
   secret_backend:"Windows Credential Manager",
-  data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\muse-agent-data"
+  data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data"
 };
 
 const mockParam=new URLSearchParams(location.search).get("mock");
@@ -312,7 +312,7 @@ if(mockParam==="tunnel-stopped"){
 }
 if(mockParam==="behind"){
   Object.assign(mockState,{tunnel_mode:"behind-shared-tunnel",bind_address:"192.168.100.137",
-    bind_beyond_localhost:true,lan_ips:["192.168.100.137"],hostname:"gpu-vm-2.example.com",agent_name:"muse-agent-gpu2",
+    bind_beyond_localhost:true,lan_ips:["192.168.100.137"],hostname:"gpu-vm-2.example.com",device_name:"muse-device-gpu2",
     ingress_line:"gpu-vm-2.example.com -> http://192.168.100.137:8765",has_token:false,
     server_status:"listening on 192.168.100.137:8765",
     tunnel:{state:"stopped",detail:"Behind shared tunnel — cloudflared runs on the gateway machine",restarts:0,log_tail:[]},
@@ -325,9 +325,9 @@ async function call(cmd, args){
     if(cmd==="refresh_env"){mockState.diagnostics.env_source="PowerShell profile (pwsh)";mockState.diagnostics.env_harvested_at="2026-12-19 12:45:00 UTC";return "PowerShell profile (pwsh)";}
     if(cmd==="reveal_api_key") return "ma_mockkey_mockkey_mockkey_mockkey_0123456789abcdef";
     if(cmd==="test_connection") return {ok:true,steps:[
-      {step:"Local server /health",ok:true,detail:'{"ok":true,"service":"muse-agent"}'},
+      {step:"Local server /health",ok:true,detail:'{"ok":true,"service":"muse-device-agent"}'},
       {step:"Local MCP tools/list (auth)",ok:true,detail:"tools/list OK"},
-      {step:"Public https://agent1.example.com/mcp tools/list",ok:true,detail:"Reachable through tunnel, auth OK"}]};
+      {step:"Public https://device1.example.com/mcp tools/list",ok:true,detail:"Reachable through tunnel, auth OK"}]};
     if(cmd==="stop_tunnel"){mockState.tunnel_enabled=false;mockState.tunnel={state:"stopped",detail:"Tunnel đang tắt — bấm Start tunnel để bật lại.",restarts:0,log_tail:[]};return null;}
     if(cmd==="start_tunnel"){mockState.tunnel_enabled=true;mockState.tunnel={state:"running",detail:"cloudflared running",restarts:0,log_tail:[]};return null;}
     if(cmd==="get_job_output") return {job_id:args.id,status:"running",output:"[render] chunk 7/14 done\n[render] chunk 8/14 …",next_offset:1024};
@@ -407,7 +407,7 @@ function render(){
   if(!state) return;
   const s=state;
   document.getElementById("hdr-version").textContent="v"+s.version+(MOCK?" · MOCK":"");
-  document.getElementById("hdr-agent").textContent=s.agent_name+" · Agent MCP thường trú cho máy ảo GPU của Emi";
+  document.getElementById("hdr-device").textContent=s.device_name+" · Device agent MCP thường trú cho local-vm của Emi";
   const pillServer=document.getElementById("pill-server");
   pillServer.textContent="server: "+s.server_status;
   pillServer.className="pill "+(s.server_status.startsWith("listening")?"ok":"bad");
@@ -447,7 +447,7 @@ function render(){
   }
 
   // Connection (only fill when not being edited)
-  if(document.activeElement.id!=="c-name") document.getElementById("c-name").value=s.agent_name;
+  if(document.activeElement.id!=="c-name") document.getElementById("c-name").value=s.device_name;
   if(document.activeElement.id!=="c-port") document.getElementById("c-port").value=s.port;
   if(document.activeElement.id!=="c-hostname") document.getElementById("c-hostname").value=s.hostname;
   if(document.activeElement.id!=="c-tunnel-mode") document.getElementById("c-tunnel-mode").value=s.tunnel_mode;
@@ -466,7 +466,7 @@ function render(){
   const endpoint=s.hostname?`https://${s.hostname}/mcp`:"(đặt hostname trước)";
   document.getElementById("m-endpoint").textContent=endpoint;
   document.getElementById("m-json").textContent=JSON.stringify({
-    mcpServers:{[s.agent_name]:{url:endpoint,transport:"streamable-http",
+    mcpServers:{[s.device_name]:{url:endpoint,transport:"streamable-http",
       headers:{Authorization:"Bearer "+s.api_key_masked}}}
   },null,2);
 
@@ -575,7 +575,7 @@ function updateBindWarning(){
       "Không bind 0.0.0.0 nếu không thật cần.";
   } else if(mode==="behind-shared-tunnel"){
     box.style.display="block";
-    box.innerHTML="Chế độ Behind shared tunnel mà bind 127.0.0.1 thì máy gateway <b>không tới được</b> agent này. Hãy bind IP LAN của máy (bấm IP LAN phát hiện ở trên) và đặt Windows Firewall chỉ cho IP gateway gọi vào.";
+    box.innerHTML="Chế độ Behind shared tunnel mà bind 127.0.0.1 thì máy gateway <b>không tới được</b> device này. Hãy bind IP LAN của máy (bấm IP LAN phát hiện ở trên) và đặt Windows Firewall chỉ cho IP gateway gọi vào.";
   } else box.style.display="none";
 }
 document.getElementById("c-bind").oninput=updateBindWarning;
@@ -616,7 +616,7 @@ document.getElementById("btn-test").onclick=async()=>{
 document.getElementById("btn-save-connection").onclick=async()=>{
   try{
     await call("save_connection",{
-      agentName:document.getElementById("c-name").value,
+      deviceName:document.getElementById("c-name").value,
       port:parseInt(document.getElementById("c-port").value,10),
       hostname:document.getElementById("c-hostname").value,
       tunnelMode:document.getElementById("c-tunnel-mode").value,
@@ -660,7 +660,7 @@ document.getElementById("btn-copy-auth").onclick=async()=>{
 document.getElementById("btn-copy-json").onclick=async()=>{
   const key=revealedKey||await call("reveal_api_key");
   const endpoint=state.hostname?`https://${state.hostname}/mcp`:"";
-  copyText(JSON.stringify({mcpServers:{[state.agent_name]:{url:endpoint,transport:"streamable-http",headers:{Authorization:"Bearer "+key}}}},null,2),"JSON MCP");
+  copyText(JSON.stringify({mcpServers:{[state.device_name]:{url:endpoint,transport:"streamable-http",headers:{Authorization:"Bearer "+key}}}},null,2),"JSON MCP");
 };
 document.getElementById("h-filter").oninput=renderHistory;
 document.getElementById("btn-refresh-history").onclick=refresh;
@@ -680,7 +680,7 @@ document.getElementById("btn-refresh-env").onclick=async()=>{
 };
 document.getElementById("btn-copy-diag").onclick=()=>{
   const d=state.diagnostics;
-  copyText(JSON.stringify({version:state.version,agent_name:state.agent_name,server_status:state.server_status,
+  copyText(JSON.stringify({version:state.version,device_name:state.device_name,server_status:state.server_status,
     tunnel_state:state.tunnel.state,permission_mode:state.permission_mode,diagnostics:d},null,2),"báo cáo chẩn đoán");
 };
 

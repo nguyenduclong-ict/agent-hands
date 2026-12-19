@@ -2134,11 +2134,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "muse-agent"
-version = "0.1.5"
+name = "muse-device-agent"
+version = "0.2.0"
 dependencies = [
  "anyhow",
- "muse-agent-core",
+ "muse-device-agent-core",
  "serde",
  "serde_json",
  "tauri",
@@ -2149,8 +2149,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "muse-agent-core"
-version = "0.1.5"
+name = "muse-device-agent-core"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",

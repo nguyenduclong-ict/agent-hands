@@ -2,9 +2,9 @@
 //! POST /mcp JSON-RPC (initialize, ping, tools/list, tools/call),
 //! GET /health. Bearer auth, Host validation, no CORS.
 
-use crate::agent::{Agent, VERSION};
+use crate::device::{DeviceAgent, VERSION};
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json},
     routing::{get, post},
@@ -27,18 +27,18 @@ pub fn tool_definitions() -> serde_json::Value {
         {"name":"list_dir","description":"List a directory inside allowed roots","inputSchema":obj(serde_json::json!({"path":{"type":"string"}}), serde_json::json!([]))},
         {"name":"glob","description":"Find files matching a glob pattern (relative to allowed roots)","inputSchema":obj(serde_json::json!({"pattern":{"type":"string"}}), serde_json::json!(["pattern"]))},
         {"name":"grep","description":"Search text (substring or regex) in files inside allowed roots","inputSchema":obj(serde_json::json!({"query":{"type":"string"},"path":{"type":"string"},"regex":{"type":"boolean"}}), serde_json::json!(["query"]))},
+        {"name":"upload_begin","description":"Begin or resume a chunked binary upload into allowed roots. Declare total_bytes and whole-file sha256; overwrite=false (default) refuses existing destinations, overwrite=true needs approval in Normal mode. Returns upload_id and missing chunk indexes.","inputSchema":obj(serde_json::json!({"path":{"type":"string"},"total_bytes":{"type":"integer","minimum":0,"maximum":4294967296u64},"sha256":{"type":"string"},"chunk_bytes":{"type":"integer","minimum":65536,"maximum":2097152},"overwrite":{"type":"boolean"},"upload_id":{"type":"string"}}), serde_json::json!(["path","total_bytes","sha256"]))},
+        {"name":"upload_chunk","description":"Send one upload chunk as standard base64. Duplicate chunks with identical bytes are idempotent; conflicting bytes are rejected.","inputSchema":obj(serde_json::json!({"upload_id":{"type":"string"},"index":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"data_base64":{"type":"string"},"chunk_sha256":{"type":"string"}}), serde_json::json!(["upload_id","index","data_base64"]))},
+        {"name":"upload_status","description":"Upload progress: state, received/missing chunks and bytes.","inputSchema":obj(serde_json::json!({"upload_id":{"type":"string"}}), serde_json::json!(["upload_id"]))},
+        {"name":"upload_complete","description":"Verify whole-file SHA-256 and atomically move the upload into place. Idempotent once completed.","inputSchema":obj(serde_json::json!({"upload_id":{"type":"string"}}), serde_json::json!(["upload_id"]))},
+        {"name":"upload_abort","description":"Abort an upload and delete its temp file.","inputSchema":obj(serde_json::json!({"upload_id":{"type":"string"}}), serde_json::json!(["upload_id"]))},
     ])
 }
 
 /// MCP protocol versions this server can speak, newest first.
 /// Muse's custom-connector MCP client only accepts the 2025-* versions,
 /// so echoing a fixed 2024-11-05 made initialize fail before any tool call.
-const SUPPORTED_PROTOCOLS: [&str; 4] = [
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-];
+const SUPPORTED_PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 fn negotiate_protocol(requested: Option<&str>) -> &'static str {
     match requested {
@@ -51,7 +51,7 @@ fn negotiate_protocol(requested: Option<&str>) -> &'static str {
     }
 }
 
-fn host_allowed(agent: &Agent, headers: &HeaderMap) -> bool {
+fn host_allowed(device: &DeviceAgent, headers: &HeaderMap) -> bool {
     let host = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
@@ -61,16 +61,16 @@ fn host_allowed(agent: &Agent, headers: &HeaderMap) -> bool {
     if host_only == "127.0.0.1" || host_only == "localhost" {
         return true;
     }
-    let configured = agent.config().hostname.to_lowercase();
+    let configured = device.config().hostname.to_lowercase();
     !configured.is_empty() && host_only == configured
 }
 
-async fn health(State(agent): State<Arc<Agent>>) -> impl IntoResponse {
+async fn health(State(device): State<Arc<DeviceAgent>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
-        "service": "muse-agent",
+        "service": "muse-device-agent",
         "version": VERSION,
-        "paused": agent.paused.load(std::sync::atomic::Ordering::SeqCst),
+        "paused": device.paused.load(std::sync::atomic::Ordering::SeqCst),
     }))
 }
 
@@ -84,11 +84,11 @@ async fn mcp_get() -> impl IntoResponse {
 }
 
 async fn mcp_post(
-    State(agent): State<Arc<Agent>>,
+    State(device): State<Arc<DeviceAgent>>,
     headers: HeaderMap,
     body: String,
 ) -> impl IntoResponse {
-    if !host_allowed(&agent, &headers) {
+    if !host_allowed(&device, &headers) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error":"Host header not allowed"})),
@@ -102,7 +102,7 @@ async fn mcp_post(
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
         });
-    if let Err(code) = agent.check_auth(presented) {
+    if let Err(code) = device.check_auth(presented) {
         let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED);
         return (
             status,
@@ -135,7 +135,7 @@ async fn mcp_post(
                 "result":{
                     "protocolVersion":negotiate_protocol(requested),
                     "capabilities":{"tools":{}},
-                    "serverInfo":{"name":"muse-agent","version":VERSION}
+                    "serverInfo":{"name":"muse-device-agent","version":VERSION}
                 }
             }))
             .into_response()
@@ -160,11 +160,12 @@ async fn mcp_post(
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
             let started = Instant::now();
-            let result = agent.call_tool(&name, &args).await;
+            let result = device.call_tool(&name, &args).await;
+            let history_args = sanitize_history_args(&name, &args);
             let duration_ms = started.elapsed().as_millis() as u64;
             match result {
                 Ok(value) => {
-                    agent.record_history(&name, args, duration_ms, "ok", "");
+                    device.record_history(&name, history_args.clone(), duration_ms, "ok", "");
                     Json(serde_json::json!({
                         "jsonrpc":"2.0","id":id,
                         "result":{
@@ -185,7 +186,7 @@ async fn mcp_post(
                     } else {
                         "error"
                     };
-                    agent.record_history(&name, args, duration_ms, status, &e);
+                    device.record_history(&name, history_args, duration_ms, status, &e);
                     Json(serde_json::json!({
                         "jsonrpc":"2.0","id":id,
                         "result":{
@@ -205,20 +206,42 @@ async fn mcp_post(
     }
 }
 
-pub fn router(agent: Arc<Agent>) -> Router {
+/// History must never store upload payloads: replace base64 chunk
+/// data with its length before recording.
+fn sanitize_history_args(name: &str, args: &serde_json::Value) -> serde_json::Value {
+    if name != "upload_chunk" {
+        return args.clone();
+    }
+    let mut clean = args.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        if let Some(data) = obj.remove("data_base64") {
+            let len = data.as_str().map(|s| s.len()).unwrap_or(0);
+            obj.insert(
+                "data_base64_len".into(),
+                serde_json::Value::from(len as u64),
+            );
+        }
+    }
+    clean
+}
+
+pub fn router(device: Arc<DeviceAgent>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/mcp", post(mcp_post).get(mcp_get))
-        .with_state(agent)
+        // A max-size 2 MiB chunk is ~2.8 MB of base64 plus JSON
+        // overhead; axum's 2 MB default would reject it.
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .with_state(device)
 }
 
 /// Bind 127.0.0.1:<port> and serve in a background task.
 /// Returns once bound (or records the bind error in server_status).
-pub fn start(agent: Arc<Agent>) {
+pub fn start(device: Arc<DeviceAgent>) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         crate::util::register_runtime_handle(handle);
     }
-    let cfg = agent.config();
+    let cfg = device.config();
     let port = cfg.port;
     let bind = cfg.bind_address.clone();
     crate::util::spawn_detached(async move {
@@ -226,19 +249,19 @@ pub fn start(agent: Arc<Agent>) {
         let addr = std::net::SocketAddr::new(ip, port);
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
-                agent.set_server_status(format!("listening on {bind}:{port}"));
+                device.set_server_status(format!("listening on {bind}:{port}"));
                 let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-                agent.set_server_shutdown(tx);
-                let app = router(agent.clone());
+                device.set_server_shutdown(tx);
+                let app = router(device.clone());
                 let _ = axum::serve(listener, app)
                     .with_graceful_shutdown(async {
                         let _ = rx.await;
                     })
                     .await;
-                agent.set_server_status("stopped".into());
+                device.set_server_status("stopped".into());
             }
             Err(e) => {
-                agent.set_server_status(format!("bind {bind}:{port} failed: {e}"));
+                device.set_server_status(format!("bind {bind}:{port} failed: {e}"));
             }
         }
     });
@@ -264,14 +287,14 @@ mod tests {
     #[tokio::test]
     async fn auth_and_pause() {
         let dir = tempfile::tempdir().unwrap();
-        let agent = Agent::new(dir.path().to_path_buf());
-        let key = agent.reveal_api_key();
-        assert!(agent.check_auth(Some(&key)).is_ok());
-        assert_eq!(agent.check_auth(Some("wrong")), Err(401));
-        assert_eq!(agent.check_auth(None), Err(401));
+        let device = DeviceAgent::new(dir.path().to_path_buf());
+        let key = device.reveal_api_key();
+        assert!(device.check_auth(Some(&key)).is_ok());
+        assert_eq!(device.check_auth(Some("wrong")), Err(401));
+        assert_eq!(device.check_auth(None), Err(401));
         for _ in 0..12 {
-            let _ = agent.check_auth(Some("wrong"));
+            let _ = device.check_auth(Some("wrong"));
         }
-        assert_eq!(agent.check_auth(Some(&key)), Err(429));
+        assert_eq!(device.check_auth(Some(&key)), Err(429));
     }
 }

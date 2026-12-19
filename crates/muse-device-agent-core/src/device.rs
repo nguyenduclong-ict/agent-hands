@@ -1,9 +1,9 @@
 use crate::classifier::{classify_command, classify_path_write, Verdict};
+use crate::cloudflared::CloudflaredManager;
 use crate::config::{Config, PermissionMode, TunnelMode};
 use crate::history::{History, HistoryEntry};
 use crate::jobs::JobManager;
 use crate::secrets::{SecretStore, Secrets};
-use crate::cloudflared::CloudflaredManager;
 use crate::tunnel::TunnelSupervisor;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ struct ApprovalSlot {
     tx: oneshot::Sender<bool>,
 }
 
-pub struct Agent {
+pub struct DeviceAgent {
     pub data_dir: PathBuf,
     config: RwLock<Config>,
     secrets: Mutex<Secrets>,
@@ -40,6 +40,7 @@ pub struct Agent {
     started: Instant,
     pub history: History,
     pub jobs: Arc<JobManager>,
+    pub uploads: crate::uploads::UploadManager,
     pub tunnel: Arc<TunnelSupervisor>,
     pub cloudflared: Arc<CloudflaredManager>,
     approvals: Mutex<HashMap<String, ApprovalSlot>>,
@@ -50,7 +51,7 @@ pub struct Agent {
     diag_cache: Mutex<Option<(Instant, crate::diagnostics::Diagnostics)>>,
 }
 
-impl Agent {
+impl DeviceAgent {
     pub fn new(data_dir: PathBuf) -> Arc<Self> {
         crate::config::migrate_legacy_data_dir(&data_dir);
         // Match boss's interactive PowerShell env for commands/jobs.
@@ -66,9 +67,10 @@ impl Agent {
             secrets.api_key = crate::util::generate_api_key();
             let _ = secret_store.save(&secrets);
         }
-        Arc::new(Agent {
+        Arc::new(DeviceAgent {
             history: History::load(&data_dir),
             jobs: JobManager::load(&data_dir),
+            uploads: crate::uploads::UploadManager::new(&data_dir),
             tunnel: TunnelSupervisor::new(),
             cloudflared: CloudflaredManager::new(&data_dir),
             data_dir,
@@ -131,7 +133,7 @@ impl Agent {
     /// re-applies tunnel supervision.
     pub async fn save_connection(
         self: &Arc<Self>,
-        agent_name: String,
+        device_name: String,
         port: u16,
         hostname: String,
         tunnel_mode: TunnelMode,
@@ -140,7 +142,7 @@ impl Agent {
         let old = self.config();
         {
             let mut cfg = self.config.write().unwrap();
-            cfg.agent_name = agent_name;
+            cfg.device_name = device_name;
             cfg.port = port;
             cfg.hostname = hostname.trim().to_string();
             cfg.tunnel_mode = tunnel_mode;
@@ -178,7 +180,7 @@ impl Agent {
 
     pub fn apply_tunnel(self: &Arc<Self>) {
         // Only the gateway machine runs cloudflared. Behind-shared-tunnel
-        // agents never download or run it (same token on multiple
+        // devices never download or run it (same token on multiple
         // machines = replicas load-balanced to the wrong machine).
         if self.config().tunnel_mode != TunnelMode::Gateway {
             self.tunnel.stop();
@@ -220,10 +222,8 @@ impl Agent {
             return;
         }
         if self.cloudflared.is_downloading() {
-            self.tunnel.set_state(
-                "downloading",
-                "Đang tải cloudflared chính thức…".into(),
-            );
+            self.tunnel
+                .set_state("downloading", "Đang tải cloudflared chính thức…".into());
             return;
         }
         self.spawn_cloudflared_download(false);
@@ -270,20 +270,20 @@ impl Agent {
                 crate::cloudflared::CLOUDFLARED_VERSION
             ),
         );
-        let agent = self.clone();
+        let device = self.clone();
         // Sync Tauri commands have no Tokio runtime: never bare
         // tokio::spawn here (v0.1.1 download-button bug).
         crate::util::spawn_detached(async move {
-            let manager = agent.cloudflared.clone();
+            let manager = device.cloudflared.clone();
             let result = tokio::task::spawn_blocking(move || manager.download_blocking()).await;
             match result {
                 Ok(Ok(_path)) => {
                     // Binary verified + installed: (re)start tunnel
                     // if still gateway with a token.
-                    agent.apply_tunnel();
+                    device.apply_tunnel();
                 }
                 Ok(Err(e)) => {
-                    agent.tunnel.set_state(
+                    device.tunnel.set_state(
                         "error",
                         format!(
                             "Tải cloudflared thất bại: {e} — bấm Thử tải lại ở Dashboard/Chẩn đoán."
@@ -291,10 +291,9 @@ impl Agent {
                     );
                 }
                 Err(e) => {
-                    agent.tunnel.set_state(
-                        "error",
-                        format!("Tải cloudflared bị lỗi nội bộ: {e}"),
-                    );
+                    device
+                        .tunnel
+                        .set_state("error", format!("Tải cloudflared bị lỗi nội bộ: {e}"));
                 }
             }
         });
@@ -478,7 +477,7 @@ impl Agent {
         );
         match tokio::time::timeout(std::time::Duration::from_secs(timeout), rx).await {
             Ok(Ok(true)) => Ok(()),
-            Ok(Ok(false)) => Err(format!("Denied by user in muse-agent UI ({reason})")),
+            Ok(Ok(false)) => Err(format!("Denied by user in muse-device-agent UI ({reason})")),
             _ => {
                 self.approvals.lock().unwrap().remove(&id);
                 Err(format!(
@@ -521,7 +520,9 @@ impl Agent {
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         if self.paused.load(Ordering::SeqCst) {
-            return Err("muse-agent is PAUSED (kill switch). Resume it in the UI/tray.".into());
+            return Err(
+                "muse-device-agent is PAUSED (kill switch). Resume it in the UI/tray.".into(),
+            );
         }
         let cfg = self.config();
         let roots = &cfg.allowed_roots;
@@ -536,7 +537,9 @@ impl Agent {
             "system_status" => {
                 let diag = self.diagnostics_fresh();
                 Ok(serde_json::json!({
-                    "agent_name": cfg.agent_name,
+                    "device_name": cfg.device_name,
+                    // Pre-rename key, kept for older clients.
+                    "agent_name": cfg.device_name,
                     "version": VERSION,
                     "os": diag.os, "arch": diag.arch, "cpu_cores": diag.cpu_cores,
                     "ram_total_mb": diag.ram_total_mb, "ram_available_mb": diag.ram_available_mb,
@@ -673,6 +676,77 @@ impl Agent {
                 std::fs::write(&path, &content).map_err(|e| e.to_string())?;
                 Ok(serde_json::json!({"path": path.to_string_lossy(), "bytes": content.len()}))
             }
+            "upload_begin" => {
+                let path = crate::guard::resolve_in_roots(roots, &get_str("path")?)?;
+                let total_bytes = args
+                    .get("total_bytes")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("Missing integer argument: total_bytes")?;
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                // Overwriting an existing file needs approval in
+                // Normal mode; a fresh destination follows the usual
+                // path-write classification.
+                let verdict = if overwrite && path.exists() {
+                    Verdict::NeedsApproval(format!(
+                        "upload overwrites existing file {}",
+                        path.display()
+                    ))
+                } else {
+                    classify_path_write(&path)
+                };
+                self.gate(
+                    name,
+                    &format!("upload_begin {} ({total_bytes} bytes)", path.display()),
+                    verdict,
+                    true,
+                )
+                .await?;
+                self.uploads.begin(crate::uploads::BeginRequest {
+                    upload_id: args
+                        .get("upload_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    destination: path,
+                    total_bytes,
+                    chunk_bytes: args.get("chunk_bytes").and_then(|v| v.as_u64()),
+                    sha256: get_str("sha256")?,
+                    overwrite,
+                })
+            }
+            "upload_chunk" => {
+                self.gate(name, "upload_chunk", Verdict::Allow, true)
+                    .await?;
+                self.uploads.chunk(
+                    &get_str("upload_id")?,
+                    args.get("index")
+                        .and_then(|v| v.as_u64())
+                        .ok_or("Missing integer argument: index")?,
+                    args.get("offset").and_then(|v| v.as_u64()),
+                    &get_str("data_base64")?,
+                    args.get("chunk_sha256").and_then(|v| v.as_str()),
+                )
+            }
+            "upload_status" => self.uploads.status(&get_str("upload_id")?),
+            "upload_complete" => {
+                self.gate(name, "upload_complete", Verdict::Allow, true)
+                    .await?;
+                let upload_id = get_str("upload_id")?;
+                // Re-check the destination is still inside the
+                // current allowed roots before it materializes.
+                let status = self.uploads.status(&upload_id)?;
+                if let Some(dest) = status.get("path").and_then(|v| v.as_str()) {
+                    crate::guard::resolve_in_roots(roots, dest)?;
+                }
+                self.uploads.complete(&upload_id)
+            }
+            "upload_abort" => {
+                self.gate(name, "upload_abort", Verdict::Allow, true)
+                    .await?;
+                self.uploads.abort(&get_str("upload_id")?)
+            }
             "run_command" => {
                 let command = get_str("command")?;
                 let cwd = self.resolve_cwd(roots, args)?;
@@ -798,7 +872,8 @@ impl Agent {
         let diag = self.diagnostics_cached();
         serde_json::json!({
             "version": VERSION,
-            "agent_name": cfg.agent_name,
+            "device_name": cfg.device_name,
+            "agent_name": cfg.device_name,
             "port": cfg.port,
             "hostname": cfg.hostname,
             "tunnel_mode": cfg.tunnel_mode.as_str(),
@@ -948,9 +1023,9 @@ fn http_post_local(port: u16, path: &str, api_key: &str, payload: &str) -> Resul
 mod tests {
     use super::*;
 
-    fn temp_agent(name: &str, cfg_json: serde_json::Value) -> (Arc<Agent>, PathBuf) {
+    fn temp_device(name: &str, cfg_json: serde_json::Value) -> (Arc<DeviceAgent>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "muse-agent-test-{name}-{}",
+            "muse-device-agent-test-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -962,54 +1037,58 @@ mod tests {
             serde_json::to_string_pretty(&cfg).unwrap(),
         )
         .unwrap();
-        (Agent::new(dir.clone()), dir)
+        (DeviceAgent::new(dir.clone()), dir)
     }
 
     #[test]
     fn stop_start_round_trip_preserves_mode_and_persists_enabled() {
-        let (agent, dir) = temp_agent(
+        let (device, dir) = temp_device(
             "stop-start",
-            serde_json::json!({"hostname":"agent1.example.com","port":8765,"tunnel_mode":"gateway"}),
+            serde_json::json!({"hostname":"device1.example.com","port":8765,"tunnel_mode":"gateway"}),
         );
         // Old config.json without tunnel_enabled defaults to enabled.
-        assert!(agent.config().tunnel_enabled);
+        assert!(device.config().tunnel_enabled);
 
-        agent.stop_tunnel().unwrap();
-        let cfg = agent.config();
-        assert_eq!(cfg.tunnel_mode, TunnelMode::Gateway, "stop must not change mode");
+        device.stop_tunnel().unwrap();
+        let cfg = device.config();
+        assert_eq!(
+            cfg.tunnel_mode,
+            TunnelMode::Gateway,
+            "stop must not change mode"
+        );
         assert!(!cfg.tunnel_enabled);
         let reloaded = Config::load(&dir.join("config.json"));
         assert_eq!(reloaded.tunnel_mode, TunnelMode::Gateway);
         assert!(!reloaded.tunnel_enabled, "tunnel_enabled=false persisted");
 
         // apply_tunnel while disabled must not start anything.
-        agent.apply_tunnel();
-        let st = agent.tunnel.status();
+        device.apply_tunnel();
+        let st = device.tunnel.status();
         assert_eq!(st.state, "stopped");
         assert!(st.detail.contains("Start tunnel"), "detail: {}", st.detail);
 
-        agent.start_tunnel().unwrap();
-        let cfg = agent.config();
+        device.start_tunnel().unwrap();
+        let cfg = device.config();
         assert_eq!(cfg.tunnel_mode, TunnelMode::Gateway);
         assert!(cfg.tunnel_enabled);
         assert!(Config::load(&dir.join("config.json")).tunnel_enabled);
         // No token in test env: start attempts supervision and reports
         // no-token rather than staying stopped.
-        assert_eq!(agent.tunnel.status().state, "no-token");
+        assert_eq!(device.tunnel.status().state, "no-token");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn ingress_line_gateway_localhost_behind_lan_ip() {
-        let (gw, dir1) = temp_agent(
+        let (gw, dir1) = temp_device(
             "ingress-gw",
-            serde_json::json!({"hostname":"agent1.example.com","port":8765,"tunnel_mode":"gateway","bind_address":"127.0.0.1"}),
+            serde_json::json!({"hostname":"device1.example.com","port":8765,"tunnel_mode":"gateway","bind_address":"127.0.0.1"}),
         );
         assert_eq!(
             gw.ingress_line(),
-            "agent1.example.com -> http://localhost:8765"
+            "device1.example.com -> http://localhost:8765"
         );
-        let (behind, dir2) = temp_agent(
+        let (behind, dir2) = temp_device(
             "ingress-behind",
             serde_json::json!({"hostname":"gpu2.example.com","port":8766,"tunnel_mode":"behind-shared-tunnel","bind_address":"192.168.100.137"}),
         );
@@ -1019,5 +1098,78 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn upload_tools_respect_roots_and_read_only() {
+        let (device, dir) = temp_device(
+            "upload-tools",
+            serde_json::json!({"permission_mode":"full"}),
+        );
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let begin = serde_json::json!({
+            "path": "pushed.bin",
+            "total_bytes": data.len(),
+            "chunk_bytes": crate::uploads::MIN_CHUNK_BYTES,
+            "sha256": crate::uploads::sha256_hex(&data),
+            "upload_id": "tool-upload-1",
+        });
+        let st = device.call_tool("upload_begin", &begin).await.unwrap();
+        assert_eq!(st["state"], "receiving");
+        device
+            .call_tool(
+                "upload_chunk",
+                &serde_json::json!({
+                    "upload_id": "tool-upload-1",
+                    "index": 0,
+                    "offset": 0,
+                    "data_base64": crate::uploads::encode_base64(&data),
+                }),
+            )
+            .await
+            .unwrap();
+        let done = device
+            .call_tool(
+                "upload_complete",
+                &serde_json::json!({"upload_id": "tool-upload-1"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done["state"], "completed");
+        assert_eq!(std::fs::read(dir.join("pushed.bin")).unwrap(), data);
+
+        // Path traversal / outside allowed roots is refused.
+        let escape = serde_json::json!({
+            "path": "../escape.bin",
+            "total_bytes": 1,
+            "sha256": crate::uploads::sha256_hex(b"x"),
+            "upload_id": "tool-upload-2",
+        });
+        assert!(device.call_tool("upload_begin", &escape).await.is_err());
+        assert!(!dir.parent().unwrap().join("escape.bin").exists());
+
+        // Read-only mode blocks upload mutations but allows status.
+        device
+            .save_permissions(
+                PermissionMode::ReadOnly,
+                vec![dir.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+        let begin2 = serde_json::json!({
+            "path": "second.bin",
+            "total_bytes": 1,
+            "sha256": crate::uploads::sha256_hex(b"x"),
+            "upload_id": "tool-upload-3",
+        });
+        let err = device.call_tool("upload_begin", &begin2).await.unwrap_err();
+        assert!(err.contains("Read-only"), "{err}");
+        assert!(device
+            .call_tool(
+                "upload_status",
+                &serde_json::json!({"upload_id": "tool-upload-1"}),
+            )
+            .await
+            .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

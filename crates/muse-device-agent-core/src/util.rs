@@ -133,7 +133,7 @@ pub fn truncate_output(s: String, cap: usize) -> (String, bool) {
     let dropped = s.len() - end;
     (
         format!(
-            "{}\n…[truncated {dropped} bytes by muse-agent output cap]",
+            "{}\n…[truncated {dropped} bytes by muse-device-agent output cap]",
             &s[..end]
         ),
         true,
@@ -173,8 +173,7 @@ mod tests {
 // silently never starts (v0.1.1 download-button bug). All detached
 // tasks go through spawn_detached instead.
 
-static RUNTIME_HANDLE: std::sync::OnceLock<tokio::runtime::Handle> =
-    std::sync::OnceLock::new();
+static RUNTIME_HANDLE: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
 
 /// Remember the app runtime so sync contexts can spawn onto it.
 /// Called from server::start (inside the Tauri async runtime).
@@ -203,7 +202,7 @@ where
             .build()
         {
             Ok(rt) => rt.block_on(fut),
-            Err(e) => eprintln!("muse-agent: cannot build fallback runtime: {e}"),
+            Err(e) => eprintln!("muse-device-agent: cannot build fallback runtime: {e}"),
         }
     });
 }

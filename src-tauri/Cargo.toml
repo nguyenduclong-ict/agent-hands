@@ -1,14 +1,14 @@
 [package]
-name = "muse-agent"
-version = "0.1.5"
+name = "muse-device-agent"
+version = "0.2.0"
 edition = "2021"
-description = "muse-agent — resident MCP agent for Emi's GPU VM"
+description = "muse-device-agent — resident MCP device agent for Emi's local-vm"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-muse-agent-core = { path = "../crates/muse-agent-core" }
+muse-device-agent-core = { path = "../crates/muse-device-agent-core" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"

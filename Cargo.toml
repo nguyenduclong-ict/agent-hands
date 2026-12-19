@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/muse-agent-core", "src-tauri"]
+members = ["crates/muse-device-agent-core", "src-tauri"]
 
 [profile.release]
 opt-level = 2
