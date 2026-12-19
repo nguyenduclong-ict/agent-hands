@@ -17,10 +17,12 @@ pub fn tool_definitions() -> serde_json::Value {
     let obj = |props: serde_json::Value, required: serde_json::Value| serde_json::json!({"type":"object","properties":props,"required":required});
     serde_json::json!([
         {"name":"system_status","description":"Machine status: OS, CPU, RAM, disk, GPU, uptime, running jobs, permission mode","inputSchema":obj(serde_json::json!({}), serde_json::json!([]))},
+        {"name":"list_projects","description":"List project folders on this device: registered projects plus folders discovered inside allowed roots, with git branch, AGENTS.md/MCP-config markers and MCP server names. Pick a project, then pass its id or path as cwd to other tools.","inputSchema":obj(serde_json::json!({}), serde_json::json!([]))},
+        {"name":"get_project_context","description":"One read-only call to start work in a project: instruction files (global ~/.agents/AGENTS.md + project AGENTS.md/CLAUDE.md + nested), skill/agent/command metadata (name/description/path — read the file for the body), MCP servers visible at the cwd, and environment. Pass cwd as project id/name/path (argument or params.cwd).","inputSchema":obj(serde_json::json!({"cwd":{"type":"string"}}), serde_json::json!([]))},
         {"name":"run_command","description":"Run a short shell command inside allowed roots. Timeout + output cap. Use run_background for long work.","inputSchema":obj(serde_json::json!({"command":{"type":"string"},"cwd":{"type":"string"},"timeout_secs":{"type":"integer"}}), serde_json::json!(["command"]))},
         {"name":"run_background","description":"Start a long command as a background job; returns job_id immediately","inputSchema":obj(serde_json::json!({"command":{"type":"string"},"cwd":{"type":"string"},"idempotency_key":{"type":"string"}}), serde_json::json!(["command"]))},
         {"name":"get_job_output","description":"Get job status and log output from a byte offset","inputSchema":obj(serde_json::json!({"job_id":{"type":"string"},"offset":{"type":"integer"}}), serde_json::json!(["job_id"]))},
-        {"name":"list_jobs","description":"List background jobs (newest first)","inputSchema":obj(serde_json::json!({}), serde_json::json!([]))},
+        {"name":"list_jobs","description":"List background jobs (newest first, paginated: limit default 50 max 200, offset, optional status filter; returns jobs,total,limit,offset,has_more)","inputSchema":obj(serde_json::json!({"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0},"status":{"type":"string","enum":["running","done","failed","killed","interrupted"]}}), serde_json::json!([]))},
         {"name":"kill_job","description":"Kill a running background job (whole process tree)","inputSchema":obj(serde_json::json!({"job_id":{"type":"string"}}), serde_json::json!(["job_id"]))},
         {"name":"read_file","description":"Read a text file inside allowed roots (256KB cap). Optional offset (1-based line) + limit (lines) to read a slice; returns sha256, total_lines, line_ending.","inputSchema":obj(serde_json::json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}}), serde_json::json!(["path"]))},
         {"name":"edit_file","description":"Edit ONE file by exact string replacement (Claude Code mechanism): old_string must occur exactly once unless replace_all=true. Optional expected_sha256 (from read_file) refuses stale edits; dry_run returns the diff without writing. Returns diff + edit_id for undo_edit. Edit many files via repeated calls or batch_call.","inputSchema":obj(serde_json::json!({"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"expected_sha256":{"type":"string"},"dry_run":{"type":"boolean"}}), serde_json::json!(["path","old_string","new_string"]))},
@@ -37,6 +39,20 @@ pub fn tool_definitions() -> serde_json::Value {
         {"name":"batch_call","description":"Call several tools in one request (max 20, no nested batch). mode: sequential (default) or parallel; stop_on_error stops a sequential batch at the first failure. Each item passes the same allowed-roots guard and permission classifier as a solo call; sensitive items share one approval for the whole batch. Returns per-item ok/result or error.","inputSchema":obj(serde_json::json!({"calls":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool"]}},"mode":{"type":"string","enum":["sequential","parallel"]},"stop_on_error":{"type":"boolean"}}), serde_json::json!(["calls"]))},
         {"name":"file_link","description":"Get a chat-playable streaming link (GET /file, HTTP Range) for a file inside allowed roots. The URL carries the separate read-only file key, never the MCP API key; links do not expire and die when the file key is rotated in the UI.","inputSchema":obj(serde_json::json!({"path":{"type":"string"}}), serde_json::json!(["path"]))},
     ])
+}
+
+/// Tool names for the UI, derived from tool_definitions() so the MCP
+/// screen and history filter never drift from the real tools/list.
+pub fn tool_names() -> Vec<String> {
+    tool_definitions()
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// MCP protocol versions this server can speak, newest first.
@@ -76,6 +92,35 @@ async fn health(State(device): State<Arc<DeviceAgent>>) -> impl IntoResponse {
         "version": VERSION,
         "paused": device.paused.load(std::sync::atomic::Ordering::SeqCst),
     }))
+}
+
+async fn projects_get(
+    State(device): State<Arc<DeviceAgent>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !host_allowed(&device, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"Host header not allowed"})),
+        )
+            .into_response();
+    }
+    let presented = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        });
+    if let Err(code) = device.check_auth(presented) {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED);
+        return (
+            status,
+            Json(serde_json::json!({"error":"Invalid or missing API key"})),
+        )
+            .into_response();
+    }
+    Json(device.list_projects()).into_response()
 }
 
 async fn mcp_get() -> impl IntoResponse {
@@ -148,10 +193,27 @@ async fn mcp_post(
             StatusCode::ACCEPTED.into_response()
         }
         "ping" => Json(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})).into_response(),
-        "tools/list" => Json(serde_json::json!({
-            "jsonrpc":"2.0","id":id,"result":{"tools":tool_definitions()}
-        }))
-        .into_response(),
+        "tools/list" => {
+            // params.cwd is a muse-device-agent extension: project
+            // id/name/path selecting which project's MCP tools join
+            // the built-ins. Absent = built-ins + global servers.
+            let cwd = req
+                .get("params")
+                .and_then(|p| p.get("cwd"))
+                .and_then(|v| v.as_str())
+                .map(|c| c.to_string());
+            match device.tools_list(cwd.as_deref()).await {
+                Ok(result) => Json(serde_json::json!({
+                    "jsonrpc":"2.0","id":id,"result":result
+                }))
+                .into_response(),
+                Err(e) => Json(serde_json::json!({
+                    "jsonrpc":"2.0","id":id,
+                    "error":{"code":-32602,"message":e}
+                }))
+                .into_response(),
+            }
+        }
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or_default();
             let name = params
@@ -163,9 +225,18 @@ async fn mcp_post(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
+            let cwd = params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(|c| c.to_string());
             let started = Instant::now();
-            let result = device.call_tool(&name, &args).await;
-            let history_args = sanitize_history_args(&name, &args);
+            let result = device
+                .call_tool_with_cwd(&name, &args, cwd.as_deref())
+                .await;
+            let mut history_args = sanitize_history_args(&name, &args);
+            if let (Some(cwd), Some(obj)) = (&cwd, history_args.as_object_mut()) {
+                obj.insert("_cwd".into(), serde_json::Value::String(cwd.clone()));
+            }
             let duration_ms = started.elapsed().as_millis() as u64;
             match result {
                 Ok(value) => {
@@ -370,6 +441,7 @@ pub fn router(device: Arc<DeviceAgent>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/file", get(file_get))
+        .route("/projects", get(projects_get))
         .route("/mcp", post(mcp_post).get(mcp_get))
         // A max-size 2 MiB chunk is ~2.8 MB of base64 plus JSON
         // overhead; axum's 2 MB default would reject it.
@@ -412,6 +484,21 @@ pub fn start(device: Arc<DeviceAgent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_names_match_definitions_for_ui() {
+        let names = tool_names();
+        assert_eq!(names.len(), 22);
+        for expected in [
+            "edit_file",
+            "undo_edit",
+            "file_link",
+            "batch_call",
+            "list_projects",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "missing {expected}");
+        }
+    }
 
     #[test]
     fn protocol_negotiation_matches_muse_client() {
