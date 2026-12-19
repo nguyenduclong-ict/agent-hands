@@ -73,6 +73,11 @@ fn stop_tunnel(state: State<AppState>) -> Result<(), String> {
     state.agent.stop_tunnel()
 }
 
+#[tauri::command]
+fn start_tunnel(state: State<AppState>) -> Result<(), String> {
+    state.agent.start_tunnel()
+}
+
 /// Manual cloudflared download / re-download / retry (gateway only;
 /// core refuses in behind-shared-tunnel mode). Async: UI polls state.
 #[tauri::command]
@@ -155,6 +160,7 @@ fn main() {
             regenerate_api_key,
             set_paused,
             stop_tunnel,
+            start_tunnel,
             download_cloudflared,
             test_connection,
             save_permissions,

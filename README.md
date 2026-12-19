@@ -242,7 +242,13 @@ Not yet verified / not done:
   flashed every few seconds — diagnostics probes (nvidia-smi,
   cloudflared --version) spawned console children without
   CREATE_NO_WINDOW on every 3s UI refresh; every child spawn now sets
-  CREATE_NO_WINDOW and diagnostics are cached for 60s. Tray,
+  CREATE_NO_WINDOW and diagnostics are cached for 60s; (3) Stop tunnel
+  had no Start button and silently rewrote tunnel_mode to
+  behind-shared-tunnel — fixed v0.1.4 with a persisted tunnel_enabled
+  flag separate from mode, a Start/Stop toggle button, and gateway
+  ingress_line corrected to http://localhost:<port> (was LAN IP, where
+  nothing listens in gateway mode). If you pressed Stop on <=v0.1.3,
+  re-select Gateway in Connection settings once after upgrading. Tray,
   close-to-tray, single-instance, autostart, `cmd /C` and
   `taskkill /T /F` remain unexercised on Windows.
 - **Windows Credential Manager secret storage is untested** (keyring crate,

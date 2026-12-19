@@ -62,6 +62,11 @@ pub struct Config {
     pub hostname: String,
     #[serde(default)]
     pub tunnel_mode: TunnelMode,
+    /// Whether the tunnel should run. Separate from tunnel_mode:
+    /// Stop tunnel flips this off, it must NOT change deployment mode
+    /// (v0.1.3 bug: stop rewrote mode to behind-shared-tunnel).
+    #[serde(default = "default_true")]
+    pub tunnel_enabled: bool,
     /// Bind address, default 127.0.0.1. Behind-shared-tunnel agents bind
     /// their LAN IP so the gateway machine can reach them.
     #[serde(default = "default_bind")]
@@ -74,6 +79,9 @@ pub struct Config {
     pub approval_timeout_secs: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
 fn default_agent_name() -> String {
     "muse-agent-1".into()
 }
@@ -102,6 +110,7 @@ impl Default for Config {
             port: default_port(),
             hostname: String::new(),
             tunnel_mode: TunnelMode::Gateway,
+            tunnel_enabled: true,
             bind_address: default_bind(),
             permission_mode: PermissionMode::Normal,
             allowed_roots: default_roots(),

@@ -108,7 +108,8 @@
     <h3>Điều khiển nhanh</h3>
     <div class="row">
       <button class="btn danger" id="btn-pause">Pause MCP (dừng khẩn cấp)</button>
-      <button class="btn secondary" id="btn-stop-tunnel">Stop tunnel</button>
+      <button class="btn secondary" id="btn-tunnel-toggle">Stop tunnel</button>
+      <span class="muted small" id="tunnel-toggle-hint"></span>
       <button class="btn" id="btn-test">Test kết nối</button>
     </div>
     <div id="test-result"></div>
@@ -140,7 +141,7 @@
       <input type="text" id="c-ingress" class="grow mono" readonly>
       <button class="btn secondary" id="btn-copy-ingress">Copy ingress</button>
     </div>
-    <div class="muted small">Trên tunnel của máy gateway, thêm Public Hostname theo đúng dòng này. Máy gateway phải tới được IP LAN này (cùng LAN/mạng ảo Hyper-V, hoặc Tailscale/VPN).</div>
+    <div class="muted small">Khai Public Hostname trên Cloudflare theo đúng dòng này (app không tự tạo mapping; tunnel token chỉ chạy tunnel, không sửa được cấu hình). Máy gateway: service trỏ về localhost vì cloudflared chạy cùng máy. Máy Behind shared tunnel: dòng hiện IP LAN của máy này, khai trên tunnel của máy gateway, và gateway phải tới được IP đó (cùng LAN/mạng ảo Hyper-V, hoặc Tailscale/VPN).</div>
     <div class="row" style="margin-top:16px"><button class="btn" id="btn-save-connection">Lưu cài đặt kết nối</button></div>
 
     <h3>cloudflared binary</h3>
@@ -255,8 +256,8 @@ let state = null;
 let revealedKey = null;
 
 const mockState = {
-  version:"0.1.3", agent_name:"muse-agent-1", port:8765, hostname:"agent1.example.com",
-  tunnel_mode:"gateway", bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"agent1.example.com -> http://192.168.100.136:8765", permission_mode:"normal",
+  version:"0.1.4", agent_name:"muse-agent-1", port:8765, hostname:"agent1.example.com",
+  tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"agent1.example.com -> http://localhost:8765", permission_mode:"normal",
   allowed_roots:["C:\\Users\\ADMIN\\muse-agent-workspace","D:\\projects"],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", paused:false,
   server_status:"listening on 127.0.0.1:8765",
@@ -302,6 +303,10 @@ if(mockParam==="download-error"){
     cloudflared:{state:"error",detail:"Tải cloudflared thất bại: lỗi mạng khi tải cloudflared từ GitHub (kết nối bị ngắt sau 12 MB). File tải dở đã bị xóa, không chạy binary chưa kiểm tra SHA-256.",pinned_version:"2026.12.2",version:null,path:null,downloaded_bytes:12000000,total_bytes:56006800,percent:21}});
   mockState.diagnostics.cloudflared_path=null; mockState.diagnostics.cloudflared_version=null;
 }
+if(mockParam==="tunnel-stopped"){
+  Object.assign(mockState,{tunnel_enabled:false,
+    tunnel:{state:"stopped",detail:"Tunnel đang tắt — bấm Start tunnel để bật lại.",restarts:0,log_tail:[]}});
+}
 if(mockParam==="behind"){
   Object.assign(mockState,{tunnel_mode:"behind-shared-tunnel",bind_address:"192.168.100.137",
     bind_beyond_localhost:true,lan_ips:["192.168.100.137"],hostname:"gpu-vm-2.example.com",agent_name:"muse-agent-gpu2",
@@ -319,6 +324,8 @@ async function call(cmd, args){
       {step:"Local server /health",ok:true,detail:'{"ok":true,"service":"muse-agent"}'},
       {step:"Local MCP tools/list (auth)",ok:true,detail:"tools/list OK"},
       {step:"Public https://agent1.example.com/mcp tools/list",ok:true,detail:"Reachable through tunnel, auth OK"}]};
+    if(cmd==="stop_tunnel"){mockState.tunnel_enabled=false;mockState.tunnel={state:"stopped",detail:"Tunnel đang tắt — bấm Start tunnel để bật lại.",restarts:0,log_tail:[]};return null;}
+    if(cmd==="start_tunnel"){mockState.tunnel_enabled=true;mockState.tunnel={state:"running",detail:"cloudflared running",restarts:0,log_tail:[]};return null;}
     if(cmd==="get_job_output") return {job_id:args.id,status:"running",output:"[render] chunk 7/14 done\n[render] chunk 8/14 …",next_offset:1024};
     return null;
   }
@@ -424,6 +431,16 @@ function render(){
   document.getElementById("diag-cloudflared").innerHTML=cfdHtml;
   document.getElementById("d-approvals").innerHTML=approvalsHtml(s.approvals);
   document.getElementById("btn-pause").textContent=s.paused?"Resume MCP":"Pause MCP (dừng khẩn cấp)";
+  const tgl=document.getElementById("btn-tunnel-toggle");
+  const tglHint=document.getElementById("tunnel-toggle-hint");
+  if(s.tunnel_mode==="behind-shared-tunnel"){
+    tgl.textContent="Start tunnel"; tgl.disabled=true;
+    tglHint.textContent="Máy Behind shared tunnel không chạy cloudflared — tunnel chạy trên máy gateway.";
+  } else {
+    tgl.disabled=false; tglHint.textContent="";
+    const active=["running","starting","downloading"].includes(s.tunnel.state);
+    tgl.textContent=active?"Stop tunnel":"Start tunnel";
+  }
 
   // Connection (only fill when not being edited)
   if(document.activeElement.id!=="c-name") document.getElementById("c-name").value=s.agent_name;
@@ -574,8 +591,13 @@ document.getElementById("btn-pause").onclick=async()=>{
   toast(state.paused?"Đã Resume MCP":"Đã Pause MCP — mọi tool call bị từ chối");
   refresh();
 };
-document.getElementById("btn-stop-tunnel").onclick=async()=>{
-  try{await call("stop_tunnel");toast("Đã stop tunnel");refresh();}catch(e){toast("Lỗi: "+e);}
+document.getElementById("btn-tunnel-toggle").onclick=async()=>{
+  const active=state && ["running","starting","downloading"].includes(state.tunnel.state);
+  try{
+    if(active){await call("stop_tunnel");toast("Đã stop tunnel — bấm Start tunnel để bật lại");}
+    else{await call("start_tunnel");toast("Đang start tunnel…");}
+    refresh();
+  }catch(e){toast("Lỗi: "+e);}
 };
 document.getElementById("btn-test").onclick=async()=>{
   const box=document.getElementById("test-result");

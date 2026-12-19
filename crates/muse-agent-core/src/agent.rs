@@ -181,6 +181,14 @@ impl Agent {
             self.tunnel.stop();
             return;
         }
+        if !self.config().tunnel_enabled {
+            self.tunnel.stop();
+            self.tunnel.set_state(
+                "stopped",
+                "Tunnel đang tắt — bấm Start tunnel để bật lại.".into(),
+            );
+            return;
+        }
         let token = self.secrets.lock().unwrap().cloudflare_token.clone();
         if token.trim().is_empty() {
             self.tunnel.stop();
@@ -296,6 +304,13 @@ impl Agent {
         } else {
             cfg.hostname.clone()
         };
+        // Gateway: cloudflared runs on this machine and the agent binds
+        // 127.0.0.1, so ingress must point at localhost, NOT the LAN IP
+        // (nothing listens on the LAN IP in gateway mode).
+        // Behind-shared-tunnel: gateway is another machine, use LAN IP.
+        if cfg.tunnel_mode == TunnelMode::Gateway {
+            return format!("{host} -> http://localhost:{}", cfg.port);
+        }
         let ip = if cfg.bind_address != "127.0.0.1" && cfg.bind_address != "0.0.0.0" {
             cfg.bind_address.clone()
         } else {
@@ -307,14 +322,35 @@ impl Agent {
         format!("{host} -> http://{ip}:{}", cfg.port)
     }
 
+    /// Stop the tunnel WITHOUT changing tunnel_mode: persist
+    /// tunnel_enabled=false so Start (or an app restart) behaves
+    /// predictably. (v0.1.3 rewrote mode to behind-shared-tunnel here,
+    /// leaving no way to start again from the UI.)
     pub fn stop_tunnel(&self) -> Result<(), String> {
         {
             let mut cfg = self.config.write().unwrap();
-            cfg.tunnel_mode = TunnelMode::BehindSharedTunnel;
+            cfg.tunnel_enabled = false;
             cfg.save(&self.data_dir.join("config.json"))
                 .map_err(|e| e.to_string())?;
         }
         self.tunnel.stop();
+        self.tunnel.set_state(
+            "stopped",
+            "Tunnel đang tắt — bấm Start tunnel để bật lại.".into(),
+        );
+        Ok(())
+    }
+
+    /// Start the tunnel again: persist tunnel_enabled=true and
+    /// re-apply supervision (download cloudflared first if needed).
+    pub fn start_tunnel(self: &Arc<Self>) -> Result<(), String> {
+        {
+            let mut cfg = self.config.write().unwrap();
+            cfg.tunnel_enabled = true;
+            cfg.save(&self.data_dir.join("config.json"))
+                .map_err(|e| e.to_string())?;
+        }
+        self.apply_tunnel();
         Ok(())
     }
 
@@ -763,6 +799,7 @@ impl Agent {
             "port": cfg.port,
             "hostname": cfg.hostname,
             "tunnel_mode": cfg.tunnel_mode.as_str(),
+            "tunnel_enabled": cfg.tunnel_enabled,
             "bind_address": cfg.bind_address,
             "bind_beyond_localhost": cfg.bind_address != "127.0.0.1",
             "lan_ips": crate::diagnostics::lan_ips(),
@@ -902,4 +939,82 @@ fn http_post_local(port: u16, path: &str, api_key: &str, payload: &str) -> Resul
         .unwrap_or("")
         .trim()
         .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_agent(name: &str, cfg_json: serde_json::Value) -> (Arc<Agent>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "muse-agent-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = cfg_json;
+        cfg["allowed_roots"] = serde_json::json!([dir.to_string_lossy()]);
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        (Agent::new(dir.clone()), dir)
+    }
+
+    #[test]
+    fn stop_start_round_trip_preserves_mode_and_persists_enabled() {
+        let (agent, dir) = temp_agent(
+            "stop-start",
+            serde_json::json!({"hostname":"agent1.example.com","port":8765,"tunnel_mode":"gateway"}),
+        );
+        // Old config.json without tunnel_enabled defaults to enabled.
+        assert!(agent.config().tunnel_enabled);
+
+        agent.stop_tunnel().unwrap();
+        let cfg = agent.config();
+        assert_eq!(cfg.tunnel_mode, TunnelMode::Gateway, "stop must not change mode");
+        assert!(!cfg.tunnel_enabled);
+        let reloaded = Config::load(&dir.join("config.json"));
+        assert_eq!(reloaded.tunnel_mode, TunnelMode::Gateway);
+        assert!(!reloaded.tunnel_enabled, "tunnel_enabled=false persisted");
+
+        // apply_tunnel while disabled must not start anything.
+        agent.apply_tunnel();
+        let st = agent.tunnel.status();
+        assert_eq!(st.state, "stopped");
+        assert!(st.detail.contains("Start tunnel"), "detail: {}", st.detail);
+
+        agent.start_tunnel().unwrap();
+        let cfg = agent.config();
+        assert_eq!(cfg.tunnel_mode, TunnelMode::Gateway);
+        assert!(cfg.tunnel_enabled);
+        assert!(Config::load(&dir.join("config.json")).tunnel_enabled);
+        // No token in test env: start attempts supervision and reports
+        // no-token rather than staying stopped.
+        assert_eq!(agent.tunnel.status().state, "no-token");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingress_line_gateway_localhost_behind_lan_ip() {
+        let (gw, dir1) = temp_agent(
+            "ingress-gw",
+            serde_json::json!({"hostname":"agent1.example.com","port":8765,"tunnel_mode":"gateway","bind_address":"127.0.0.1"}),
+        );
+        assert_eq!(
+            gw.ingress_line(),
+            "agent1.example.com -> http://localhost:8765"
+        );
+        let (behind, dir2) = temp_agent(
+            "ingress-behind",
+            serde_json::json!({"hostname":"gpu2.example.com","port":8766,"tunnel_mode":"behind-shared-tunnel","bind_address":"192.168.100.137"}),
+        );
+        assert_eq!(
+            behind.ingress_line(),
+            "gpu2.example.com -> http://192.168.100.137:8766"
+        );
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
 }
