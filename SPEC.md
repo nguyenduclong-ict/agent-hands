@@ -1,12 +1,12 @@
-# muse-agent — Đặc tả v0.1 (bản đề xuất, chờ boss duyệt)
+# muse-device-agent — Đặc tả v0.1 (bản đề xuất, chờ boss duyệt)
 
 Ngày: 2026-12-19
-Thư mục đích trên máy boss / máy ảo: `C:\Users\ADMIN\Desktop\Code\muse-agent`
+Thư mục đích trên máy boss / máy ảo: `C:\Users\ADMIN\Desktop\Code\muse-agent` (đổi tên thư mục khi boss chốt)
 Ngôn ngữ: Rust. UI: Tauri 2 (tái dùng kinh nghiệm muse-coding-agent). Server MCP: axum + tokio, transport Streamable HTTP.
 
 ## 1. Mục đích
 
-`muse-agent` là agent chạy thường trú trong máy ảo GPU (hoặc máy riêng) của Emi.
+`muse-device-agent` là agent chạy thường trú trong máy ảo GPU (hoặc máy riêng) của Emi.
 Emi gọi nó qua MCP/HTTPS để làm các thao tác hệ thống hiện tại bị giới hạn:
 chạy lệnh, render, encode, job nền, đọc/ghi file project, quản lý Chrome profile kênh.
 
@@ -15,7 +15,7 @@ Chỉ là một MCP server có UI quản trị nhỏ, chạy nền, tự khởi 
 
 ## 2. Yêu cầu của boss (đã chốt)
 
-1. Tên app: `muse-agent`, viết bằng Rust, đặt trong `C:\Users\ADMIN\Desktop\Code\muse-agent`.
+1. Tên app: `muse-device-agent`, viết bằng Rust, đặt trong `C:\Users\ADMIN\Desktop\Code\muse-device-agent`.
 2. UI để dán Cloudflare Tunnel token.
 3. Cho phép đổi port local, để map đúng với Cloudflare Tunnel khi một tunnel dùng cho nhiều agent.
 4. Hiển thị API key, cho phép generate lại.
@@ -153,7 +153,7 @@ và được ghi vào lịch sử thao tác.
 - Code phát triển trên máy của Emi (`~/workspace/muse-agent`), kiểm tra bằng
   `cargo check` / `cargo test` và chụp màn hình UI để boss duyệt theo đúng
   quy ước hiện tại, rồi mới đồng bộ source sang
-  `C:\Users\ADMIN\Desktop\Code\muse-agent` trên máy boss/máy ảo.
+  `C:\Users\ADMIN\Desktop\Code\muse-device-agent` trên máy boss/máy ảo.
 - Đóng gói installer NSIS một file .exe; boss cài và chạy lần đầu,
   dán token, đặt port/hostname, bật autostart.
 - Emi đăng ký endpoint + API key thành custom connector phía Emi,
@@ -169,3 +169,19 @@ và được ghi vào lịch sử thao tác.
 3. Chế độ quyền mặc định khi mới cài: Normal (đề xuất) hay Full trong máy ảo?
 4. Source chỉ để trong thư mục trên máy boss, hay tạo thêm repo GitHub riêng
    như muse-coding-agent để có lịch sử và bản phát hành?
+
+## Phụ lục 2026-12-20 — đổi tên muse-device-agent + upload nhị phân
+
+Boss chốt: đổi tên sản phẩm `muse-agent` thành `muse-device-agent`
+(khái niệm device thay cho agent; máy chạy Muse app gọi là local-vm)
+và bổ sung tool push file nhị phân từ VM của Emi vào local-vm:
+`upload_begin` / `upload_chunk` / `upload_status` / `upload_complete`
+/ `upload_abort` — chunked, resume được sau restart, SHA-256 toàn file
++ từng chunk, ghi file tạm cạnh đích rồi rename nguyên tử, mặc định
+không ghi đè (`overwrite=true` cần duyệt ở Normal mode), chỉ trong
+allowed roots, trần 4 GiB/file và 64 KiB–2 MiB/chunk. Migration đổi
+tên (data dir, Credential Manager, config `device_name`, workspace)
+phải giữ nguyên settings/API key/token/history của bản đang chạy;
+chi tiết và thứ tự chuyển đổi ở README mục "Rename migration".
+Repo GitHub, tag/release và cài đè local-vm là các bước riêng chờ
+boss duyệt.

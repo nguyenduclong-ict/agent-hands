@@ -1,0 +1,319 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    ReadOnly,
+    Normal,
+    Full,
+}
+
+impl Default for PermissionMode {
+    fn default() -> Self {
+        PermissionMode::Normal
+    }
+}
+
+impl PermissionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PermissionMode::ReadOnly => "read-only",
+            PermissionMode::Normal => "normal",
+            PermissionMode::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunnelMode {
+    /// This machine runs cloudflared with the tunnel token.
+    Gateway,
+    /// Does NOT run cloudflared; the gateway machine's tunnel ingress routes
+    /// this device's public hostname to this machine's LAN IP:port.
+    /// One device agent per machine; multiple machines share ONE tunnel.
+    /// Running the same token on multiple machines is WRONG: Cloudflare
+    /// treats them as replicas and load-balances to the wrong machine.
+    BehindSharedTunnel,
+}
+impl Default for TunnelMode {
+    fn default() -> Self {
+        TunnelMode::Gateway
+    }
+}
+impl TunnelMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TunnelMode::Gateway => "gateway",
+            TunnelMode::BehindSharedTunnel => "behind-shared-tunnel",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// Display name of this device. Serialized as `device_name`;
+    /// the pre-rename `agent_name` key is still accepted on load.
+    #[serde(default = "default_device_name", alias = "agent_name")]
+    pub device_name: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    /// Public hostname mapped by the Cloudflare Tunnel ingress to localhost:port.
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub tunnel_mode: TunnelMode,
+    /// Whether the tunnel should run. Separate from tunnel_mode:
+    /// Stop tunnel flips this off, it must NOT change deployment mode
+    /// (v0.1.3 bug: stop rewrote mode to behind-shared-tunnel).
+    #[serde(default = "default_true")]
+    pub tunnel_enabled: bool,
+    /// Bind address, default 127.0.0.1. Behind-shared-tunnel devices bind
+    /// their LAN IP so the gateway machine can reach them.
+    #[serde(default = "default_bind")]
+    pub bind_address: String,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default = "default_roots")]
+    pub allowed_roots: Vec<String>,
+    #[serde(default = "default_approval_timeout")]
+    pub approval_timeout_secs: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_device_name() -> String {
+    "muse-device-1".into()
+}
+fn default_bind() -> String {
+    "127.0.0.1".into()
+}
+fn default_port() -> u16 {
+    8765
+}
+fn default_approval_timeout() -> u64 {
+    120
+}
+pub fn default_workspace() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let legacy = home.join("muse-agent-workspace");
+    // Compatibility: an existing pre-rename workspace stays the
+    // default root so files/projects there remain reachable; only
+    // fresh installs get the new muse-device-agent-workspace.
+    if legacy.is_dir() {
+        legacy
+    } else {
+        home.join("muse-device-agent-workspace")
+    }
+}
+fn default_roots() -> Vec<String> {
+    vec![default_workspace().to_string_lossy().into_owned()]
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            device_name: default_device_name(),
+            port: default_port(),
+            hostname: String::new(),
+            tunnel_mode: TunnelMode::Gateway,
+            tunnel_enabled: true,
+            bind_address: default_bind(),
+            permission_mode: PermissionMode::Normal,
+            allowed_roots: default_roots(),
+            approval_timeout_secs: default_approval_timeout(),
+        }
+    }
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.device_name.trim().is_empty() {
+            return Err("Device name must not be empty".into());
+        }
+        if self
+            .bind_address
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .is_err()
+        {
+            return Err(format!(
+                "Bind address is not a valid IP: {}",
+                self.bind_address
+            ));
+        }
+        if self.port < 1024 {
+            return Err("Port must be >= 1024".into());
+        }
+        let host = self.hostname.trim();
+        if !host.is_empty() {
+            if host.contains("://") || host.contains('/') || host.contains(char::is_whitespace) {
+                return Err(
+                    "Hostname must be a bare host like device1.example.com (no scheme/path)".into(),
+                );
+            }
+            if !host.contains('.') {
+                return Err("Hostname should be a fully-qualified domain".into());
+            }
+        }
+        if self.allowed_roots.is_empty() {
+            return Err("At least one allowed root folder is required".into());
+        }
+        for root in &self.allowed_roots {
+            crate::guard::validate_root(root)?;
+        }
+        Ok(())
+    }
+
+    pub fn load(path: &std::path::Path) -> Config {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    // New env var wins; the pre-rename one is still honored.
+    for var in ["MUSE_DEVICE_AGENT_DATA_DIR", "MUSE_AGENT_DATA_DIR"] {
+        if let Ok(dir) = std::env::var(var) {
+            if !dir.trim().is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+    }
+    // %LOCALAPPDATA%\muse-device-agent-data on Windows. The -data
+    // suffix keeps it clear of the NSIS install dir
+    // (%LOCALAPPDATA%\muse-device-agent), whose uninstall/upgrade
+    // must never wipe settings (boss lost settings that way, v0.1.3).
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("muse-device-agent-data")
+}
+
+/// One-time migration into the muse-device-agent data dir from the
+/// pre-rename dirs, newest first:
+///   %LOCALAPPDATA%\muse-agent-data  (v0.1.5)
+///   %LOCALAPPDATA%\muse-agent       (pre-v0.1.5, collided with install dir)
+/// Copies config/history/jobs/uploads/cloudflared if the new dir has
+/// no config yet, so settings, tunnel config and operation history
+/// survive the rename. Best-effort; never deletes the legacy copy.
+/// Secrets live in Windows Credential Manager and are migrated by
+/// the secrets module (legacy service name fallback).
+pub fn migrate_legacy_data_dir(new_dir: &std::path::Path) {
+    if std::env::var_os("MUSE_DEVICE_AGENT_DATA_DIR").is_some()
+        || std::env::var_os("MUSE_AGENT_DATA_DIR").is_some()
+    {
+        return;
+    }
+    if new_dir.join("config.json").exists() {
+        return;
+    }
+    let Some(base) = dirs::data_local_dir() else {
+        return;
+    };
+    migrate_from_candidates(
+        new_dir,
+        &[base.join("muse-agent-data"), base.join("muse-agent")],
+    );
+}
+
+fn migrate_from_candidates(new_dir: &std::path::Path, candidates: &[PathBuf]) {
+    if new_dir.join("config.json").exists() {
+        return;
+    }
+    let Some(legacy) = candidates
+        .iter()
+        .find(|dir| dir.join("config.json").exists())
+    else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(new_dir);
+    for file in [
+        "config.json",
+        "history.jsonl",
+        "jobs.jsonl",
+        "secrets.dev.json",
+    ] {
+        let src = legacy.join(file);
+        if src.exists() {
+            let _ = std::fs::copy(&src, new_dir.join(file));
+        }
+    }
+    for sub in ["bin", "logs", "uploads"] {
+        copy_dir_files(&legacy.join(sub), &new_dir.join(sub));
+    }
+}
+
+fn copy_dir_files(src: &std::path::Path, dst: &std::path::Path) {
+    if !src.is_dir() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dst);
+    if let Ok(entries) = std::fs::read_dir(src) {
+        for entry in entries.flatten() {
+            if entry.path().is_file() {
+                let _ = std::fs::copy(entry.path(), dst.join(entry.file_name()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_agent_name_still_loads() {
+        let cfg: Config = serde_json::from_str(r#"{"agent_name":"gpu-vm-1","port":8765}"#).unwrap();
+        assert_eq!(cfg.device_name, "gpu-vm-1");
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(saved.contains(r#""device_name":"gpu-vm-1""#), "{saved}");
+        assert!(!saved.contains("agent_name"), "{saved}");
+    }
+
+    #[test]
+    fn migration_copies_settings_history_and_uploads() {
+        let base = tempfile::tempdir().unwrap();
+        let legacy = base.path().join("muse-agent-data");
+        std::fs::create_dir_all(legacy.join("uploads")).unwrap();
+        std::fs::write(
+            legacy.join("config.json"),
+            r#"{"agent_name":"gpu-vm-1","hostname":"gpuvm1.example.com"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            legacy.join("history.jsonl"),
+            "{}
+",
+        )
+        .unwrap();
+        std::fs::write(legacy.join("uploads").join("up1.json"), "{}").unwrap();
+        let new_dir = base.path().join("muse-device-agent-data");
+        migrate_from_candidates(&new_dir, &[legacy.clone()]);
+        let cfg = Config::load(&new_dir.join("config.json"));
+        assert_eq!(cfg.device_name, "gpu-vm-1");
+        assert_eq!(cfg.hostname, "gpuvm1.example.com");
+        assert!(new_dir.join("history.jsonl").exists());
+        assert!(new_dir.join("uploads").join("up1.json").exists());
+        // Legacy copy is left in place, and a second run is a no-op.
+        assert!(legacy.join("config.json").exists());
+        migrate_from_candidates(&new_dir, &[legacy]);
+        assert_eq!(
+            Config::load(&new_dir.join("config.json")).device_name,
+            "gpu-vm-1"
+        );
+    }
+}

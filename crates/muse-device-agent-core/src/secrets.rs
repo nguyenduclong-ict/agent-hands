@@ -49,10 +49,19 @@ impl SecretStore {
     pub fn load(&self) -> Secrets {
         #[cfg(windows)]
         {
-            Secrets {
-                api_key: win_get("api_key"),
-                cloudflare_token: win_get("cloudflare_token"),
+            // Rename migration: read the new Credential Manager
+            // service first, fall back to the pre-rename
+            // "muse-agent" entries, and persist what was found
+            // under the new name so the API key / tunnel token
+            // survive the rename without re-entry.
+            let secrets = Secrets {
+                api_key: win_get_migrating("api_key"),
+                cloudflare_token: win_get_migrating("cloudflare_token"),
+            };
+            if !secrets.api_key.is_empty() || !secrets.cloudflare_token.is_empty() {
+                let _ = self.save(&secrets);
             }
+            secrets
         }
         #[cfg(not(windows))]
         {
@@ -91,16 +100,30 @@ impl SecretStore {
 }
 
 #[cfg(windows)]
-fn win_get(name: &str) -> String {
-    keyring::Entry::new("muse-agent", name)
+const SERVICE: &str = "muse-device-agent";
+#[cfg(windows)]
+const LEGACY_SERVICE: &str = "muse-agent";
+
+#[cfg(windows)]
+fn win_get_from(service: &str, name: &str) -> String {
+    keyring::Entry::new(service, name)
         .ok()
         .and_then(|e| e.get_password().ok())
         .unwrap_or_default()
 }
 
 #[cfg(windows)]
+fn win_get_migrating(name: &str) -> String {
+    let current = win_get_from(SERVICE, name);
+    if !current.is_empty() {
+        return current;
+    }
+    win_get_from(LEGACY_SERVICE, name)
+}
+
+#[cfg(windows)]
 fn win_set(name: &str, value: &str) -> anyhow::Result<()> {
-    let entry = keyring::Entry::new("muse-agent", name)
+    let entry = keyring::Entry::new(SERVICE, name)
         .map_err(|e| anyhow::anyhow!("Credential Manager open failed: {e}"))?;
     entry
         .set_password(value)
@@ -109,7 +132,11 @@ fn win_set(name: &str, value: &str) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 fn win_delete(name: &str) {
-    if let Ok(entry) = keyring::Entry::new("muse-agent", name) {
-        let _ = entry.delete_credential();
+    // Delete from both names so a removed token cannot resurrect
+    // through the legacy fallback on the next load.
+    for service in [SERVICE, LEGACY_SERVICE] {
+        if let Ok(entry) = keyring::Entry::new(service, name) {
+            let _ = entry.delete_credential();
+        }
     }
 }

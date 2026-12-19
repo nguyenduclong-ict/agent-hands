@@ -1,8 +1,8 @@
 [package]
-name = "muse-agent-core"
-version = "0.1.5"
+name = "muse-device-agent-core"
+version = "0.2.0"
 edition = "2021"
-description = "Core MCP server, tools, jobs, permissions and tunnel supervision for muse-agent"
+description = "Core MCP server, tools, jobs, permissions and tunnel supervision for muse-device-agent"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

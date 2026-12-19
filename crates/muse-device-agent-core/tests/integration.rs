@@ -1,4 +1,4 @@
-use muse_agent_core::{server, Agent, PermissionMode, TunnelMode};
+use muse_device_agent_core::{server, DeviceAgent, PermissionMode, TunnelMode};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -45,21 +45,21 @@ async fn health_tools_list_and_call() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("hello.txt"), "xin chao boss").unwrap();
 
-    let agent = Agent::new(dir.path().join("data"));
+    let device = DeviceAgent::new(dir.path().join("data"));
     // Pick a free port.
     let port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    agent
+    device
         .save_permissions(
             PermissionMode::Normal,
             vec![root.to_string_lossy().into_owned()],
         )
         .unwrap();
-    agent
+    device
         .save_connection(
-            "test-agent".into(),
+            "test-device".into(),
             port,
             String::new(),
             TunnelMode::BehindSharedTunnel,
@@ -67,7 +67,7 @@ async fn health_tools_list_and_call() {
         )
         .await
         .unwrap();
-    server::start(agent.clone());
+    server::start(device.clone());
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
     // /health unauthenticated, minimal.
@@ -81,7 +81,7 @@ async fn health_tools_list_and_call() {
         "health must not leak key: {health}"
     );
 
-    let key = agent.reveal_api_key();
+    let key = device.reveal_api_key();
 
     // No auth -> 401.
     let unauth = post_mcp(
@@ -99,6 +99,8 @@ async fn health_tools_list_and_call() {
     );
     assert!(list.contains("system_status"), "{list}");
     assert!(list.contains("run_background"), "{list}");
+    assert!(list.contains("upload_begin"), "{list}");
+    assert!(list.contains("upload_complete"), "{list}");
 
     // initialize exactly as Muse's custom-connector MCP client does:
     // it rejects any negotiated protocol outside 2025-11-25/2025-06-18/2025-03-26.
@@ -107,7 +109,7 @@ async fn health_tools_list_and_call() {
         Some(&key),
         r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"muse-custom-connector","version":"1"}}}"#,
     );
-    assert!(init.contains("muse-agent"), "{init}");
+    assert!(init.contains("muse-device-agent"), "{init}");
     assert!(
         init.contains(r#""protocolVersion":"2025-11-25""#),
         "initialize must negotiate a Muse-supported protocol: {init}"
@@ -140,7 +142,7 @@ async fn health_tools_list_and_call() {
     assert!(!escape.contains("root:"), "{escape}");
 
     // Pause switch rejects tool calls.
-    agent
+    device
         .paused
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let paused = post_mcp(
@@ -149,12 +151,12 @@ async fn health_tools_list_and_call() {
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"system_status","arguments":{}}}"#,
     );
     assert!(paused.contains("PAUSED"), "{paused}");
-    agent
+    device
         .paused
         .store(false, std::sync::atomic::Ordering::SeqCst);
 
     // Read-only mode blocks commands.
-    agent
+    device
         .save_permissions(
             PermissionMode::ReadOnly,
             vec![root.to_string_lossy().into_owned()],
@@ -168,11 +170,11 @@ async fn health_tools_list_and_call() {
     assert!(ro.contains("Read-only"), "{ro}");
 
     // History recorded, secrets redacted.
-    let snapshot = agent.state_snapshot();
+    let snapshot = device.state_snapshot();
     let history = snapshot["history"].to_string();
     assert!(history.contains("read_file"), "{history}");
     assert!(!history.contains(&key), "history leaked api key");
-    let _: Arc<Agent> = agent;
+    let _: Arc<DeviceAgent> = device;
 }
 
 /// Regression guard (v0.1.3): dynamically rendered UI buttons must not
@@ -182,10 +184,9 @@ async fn health_tools_list_and_call() {
 /// (and approval/job/history actions) did nothing on Windows.
 #[test]
 fn ui_has_no_inline_event_handlers() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../dist/index.html");
-    let html = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/index.html");
+    let html =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     for attr in ["onclick=\"", "onchange=\"", "oninput=\"", "onsubmit=\""] {
         assert!(
             !html.contains(attr),

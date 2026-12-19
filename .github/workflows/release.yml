@@ -29,7 +29,7 @@ jobs:
           libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
           librsvg2-dev patchelf
       - name: Cargo test (core)
-        run: cargo test -p muse-agent-core
+        run: cargo test -p muse-device-agent-core
       - name: Cargo check (workspace)
         run: cargo check --workspace --all-targets
 
@@ -67,17 +67,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
-          releaseName: "muse-agent ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}"
+          releaseName: "muse-device-agent ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}"
           releaseBody: |
-            ## muse-agent
+            ## muse-device-agent
 
-            Resident MCP agent for Emi's GPU VM / separate machine: a Rust + Tauri
+            Resident MCP device agent for Emi's local-vm / separate machine: a Rust + Tauri
             desktop app exposing a local MCP server (Streamable HTTP, Bearer
             API-key auth) through a Cloudflare Tunnel, so Emi can run commands,
-            background render jobs and file tools inside allowed folders —
+            background render jobs, file tools and chunked binary uploads inside allowed folders —
             with permission modes, approvals and a full operations history.
 
-            ### Tunnel model — one agent per machine, shared tunnel via gateway
+            ### Tunnel model — one device agent per machine, shared tunnel via gateway
             - Exactly **one machine is the gateway**: it runs cloudflared with
               the tunnel token and binds `127.0.0.1`.
             - Every other machine uses **Behind shared tunnel**: it never runs
@@ -92,15 +92,15 @@ jobs:
             github.com/cloudflare/cloudflared, verifies its SHA-256 against
             the official release digest before installing/running, shows
             progress/errors/retry in the UI, and stores it in
-            `%LOCALAPPDATA%\muse-agent\bin\`. No manual install needed.
+            `%LOCALAPPDATA%\muse-device-agent-data\bin\`. No manual install needed.
 
             ### First run
-            1. Install the `.exe` below and launch muse-agent.
-            2. Tab **Kết nối**: set agent name, port, public hostname, tunnel
+            1. Install the `.exe` below and launch muse-device-agent.
+            2. Tab **Kết nối**: set device name, port, public hostname, tunnel
                mode. Gateway: paste the Cloudflare Tunnel token. Behind
                shared tunnel: bind the LAN IP, set Windows Firewall to allow
                only the gateway IP.
-            3. Add each agent's Public Hostname ingress in Cloudflare exactly
+            3. Add each device's Public Hostname ingress in Cloudflare exactly
                as the copyable line in tab **Kết nối** shows.
             4. Confirm permission mode + allowed roots, enable autostart.
             5. Dashboard → **Test kết nối**, then hand Emi the endpoint + API

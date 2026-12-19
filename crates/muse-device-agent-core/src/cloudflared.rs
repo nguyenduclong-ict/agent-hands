@@ -834,7 +834,7 @@ mod tests {
         cfg.tunnel_mode = crate::config::TunnelMode::BehindSharedTunnel;
         cfg.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
         cfg.save(&dir.path().join("config.json")).unwrap();
-        let agent = crate::agent::Agent::new(dir.path().to_path_buf());
+        let agent = crate::device::DeviceAgent::new(dir.path().to_path_buf());
         let err = agent.download_cloudflared(false).unwrap_err();
         assert!(err.contains("Behind shared tunnel"), "{err}");
         assert!(!agent.cloudflared.is_downloading());
@@ -844,7 +844,7 @@ mod tests {
 
     /// Real end-to-end download from the official GitHub release.
     /// Ignored by default (network + ~40 MB); run explicitly:
-    /// `cargo test -p muse-agent-core real_download -- --ignored --nocapture`
+    /// `cargo test -p muse-device-agent-core real_download -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_download_official_release() {

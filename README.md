@@ -1,14 +1,16 @@
-# muse-agent v0.1
+# muse-device-agent v0.2
 
-Resident MCP agent for Emi's GPU VM (or a separate home machine). Boss approved
-`SPEC.md` on 2026-12-19; this is the v0.1 build developed on Emi's VM.
-**Not yet run on Windows** — see the honest list at the bottom.
+Resident MCP device agent for Emi's local-vm (the VM running the Muse
+app, currently GPU-VM-1) or a separate home machine. Boss approved
+`SPEC.md` on 2026-12-19. Renamed from **muse-agent** to
+**muse-device-agent** on 2026-12-20 (v0.2), together with chunked
+binary upload; settings, secrets and history migrate from the old
+name automatically (see "Rename migration" below).
 
-Target source folder on boss's machine / VM:
-`C:\Users\ADMIN\Desktop\Code\muse-agent`.
-Repo: https://github.com/nguyenduclong-ict/muse-agent (private; boss can
-flip it to public later). Windows installer releases are built by CD —
-see "Release process" below.
+Repo: https://github.com/nguyenduclong-ict/muse-agent (private; the
+GitHub repo rename to muse-device-agent is a separate, boss-approved
+step — GitHub redirects the old URL after a rename). Windows
+installer releases are built by CD — see "Release process" below.
 
 ## What it is
 
@@ -20,14 +22,14 @@ run commands, background render jobs, and file operations inside allowed
 folders — the operations the current system limits on boss's main PC.
 
 Defaults chosen for the spec's open questions: permission mode **Normal**,
-**one agent per machine, multiple machines sharing one tunnel via a
+**one device agent per machine, multiple machines sharing one tunnel via a
 gateway** (boss correction 2026-12-19), private GitHub repo with tag-triggered CD releases.
 
 ## Architecture
 
 ```
-crates/muse-agent-core/   testable core, no GUI dependency
-  agent.rs       state, permission gate, approvals, tool dispatch, test-connection
+crates/muse-device-agent-core/  testable core, no GUI dependency
+  device.rs      state, permission gate, approvals, tool dispatch, test-connection
   server.rs      axum MCP server: POST /mcp (initialize/ping/tools/list/tools/call), GET /health
   jobs.rs        background jobs, JSONL persistence + per-job log files, tree kill
   guard.rs       allowed-roots path guard (traversal, symlink escape, system/credential block)
@@ -37,7 +39,8 @@ crates/muse-agent-core/   testable core, no GUI dependency
   secrets.rs     Windows Credential Manager (cfg(windows)) / DEV-ONLY 0600 file elsewhere
   history.rs     operations history JSONL, secrets redacted before writing
   diagnostics.rs OS/CPU/RAM/disk/GPU/cloudflared/ffmpeg/node probes
-  config.rs      config.json (no secrets), validation
+  config.rs      config.json (no secrets), validation, rename migration
+  uploads.rs     resumable chunked binary uploads (SHA-256, atomic replace)
 src-tauri/       Tauri shell: tray (Pause/Resume/Show/Quit), close-to-tray,
                  single-instance, autostart plugin, UI commands
 dist/index.html  vanilla HTML/JS UI, no frontend build step; mock state when
@@ -77,18 +80,53 @@ wins, jobs left `running` at startup are marked `interrupted`.
 
 `system_status`, `run_command`, `run_background`, `get_job_output`,
 `list_jobs`, `kill_job`, `read_file`, `write_file`, `list_dir`, `glob`,
-`grep`. (`edit_file` is v0.2 per spec.)
+`grep`, plus the upload tools below (16 total).
 
-## Tunnel model (important) — one agent per machine, shared tunnel via gateway
+### Binary upload (push files from Emi's VM into local-vm)
 
-Boss decision 2026-12-19: **one agent per machine**. Multiple agents means
+`write_file` is text-only with a 5 MB cap, so MP4s and project zips go
+through resumable chunked upload:
+
+1. `upload_begin {path, total_bytes, sha256, chunk_bytes?, overwrite?,
+   upload_id?}` — declares the destination (inside allowed roots),
+   size (max 4 GiB) and whole-file SHA-256. Chunk size 64 KiB–2 MiB,
+   default 1 MiB. `overwrite` defaults to false: an existing
+   destination is refused; `overwrite=true` needs UI approval in
+   Normal mode. Re-calling begin with the same `upload_id` and the
+   same parameters resumes and returns the missing chunk indexes.
+2. `upload_chunk {upload_id, index, offset?, data_base64,
+   chunk_sha256?}` — chunks may arrive out of order; a duplicate chunk
+   with identical bytes is idempotent, conflicting bytes are rejected.
+3. `upload_status {upload_id}` — state, received/missing chunks.
+4. `upload_complete {upload_id}` — verifies the whole-file SHA-256,
+   then atomically moves the temp `.part` file (kept beside the
+   destination) into place. A checksum mismatch fails the upload and
+   leaves any existing destination untouched. Idempotent once done.
+5. `upload_abort {upload_id}` — deletes the temp file.
+
+Upload state persists in `<data dir>/uploads/`, so an upload resumes
+after a client or app restart. Read-only mode blocks every upload
+mutation. Chunk payloads are never written to the operations history
+(only their length). Emi's client pushes with:
+
+```bash
+python3 ~/workspace/custom-connectors/custom.muse-device-agent/bin/client.py \
+  push-file --file video.mp4 --dest "projects/video.mp4" [--overwrite]
+```
+
+The client derives a deterministic `upload_id` from destination, size
+and SHA-256, so re-running the same push resumes where it stopped.
+
+## Tunnel model (important) — one device agent per machine, shared tunnel via gateway
+
+Boss decision 2026-12-19: **one device agent per machine**. Multiple devices means
 multiple machines/VMs sharing **one** Cloudflare Tunnel to save cost.
 
 - Exactly **one machine is the gateway**: tunnel mode `Gateway`, it runs
   cloudflared with the token, binds `127.0.0.1`.
 - Every other machine: tunnel mode `Behind shared tunnel`. It does **not**
   run cloudflared and needs no token. It binds its **LAN IP** so the gateway
-  can reach it, and on the gateway tunnel's ingress each agent hostname
+  can reach it, and on the gateway tunnel's ingress each device hostname
   routes to that machine: `gpu-vm-2.example.com -> http://192.168.100.137:8765`.
   The Connection tab shows this ingress line copy-ready and detects the
   machine's LAN IP. The gateway must be able to reach those LAN IPs (same
@@ -108,14 +146,14 @@ Windows 11), Tauri CLI (`cargo install tauri-cli --version "^2"`).
 
 ```powershell
 cd C:\Users\ADMIN\Desktop\Code\muse-agent
-cargo test -p muse-agent-core          # core tests
+cargo test -p muse-device-agent-core          # core tests
 cargo tauri dev                        # run the app in dev mode
 cargo tauri build                      # NSIS installer in target\release\bundle\nsis\
 ```
 
 On Linux dev (Emi's VM): `export PATH="$HOME/.cargo/bin:$PATH"`,
-`CARGO_BUILD_JOBS=2 cargo test -p muse-agent-core`,
-`CARGO_BUILD_JOBS=2 cargo check -p muse-agent`.
+`CARGO_BUILD_JOBS=2 cargo test -p muse-device-agent-core`,
+`CARGO_BUILD_JOBS=2 cargo check -p muse-device-agent`.
 
 ### cloudflared auto-download
 
@@ -124,7 +162,7 @@ behind-shared-tunnel machine never downloads and never runs cloudflared.
 
 - Resolution order: user-managed copy next to the app exe, then the
   app-managed copy in `<data dir>\bin\cloudflared.exe`
-  (`%LOCALAPPDATA%\muse-agent-data\bin\` on Windows) **only if it still
+  (`%LOCALAPPDATA%\muse-device-agent-data\bin\` on Windows) **only if it still
   matches the verified-install sidecar** (`cloudflared.exe.sha256`) and
   the pinned hash, then PATH (user-managed). An untrusted app-managed
   copy is never run; it is replaced by a verified download.
@@ -156,16 +194,16 @@ behind-shared-tunnel machine never downloads and never runs cloudflared.
 
 ## First-run checklist for boss
 
-1. Install/run muse-agent on the VM; it creates an API key automatically and
-   a default allowed root `~\muse-agent-workspace`.
-2. Tab **Kết nối**: set agent name, local port (default 8765), public
+1. Install/run muse-device-agent on the VM; it creates an API key automatically and
+   a default allowed root `~\muse-device-agent-workspace` (an existing pre-rename `~\muse-agent-workspace` stays the default).
+2. Tab **Kết nối**: set device name, local port (default 8765), public
    hostname, and tunnel mode. Gateway machine: bind `127.0.0.1`, paste the
    Cloudflare Tunnel token (goes straight into Credential Manager, never
    through chat). On first tunnel start the app auto-downloads the pinned
    cloudflared (~56 MB on Windows, SHA-256 verified) with progress on the
    Dashboard; no manual cloudflared install is needed. Behind-shared-tunnel machine: bind its LAN IP (UI detects
    it), no token; set Windows Firewall to allow only the gateway IP.
-3. In Cloudflare (on the gateway tunnel), add each agent's Public Hostname
+3. In Cloudflare (on the gateway tunnel), add each device's Public Hostname
    ingress exactly as the copyable line in tab **Kết nối** shows
    (`<hostname> -> http://<lan-ip>:<port>`; gateway itself:
    `http://localhost:<port>`).
@@ -196,19 +234,55 @@ admin. Keep future UI work inside these rules:
 - Buttons plain rectangular; inputs plain 1 px border; forms aligned
   consistently. Dense but readable.
 
+## Rename migration (muse-agent -> muse-device-agent, v0.2)
+
+The rename must not lose the running install's settings, API key,
+Cloudflare token, tunnel config or history:
+
+- **Data dir**: new `%LOCALAPPDATA%\muse-device-agent-data`. On first
+  start, if it has no `config.json`, config/history/jobs/uploads/
+  cloudflared are copied from `%LOCALAPPDATA%\muse-agent-data`
+  (v0.1.5), falling back to the pre-v0.1.5 `%LOCALAPPDATA%\muse-agent`.
+  The legacy copy is never deleted. `MUSE_DEVICE_AGENT_DATA_DIR`
+  overrides; the old `MUSE_AGENT_DATA_DIR` is still honored.
+- **Secrets**: Windows Credential Manager service renamed to
+  `muse-device-agent`; load falls back to the legacy `muse-agent`
+  entries and re-saves under the new name. Deleting a token removes
+  both, so it cannot resurrect through the fallback.
+- **Config**: `agent_name` is now serialized as `device_name`; the old
+  key still loads. `system_status`/UI state expose both keys.
+- **Workspace**: fresh installs default to
+  `~\muse-device-agent-workspace`; an existing
+  `~\muse-agent-workspace` remains the default root, and configured
+  allowed roots are never rewritten.
+- **Tauri identifier** intentionally stays `com.muse.agent` so the
+  renamed build upgrades the installed app in place instead of
+  leaving a second autostart/single-instance identity behind.
+- **Connector**: Emi's client moved to
+  `custom.muse-device-agent`, but the registered credential provider
+  id stays `custom.muse-agent` until boss re-registers it; the old
+  connector path remains as a compatibility shim. Hostname/tunnel are
+  unchanged, so the tunnel keeps working across the rename.
+
+Suggested transition order (boss decides each step): merge PR ->
+rename GitHub repo -> tag/release v0.2.0 -> install over the running
+local-vm app and verify settings/tunnel -> optionally re-register the
+connector under the new provider id. Do not uninstall the old app
+first; install over it so migration sources stay intact.
+
 ## Release process (CD)
 
 `.github/workflows/release.yml` runs **only** on tags `v*` and manual
 dispatch (no CI on push/PR — boss's standing rule; local tests are
 recorded instead). Jobs: (1) check+test gate on ubuntu
-(`cargo test -p muse-agent-core`, `cargo check --workspace
+(`cargo test -p muse-device-agent-core`, `cargo check --workspace
 --all-targets`, Tauri Linux deps installed), (2) Windows NSIS build via
 tauri-apps/tauri-action publishing a non-draft GitHub Release with the
 `.exe` attached. The workflow fails if the tag does not match the
 version in `src-tauri/tauri.conf.json`.
 
 To release: bump the version in `src-tauri/tauri.conf.json`,
-`crates/muse-agent-core/Cargo.toml`, `src-tauri/Cargo.toml` and
+`crates/muse-device-agent-core/Cargo.toml`, `src-tauri/Cargo.toml` and
 `package.json` (keep them in sync), commit, then tag and push:
 
 ```bash
@@ -220,7 +294,7 @@ CD does the rest; the installer appears on the repo's Releases page.
 ## Real vs stubbed / untested (honest list)
 
 Real and tested on Emi's Linux VM (see test results in the build report):
-MCP server + auth + rate limiting, all 11 tools, allowed-roots guard,
+MCP server + auth + rate limiting, all 16 tools, allowed-roots guard,
 dangerous classifier, permission modes, approval queue with timeout-deny,
 background jobs with JSONL persistence/idempotency/interrupted marking,
 history with redaction, pause switch, tunnel supervisor logic, cloudflared
@@ -264,19 +338,20 @@ Not yet verified / not done:
   registry display-adapter name (VRAM unavailable without admin; the
   agent does not need elevation). Diagnostics and spawned commands
   use a refreshed PATH (registry Machine+User + fnm/nvm/volta/scoop
-  locations) because the autostarted agent's process PATH is a stale
-  logon snapshot. On top of that, the agent harvests the full
+  locations) because the autostarted device agent's process PATH is a stale
+  logon snapshot. On top of that, the device agent harvests the full
   environment from PowerShell WITH profile at startup and on demand
   (Diagnostics → "Làm mới môi trường"), VS Code style, so commands
   and jobs match boss's interactive PowerShell (fnm/nvm/volta vars
   included). Harvesting runs his own profile scripts, exactly like
   opening PowerShell; if it fails, the registry PATH fallback stays
   active and Diagnostics shows which source is in use.
-- **Installer/settings (v0.1.5):** data dir moved to
-  `%LOCALAPPDATA%\muse-agent-data` — it previously collided with the
-  NSIS currentUser install dir `%LOCALAPPDATA%\muse-agent`, so
-  uninstall/upgrade wiped settings. First v0.1.5 start migrates
-  config/history/jobs/cloudflared from the legacy dir. Settings and
+- **Installer/settings (v0.1.5, renamed v0.2):** data dir is
+  `%LOCALAPPDATA%\muse-device-agent-data`, clear of the NSIS
+  currentUser install dir, so uninstall/upgrade cannot wipe settings.
+  First start migrates from the legacy dirs (see "Rename migration").
+  The v0.2 rename migration and chunked upload are tested on Linux;
+  the Windows install-over-upgrade path is **not yet run on Windows**. Settings and
   the Credential Manager secrets now survive uninstall/upgrade. The
   Tauri NSIS wizard still shows its reinstall page on upgrade
   (template behaviour, no config to skip it): choose the keep/
