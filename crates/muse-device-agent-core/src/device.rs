@@ -1335,6 +1335,7 @@ impl DeviceAgent {
             "uptime_secs": self.uptime_secs(),
             "last_call_time": self.history.last_call_time(),
             "running_jobs": self.jobs.running_count(),
+            "tools": crate::server::tool_names(),
             "history_total": self.history.total(),
             "jobs": self.jobs.list(),
             "approvals": self.pending_approvals(),

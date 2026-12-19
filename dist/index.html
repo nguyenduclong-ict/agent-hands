@@ -248,7 +248,7 @@
       <span class="muted small">Key trên màn hình đã che. Nút copy lấy key thật.</span>
     </div>
     <h3>Tools</h3>
-    <div class="muted mono" id="m-tools">system_status · run_command · run_background · get_job_output · list_jobs · kill_job · read_file · write_file · list_dir · glob · grep · upload_begin/chunk/status/complete/abort · file_link · batch_call</div>
+    <div class="muted mono" id="m-tools">system_status · run_command · run_background · get_job_output · list_jobs · kill_job · read_file · edit_file · undo_edit · write_file · list_dir · glob · grep · upload_begin/chunk/status/complete/abort · batch_call · file_link</div>
   </section>
 
   <!-- History -->
@@ -382,6 +382,7 @@ const mockState = {
   ],
   cloudflared:{state:"ready",detail:"cloudflared sẵn sàng tại C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",pinned_version:"2026.12.2",version:"cloudflared version 2026.12.2 (built 2026-12-16-…)",path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",downloaded_bytes:56006800,total_bytes:56006800,percent:100},
   diagnostics:{os:"windows",arch:"x86_64",cpu_cores:12,ram_total_mb:32768,ram_available_mb:18944,disk_free_mb:412000,gpu:"NVIDIA GeForce RTX 4060, 8188 MiB, 2310 MiB",cloudflared_path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",cloudflared_version:"cloudflared version 2026.12.2",ffmpeg_present:true,node_present:true,node_path:"C:\\Users\\ADMIN\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe",ffmpeg_path:"C:\\Users\\ADMIN\\scoop\\shims\\ffmpeg.exe",env_source:"PowerShell profile (pwsh)",env_harvested_at:"2026-12-19 12:40:05 UTC"},
+  tools:["system_status","run_command","run_background","get_job_output","list_jobs","kill_job","read_file","edit_file","undo_edit","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","batch_call","file_link"],
   secret_backend:"Windows Credential Manager",
   data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data"
 };
@@ -600,7 +601,19 @@ function render(){
   if(!revealedKey) document.getElementById("c-apikey").value=s.api_key_masked;
   if(!revealedFileKey) document.getElementById("c-filekey").value=s.file_key_masked||"";
 
-  // MCP params
+  // MCP params — tool list comes from the backend (tools/list source),
+  // so this screen and the history filter cannot drift from the server.
+  if(Array.isArray(s.tools)&&s.tools.length){
+    document.getElementById("m-tools").textContent=s.tools.join(" · ");
+    const sel=document.getElementById("h-tool");
+    const key=s.tools.join(",");
+    if(sel.dataset.toolsKey!==key){
+      const cur=sel.value;
+      sel.innerHTML='<option value="">Mọi tool</option>'+
+        [...s.tools,"file_get","auth"].map(t=>`<option value="${t}">${t}</option>`).join("");
+      sel.value=cur; sel.dataset.toolsKey=key;
+    }
+  }
   const endpoint=s.hostname?`https://${s.hostname}/mcp`:"(đặt hostname trước)";
   document.getElementById("m-endpoint").textContent=endpoint;
   document.getElementById("m-json").textContent=JSON.stringify({
@@ -639,7 +652,7 @@ function render(){
 
 // History: backend pagination (light rows), detail lazy by id.
 let histPage=0, histTotal=0, histSelectedId=null, histDetail=null;
-const HIST_TOOLS=["system_status","run_command","run_background","get_job_output","list_jobs","kill_job","read_file","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","file_link","file_get","batch_call","auth"];
+const HIST_TOOLS=["system_status","run_command","run_background","get_job_output","list_jobs","kill_job","read_file","edit_file","undo_edit","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","file_link","file_get","batch_call","auth"];
 async function loadHistory(){
   const pageSize=parseInt(document.getElementById("h-pagesize").value,10)||50;
   let res;

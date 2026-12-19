@@ -39,6 +39,20 @@ pub fn tool_definitions() -> serde_json::Value {
     ])
 }
 
+/// Tool names for the UI, derived from tool_definitions() so the MCP
+/// screen and history filter never drift from the real tools/list.
+pub fn tool_names() -> Vec<String> {
+    tool_definitions()
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// MCP protocol versions this server can speak, newest first.
 /// Muse's custom-connector MCP client only accepts the 2025-* versions,
 /// so echoing a fixed 2024-11-05 made initialize fail before any tool call.
@@ -412,6 +426,15 @@ pub fn start(device: Arc<DeviceAgent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_names_match_definitions_for_ui() {
+        let names = tool_names();
+        assert_eq!(names.len(), 20);
+        for expected in ["edit_file", "undo_edit", "file_link", "batch_call"] {
+            assert!(names.iter().any(|n| n == expected), "missing {expected}");
+        }
+    }
 
     #[test]
     fn protocol_negotiation_matches_muse_client() {
