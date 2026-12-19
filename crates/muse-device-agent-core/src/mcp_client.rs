@@ -384,6 +384,7 @@ enum ConnKind {
 struct Conn {
     kind: ConnKind,
     tools: Option<Vec<serde_json::Value>>,
+    last_used: std::time::Instant,
 }
 
 impl Conn {
@@ -408,6 +409,9 @@ impl Conn {
 
     async fn shutdown(&mut self) {
         if let ConnKind::Stdio(client) = &mut self.kind {
+            if let Some(pid) = client.child.id() {
+                crate::jobs::kill_process_tree(pid);
+            }
             let _ = client.child.kill().await;
         }
     }
@@ -460,6 +464,25 @@ impl McpManager {
                 .filter_map(|k| clients.remove(&k))
                 .collect()
         };
+        // Idle servers (>30 min unused) are shut down too; they
+        // respawn lazily on the next list/call.
+        let idle: Vec<Arc<tokio::sync::Mutex<Conn>>> = {
+            let mut clients = self.clients.lock().unwrap();
+            let mut keys = Vec::new();
+            for (key, conn) in clients.iter() {
+                if let Ok(conn) = conn.try_lock() {
+                    if conn.last_used.elapsed() > std::time::Duration::from_secs(30 * 60) {
+                        keys.push(key.clone());
+                    }
+                }
+            }
+            keys.into_iter()
+                .filter_map(|k| clients.remove(&k))
+                .collect()
+        };
+        for client in idle {
+            client.lock().await.shutdown().await;
+        }
         for client in stale {
             client.lock().await.shutdown().await;
         }
@@ -487,6 +510,7 @@ impl McpManager {
                     next_id: 0,
                 }),
                 tools: None,
+                last_used: std::time::Instant::now(),
             };
             conn.request(
                 "initialize",
@@ -537,6 +561,7 @@ impl McpManager {
                 next_id: 0,
             }),
             tools: None,
+            last_used: std::time::Instant::now(),
         };
         client
             .request(
@@ -563,6 +588,7 @@ impl McpManager {
     ) -> Result<Vec<serde_json::Value>, String> {
         let arc = self.client(server, cwd).await?;
         let mut client = arc.lock().await;
+        client.last_used = std::time::Instant::now();
         if let Some(tools) = &client.tools {
             return Ok(tools.clone());
         }
@@ -587,6 +613,7 @@ impl McpManager {
     ) -> Result<serde_json::Value, String> {
         let arc = self.client(server, cwd).await?;
         let mut client = arc.lock().await;
+        client.last_used = std::time::Instant::now();
         client
             .request(
                 "tools/call",

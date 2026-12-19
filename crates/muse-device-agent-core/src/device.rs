@@ -1736,6 +1736,19 @@ impl DeviceAgent {
             "permission_mode": cfg.permission_mode.as_str(),
             "allowed_roots": cfg.allowed_roots,
             "projects": crate::projects::list_projects(&cfg)["projects"].clone(),
+            "global_mcp_servers": crate::mcp_client::parse_config_file(
+                &crate::mcp_client::global_mcp_path(),
+                "global",
+            )
+            .0
+            .iter()
+            .map(|srv| {
+                serde_json::json!({
+                    "name": srv.name,
+                    "transport": if srv.url.is_some() { "http" } else { "stdio" },
+                })
+            })
+            .collect::<Vec<_>>(),
             "approval_timeout_secs": cfg.approval_timeout_secs,
             "has_token": self.has_token(),
             "api_key_masked": self.api_key_masked(),

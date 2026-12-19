@@ -360,6 +360,9 @@
       <button class="btn" id="btn-add-project">Thêm project</button>
     </div>
     <div class="muted small" id="p-roots-list" style="margin-top:14px"></div>
+    <h3>MCP server toàn cục</h3>
+    <div class="muted small" style="margin-bottom:8px">Khai trong <span class="mono">~/.agents/mcp.json</span>, dùng cho mọi project. Project khai trùng tên server thì bản của project thắng.</div>
+    <div id="p-global-mcp"></div>
   </section>
 
   <!-- Diagnostics -->
@@ -396,6 +399,7 @@ const mockState = {
     {id:"muse-device-agent",name:"muse-device-agent",path:"C:\\Users\\Administrator\\Desktop\\Code\\muse-device-agent",registered:true,trusted:false,exists:true,git_branch:"feat/projects-settings-ui",has_agents_md:true,has_mcp_config:false,mcp_servers:[],added_at:"2026-12-20 04:05:00 UTC",last_opened_at:null},
     {id:"cartoonkit-lite",name:"cartoonkit-lite",path:"C:\\Users\\Administrator\\Desktop\\Code\\cartoonkit-lite",registered:false,trusted:false,exists:true,git_branch:"main",has_agents_md:false,has_mcp_config:false,mcp_servers:[],added_at:"",last_opened_at:null}
   ],
+  global_mcp_servers:[{name:"playwright",transport:"stdio"}],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", file_key_masked:"••••••••f9e8", history_total:5, paused:false,
   server_status:"listening on 127.0.0.1:8765",
   tunnel:{state:"running",detail:"cloudflared running",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
@@ -606,6 +610,7 @@ function renderProjects(s){
     if(p.git_branch) badges.push('git: '+esc(p.git_branch));
     if(p.has_agents_md) badges.push('AGENTS.md');
     if(!p.registered) badges.push('chưa đăng ký');
+    if(p.mcp_config_changed) badges.push('<span class="status-error">mcp.json đã đổi — bỏ tick rồi tick Tin cậy lại để chạy bản mới</span>');
     const mcp=(p.mcp_servers&&p.mcp_servers.length)
       ? esc(p.mcp_servers.join(", "))+(p.trusted?'':' <span class="muted">(chưa tin cậy, chưa chạy)</span>')
       : '<span class="muted">không có</span>';
@@ -619,6 +624,10 @@ function renderProjects(s){
   }).join("");
   document.getElementById("p-projects").innerHTML=rows
     ||'<tr><td colspan="4" class="muted">Chưa có project nào. Thêm thư mục project ở dưới.</td></tr>';
+  const globalMcp=s.global_mcp_servers||[];
+  document.getElementById("p-global-mcp").innerHTML=globalMcp.length
+    ? globalMcp.map(g=>'<div class="card"><div class="label mono">'+esc(g.name)+'</div><div class="value">'+esc(g.transport)+'</div></div>').join("")
+    : '<div class="muted">Chưa khai MCP server toàn cục nào.</div>';
   document.getElementById("p-roots-list").textContent=
     "Thư mục Emi được phép vào (tự suy ra từ project): "+(s.allowed_roots||[]).join("  ·  ");
 }
