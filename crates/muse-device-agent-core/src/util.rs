@@ -40,10 +40,20 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub fn generate_api_key() -> String {
+    generate_key("ma_")
+}
+
+/// Read-only GET /file key; distinct prefix so a leaked key is
+/// recognisable as file-read-only, not full MCP control.
+pub fn generate_file_key() -> String {
+    generate_key("mf_")
+}
+
+fn generate_key(prefix: &str) -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
-    let mut out = String::from("ma_");
+    let mut out = String::from(prefix);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
@@ -79,6 +89,8 @@ pub fn redact_value(v: &serde_json::Value) -> serde_json::Value {
                     || lk.contains("password")
                     || lk.contains("authorization")
                     || lk.contains("cookie")
+                    || lk == "key"
+                    || lk.contains("file_key")
                 {
                     out.insert(
                         k.clone(),
@@ -99,13 +111,26 @@ pub fn redact_value(v: &serde_json::Value) -> serde_json::Value {
 }
 
 pub fn redact_string(s: &str) -> String {
+    let mut out = redact_secrets(s);
+    if out.chars().count() > 300 {
+        out = out.chars().take(300).collect::<String>() + "…";
+    }
+    out
+}
+
+/// Redact known secret markers without the 300-char display cap;
+/// used for stored operation output (capped separately, head+tail).
+pub fn redact_secrets(s: &str) -> String {
     let mut out = s.to_string();
-    for marker in ["Bearer ", "bearer ", "--token ", "--token=", "token="] {
+    for marker in [
+        "Bearer ", "bearer ", "--token ", "--token=", "?key=", "&key=", " key=", "mf_", "ma_",
+        "token=",
+    ] {
         let mut search_from = 0usize;
         while let Some(rel) = out[search_from..].find(marker) {
             let start = search_from + rel + marker.len();
             let end = out[start..]
-                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '&')
                 .map(|i| start + i)
                 .unwrap_or(out.len());
             if end == start || &out[start..end] == "•••" {
@@ -116,10 +141,31 @@ pub fn redact_string(s: &str) -> String {
             search_from = start + "•••".len();
         }
     }
-    if out.chars().count() > 300 {
-        out = out.chars().take(300).collect::<String>() + "…";
-    }
     out
+}
+
+/// Cap stored output keeping head and tail, marking exactly how
+/// much was dropped in the middle.
+pub fn truncate_head_tail(s: &str, cap: usize) -> String {
+    if s.len() <= cap {
+        return s.to_string();
+    }
+    let half = cap / 2;
+    let mut head_end = half;
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len() - half;
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let dropped = tail_start - head_end;
+    format!(
+        "{}\n…[đã cắt {dropped} bytes ở giữa — output gốc {} bytes]…\n{}",
+        &s[..head_end],
+        s.len(),
+        &s[tail_start..]
+    )
 }
 
 pub fn truncate_output(s: String, cap: usize) -> (String, bool) {
@@ -164,6 +210,21 @@ mod tests {
         let r = redact_value(&v).to_string();
         assert!(!r.contains("SECRET123"), "{r}");
         assert!(!r.contains("ma_x"), "{r}");
+        // File-link URLs: key redacted, other params survive.
+        let u = redact_secrets("https://h/file?path=a.mp4&key=mf_secret123&x=1");
+        assert!(!u.contains("mf_secret123"), "{u}");
+        assert!(u.contains("path=a.mp4"), "{u}");
+    }
+
+    #[test]
+    fn head_tail_truncation_keeps_both_ends() {
+        let s = format!("HEAD{}TAIL", "x".repeat(10_000));
+        let out = truncate_head_tail(&s, 1_000);
+        assert!(out.starts_with("HEAD"), "{}", &out[..20]);
+        assert!(out.ends_with("TAIL"));
+        assert!(out.contains("đã cắt"), "{out}");
+        assert!(out.len() < 1_200, "{}", out.len());
+        assert_eq!(truncate_head_tail("short", 1_000), "short");
     }
 }
 

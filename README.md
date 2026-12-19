@@ -80,7 +80,8 @@ wins, jobs left `running` at startup are marked `interrupted`.
 
 `system_status`, `run_command`, `run_background`, `get_job_output`,
 `list_jobs`, `kill_job`, `read_file`, `write_file`, `list_dir`, `glob`,
-`grep`, plus the upload tools below (16 total).
+`grep`, the upload tools below, `file_link`, `batch_call`,
+`edit_file`, `undo_edit` (20 total).
 
 ### Binary upload (push files from Emi's VM into local-vm)
 
@@ -116,6 +117,60 @@ python3 ~/workspace/custom-connectors/custom.muse-device-agent/bin/client.py \
 
 The client derives a deterministic `upload_id` from destination, size
 and SHA-256, so re-running the same push resumes where it stopped.
+
+### File streaming into chat (GET /file)
+
+`file_link {path}` (authenticated MCP only) returns a chat-playable
+URL on the **same** server/port/hostname — no extra setup, the
+Cloudflare ingress line is unchanged:
+
+```
+GET /file?path=<relative to an allowed root>&key=<file key>
+```
+
+The file key (`mf_…`) is separate from the full-control MCP API key,
+auto-generated on first run, stored with the same secret backend,
+shown/rotated in the UI (Kết nối tab). It only ever reads files
+inside allowed roots (guard blocks traversal/symlink escape/system
+and credential dirs; directories are never listed). HTTP Range is
+supported (206) so video seeks in chat; MIME + inline disposition
+are set. Links do not expire — **rotate the file key in the UI to
+revoke every old link at once** (MCP key unaffected). Wrong key is a
+plain 401. Keys are never written to operations history.
+
+### batch_call
+
+`batch_call {calls:[{tool,arguments}], mode: sequential|parallel,
+stop_on_error?}` — max 20 items, 1 MB payload, no nested batches.
+Every item passes the same guard/classifier as a solo call;
+sensitive items share **one** approval for the whole batch. Results
+are per item (ok/result or error); one failure does not lose the
+others unless `stop_on_error` in sequential mode. History records
+one batch entry with per-item detail in its stored output.
+
+### edit_file / undo_edit (Claude Code mechanism only)
+
+`edit_file {path, old_string, new_string, replace_all?,
+expected_sha256?, dry_run?}` edits **one file per call** by exact
+string replacement: `old_string` must occur exactly once unless
+`replace_all` (0 → `not_found`, >1 → `not_unique` with line
+numbers; never silently picks the first). Many files = many calls
+or one `batch_call`. No `multi_edit`, no `apply_patch` (boss
+decision 2026-12-20). CRLF/BOM are preserved, writes are atomic
+(temp + rename), text UTF-8 only (≤10 MB file, ≤256 KB strings).
+`read_file` gained `offset`/`limit` (1-based lines) and returns
+`sha256`/`total_lines`/`line_ending`; pass the hash as
+`expected_sha256` to refuse stale edits. Each edit snapshots the
+previous content; `undo_edit {edit_id}` restores it (refusing if
+the file changed again since).
+
+### Operations history
+
+Master–detail UI with backend pagination (default 50/page): list
+rows are light (no output), search/filter run backend-side over the
+whole history, detail + stored output (stdout/stderr/exit code,
+tool result, or error; secrets redacted, 16 KB head+tail cap) load
+lazily by id on click.
 
 ## Tunnel model (important) — one device agent per machine, shared tunnel via gateway
 
@@ -274,7 +329,9 @@ first; install over it so migration sources stay intact.
 
 `.github/workflows/release.yml` runs **only** on tags `v*` and manual
 dispatch (no CI on push/PR — boss's standing rule; local tests are
-recorded instead). Jobs: (1) check+test gate on ubuntu
+recorded instead). Jobs run **in parallel** (2026-12-20: they used
+to be sequential, adding the whole ubuntu job — 4m22s of a 15m14s
+v0.2.0 release — to the wall clock): (1) check+test on ubuntu
 (`cargo test -p muse-device-agent-core`, `cargo check --workspace
 --all-targets`, Tauri Linux deps installed), (2) Windows NSIS build via
 tauri-apps/tauri-action publishing a non-draft GitHub Release with the
@@ -294,7 +351,7 @@ CD does the rest; the installer appears on the repo's Releases page.
 ## Real vs stubbed / untested (honest list)
 
 Real and tested on Emi's Linux VM (see test results in the build report):
-MCP server + auth + rate limiting, all 16 tools, allowed-roots guard,
+MCP server + auth + rate limiting, all 20 tools, allowed-roots guard,
 dangerous classifier, permission modes, approval queue with timeout-deny,
 background jobs with JSONL persistence/idempotency/interrupted marking,
 history with redaction, pause switch, tunnel supervisor logic, cloudflared

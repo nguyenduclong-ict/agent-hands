@@ -2,8 +2,10 @@ name: Release
 
 # CD only (boss standing rule: NO CI on push/PR to save time; local
 # tests are recorded instead). This workflow runs on version tags
-# and manual dispatch: a check+test gate, then the Windows NSIS
-# installer build + GitHub Release.
+# and manual dispatch. Check+test and the Windows build run in
+# PARALLEL (they used to be sequential, adding the whole ubuntu
+# job to the wall clock); the release is published by the windows
+# job. Local tests recorded in the PR remain the real gate.
 on:
   push:
     tags: ["v*"]
@@ -16,12 +18,16 @@ jobs:
   check-test:
     name: Check + test (ubuntu)
     runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - name: Install Tauri Linux deps
         run: >
           sudo apt-get update &&
@@ -35,12 +41,16 @@ jobs:
 
   build-windows:
     name: Build Windows (.exe / NSIS) + Release
-    needs: check-test
+    # No `needs:` — runs parallel with check-test (boss 2026-12-20).
     runs-on: windows-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -76,6 +86,9 @@ jobs:
             API-key auth) through a Cloudflare Tunnel, so Emi can run commands,
             background render jobs, file tools and chunked binary uploads inside allowed folders —
             with permission modes, approvals and a full operations history.
+            Includes GET /file streaming links for chat playback (separate
+            read-only file key, rotate in UI to revoke), paginated history
+            with stored output, batch_call, and Claude Code-style edit_file.
 
             ### Tunnel model — one device agent per machine, shared tunnel via gateway
             - Exactly **one machine is the gateway**: it runs cloudflared with

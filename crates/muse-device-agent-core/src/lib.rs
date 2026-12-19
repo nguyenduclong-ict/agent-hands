@@ -3,6 +3,8 @@ pub mod cloudflared;
 pub mod config;
 pub mod device;
 pub mod diagnostics;
+pub mod editfile;
+pub mod filestream;
 pub mod guard;
 pub mod history;
 pub mod jobs;

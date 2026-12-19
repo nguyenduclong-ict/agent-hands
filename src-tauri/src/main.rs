@@ -64,6 +64,16 @@ fn regenerate_api_key(state: State<AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn reveal_file_key(state: State<AppState>) -> String {
+    state.device.reveal_file_key()
+}
+
+#[tauri::command]
+fn regenerate_file_key(state: State<AppState>) -> Result<String, String> {
+    state.device.regenerate_file_key()
+}
+
+#[tauri::command]
 fn set_paused(state: State<AppState>, paused: bool) {
     state.device.paused.store(paused, Ordering::SeqCst);
 }
@@ -129,6 +139,34 @@ fn get_job_output(state: State<AppState>, id: String) -> Result<serde_json::Valu
     state.device.jobs.output(&id, 0)
 }
 
+/// Paginated light history rows (no output); search/filter run
+/// backend-side over the whole history.
+#[tauri::command]
+fn history_page(
+    state: State<AppState>,
+    page: usize,
+    page_size: usize,
+    query: String,
+    status: String,
+    tool: String,
+) -> serde_json::Value {
+    let (total, items) = state
+        .device
+        .history
+        .page(page, page_size, &query, &status, &tool);
+    serde_json::json!({"total": total, "page": page, "page_size": page_size, "items": items})
+}
+
+/// Full detail incl. stored output, lazy-loaded on row click.
+#[tauri::command]
+fn history_detail(state: State<AppState>, id: String) -> Option<serde_json::Value> {
+    state
+        .device
+        .history
+        .get(&id)
+        .map(|e| serde_json::to_value(e).unwrap_or_default())
+}
+
 #[tauri::command]
 fn get_autostart(app: tauri::AppHandle) -> bool {
     app.autolaunch().is_enabled().unwrap_or(false)
@@ -167,6 +205,8 @@ fn main() {
             delete_token,
             reveal_api_key,
             regenerate_api_key,
+            reveal_file_key,
+            regenerate_file_key,
             set_paused,
             stop_tunnel,
             start_tunnel,
@@ -177,6 +217,8 @@ fn main() {
             resolve_approval,
             kill_job,
             get_job_output,
+            history_page,
+            history_detail,
             get_autostart,
             set_autostart
         ])
