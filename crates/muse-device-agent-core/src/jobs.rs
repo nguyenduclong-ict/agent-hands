@@ -345,6 +345,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn running_job_visible_in_list_until_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = JobManager::load(dir.path());
+        let cmd = if cfg!(windows) {
+            "ping -n 3 127.0.0.1 > nul"
+        } else {
+            "sleep 1"
+        };
+        let rec = mgr.spawn(cmd, dir.path(), "").await.unwrap();
+        // Immediately after spawn the job must appear in list() as running
+        // (the UI Jobs tab renders exactly this list).
+        let listed = mgr.list();
+        let found = listed.iter().find(|j| j.id == rec.id).unwrap();
+        assert_eq!(found.status, "running");
+        assert_eq!(mgr.running_count(), 1);
+        for _ in 0..100 {
+            if mgr.get(&rec.id).unwrap().status == "done" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(mgr.list()[0].status, "done");
+        assert_eq!(mgr.running_count(), 0);
+    }
+
+    #[tokio::test]
     async fn interrupted_marking_on_reload() {
         let dir = tempfile::tempdir().unwrap();
         let rec = JobRecord {

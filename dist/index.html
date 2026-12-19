@@ -82,11 +82,16 @@
   #tab-history h2,#tab-history .hist-filters,#tab-jobs h2{flex:0 0 auto}
   .hist-layout,.jobs-layout{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(340px,400px);gap:16px;align-items:stretch}
   .jobs-list th:nth-child(1){width:92px}
-  .jobs-list th:nth-child(3){width:92px}
+  .jobs-list th:nth-child(3){width:150px}
   .jobs-list th:nth-child(4){width:64px}
   .job-row{cursor:pointer}
   .job-row:hover{background:#f3f3f0}
   .job-row.selected{background:#e5effa}
+  .job-row.running{background:#eef7ee}
+  .job-status-running{color:#1a7f37;font-weight:700;white-space:nowrap}
+  .job-status-running::before{content:"● ";animation:job-pulse 1.2s ease-in-out infinite}
+  @keyframes job-pulse{50%{opacity:.25}}
+  .jobs-running-count{font-size:13px;font-weight:600;color:#1a7f37;margin-left:10px}
   .hist-main{min-width:0;min-height:0;display:flex;flex-direction:column}
   .hist-list{flex:1 1 auto;min-height:0;overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff}
   .hist-detail{min-width:340px;min-height:0;overflow:auto;scrollbar-gutter:stable;border:1px solid var(--border);background:#fff;padding:12px 14px}
@@ -119,7 +124,7 @@
   <div class="logo">M</div>
   <div>
     <h1>muse-device-agent <span class="muted" id="hdr-version"></span></h1>
-    <div class="sub" id="hdr-device">Device agent MCP thường trú cho local-vm của Emi</div>
+    <div class="sub" id="hdr-device">MCP server cho máy này</div>
   </div>
   <div class="spacer"></div>
   <span class="pill" id="pill-server">server: …</span>
@@ -131,7 +136,7 @@
 <nav id="tabs">
   <button data-tab="dashboard" class="active">Dashboard</button>
   <button data-tab="connection">Kết nối</button>
-  <button data-tab="mcp">Thông số MCP</button>
+  <button data-tab="mcp">MCP</button>
   <button data-tab="history">Lịch sử thao tác</button>
   <button data-tab="jobs">Jobs</button>
   <button data-tab="permissions">Quyền &amp; thư mục</button>
@@ -143,18 +148,18 @@
   <section class="tab active" id="tab-dashboard">
     <h2>Dashboard</h2>
     <div class="grid">
-      <div class="card"><div class="label">MCP server (local)</div><div class="value mono" id="d-server">—</div><div class="hint" id="d-server-hint">Bind mặc định 127.0.0.1; behind-shared-tunnel bind IP LAN</div></div>
+      <div class="card"><div class="label">MCP server</div><div class="value mono" id="d-server">—</div><div class="hint" id="d-server-hint"></div></div>
       <div class="card"><div class="label">Cloudflare Tunnel</div><div class="value" id="d-tunnel">—</div><div class="hint" id="d-tunnel-detail"></div></div>
-      <div class="card"><div class="label">Hostname công khai</div><div class="value mono" id="d-hostname">—</div><div class="hint" id="d-endpoint"></div></div>
-      <div class="card"><div class="label">Chế độ quyền</div><div class="value" id="d-mode">—</div><div class="hint">Đổi ở tab Quyền &amp; thư mục</div></div>
+      <div class="card"><div class="label">Hostname</div><div class="value mono" id="d-hostname">—</div><div class="hint" id="d-endpoint"></div></div>
+      <div class="card"><div class="label">Chế độ quyền</div><div class="value" id="d-mode">—</div><div class="hint"></div></div>
       <div class="card"><div class="label">Job đang chạy</div><div class="value" id="d-jobs">—</div><div class="hint" id="d-lastcall"></div></div>
       <div class="card"><div class="label">Uptime</div><div class="value" id="d-uptime">—</div><div class="hint" id="d-secret-backend"></div></div>
     </div>
     <div id="d-cloudflared"></div>
     <div id="d-approvals"></div>
-    <h3>Điều khiển nhanh</h3>
+    <h3>Điều khiển</h3>
     <div class="row">
-      <button class="btn danger" id="btn-pause">Pause MCP (dừng khẩn cấp)</button>
+      <button class="btn danger" id="btn-pause">Pause MCP</button>
       <button class="btn secondary" id="btn-tunnel-toggle">Stop tunnel</button>
       <span class="muted small" id="tunnel-toggle-hint"></span>
       <button class="btn" id="btn-test">Test kết nối</button>
@@ -165,38 +170,38 @@
   <!-- Connection -->
   <section class="tab" id="tab-connection">
     <h2>Cài đặt kết nối</h2>
-    <div class="notice info"><b>Một máy một device agent.</b> Nhiều máy dùng chung <b>một</b> tunnel để tiết kiệm: chỉ <b>một máy gateway</b> chạy cloudflared với token; các máy device còn lại chọn “Behind shared tunnel”, không chạy cloudflared, và gateway trỏ hostname của từng device về IP LAN của máy đó. <b>Không chạy cùng một token trên nhiều máy</b> — Cloudflare coi đó là các replica và phân tải request ngẫu nhiên vào sai máy.</div>
+    <div class="notice info"><b>Chỉ một máy gateway chạy cloudflared với token. Các máy còn lại chọn “Behind shared tunnel”. <b>Không dùng cùng một token trên nhiều máy</b> — Cloudflare sẽ chia request ngẫu nhiên vào sai máy.</div>
     <label>Tên device</label>
     <input type="text" id="c-name" placeholder="muse-device-1">
     <div class="row">
-      <div class="grow"><label>Port local (map với ingress của tunnel)</label><input type="number" id="c-port" min="1024" max="65535"></div>
-      <div class="grow"><label>Public hostname</label><input type="text" id="c-hostname" placeholder="device1.example.com"></div>
+      <div class="grow"><label>Port</label><input type="number" id="c-port" min="1024" max="65535"></div>
+      <div class="grow"><label>Hostname</label><input type="text" id="c-hostname" placeholder="device1.example.com"></div>
     </div>
     <label>Chế độ tunnel</label>
     <select id="c-tunnel-mode">
-      <option value="gateway">Gateway — máy này chạy cloudflared với token</option>
-      <option value="behind-shared-tunnel">Behind shared tunnel — không chạy cloudflared; máy gateway trỏ hostname về IP LAN của máy này</option>
+      <option value="gateway">Gateway — chạy cloudflared trên máy này</option>
+      <option value="behind-shared-tunnel">Behind shared tunnel — dùng tunnel của máy gateway</option>
     </select>
-    <label>Địa chỉ bind</label>
+    <label>Bind address</label>
     <div class="row">
       <input type="text" id="c-bind" class="grow mono" placeholder="127.0.0.1">
       <span class="muted small" id="c-lan-ips"></span>
     </div>
     <div class="notice" id="c-bind-warning" style="display:none"></div>
-    <h3>Dòng ingress khai trên Cloudflare dashboard</h3>
+    <h3>Ingress khai trên Cloudflare</h3>
     <div class="row">
       <input type="text" id="c-ingress" class="grow mono" readonly>
-      <button class="btn secondary" id="btn-copy-ingress">Copy ingress</button>
+      <button class="btn secondary" id="btn-copy-ingress">Copy</button>
     </div>
-    <div class="muted small">Khai Public Hostname trên Cloudflare theo đúng dòng này (app không tự tạo mapping; tunnel token chỉ chạy tunnel, không sửa được cấu hình). Máy gateway: service trỏ về localhost vì cloudflared chạy cùng máy. Máy Behind shared tunnel: dòng hiện IP LAN của máy này, khai trên tunnel của máy gateway, và gateway phải tới được IP đó (cùng LAN/mạng ảo Hyper-V, hoặc Tailscale/VPN).</div>
-    <div class="row" style="margin-top:16px"><button class="btn" id="btn-save-connection">Lưu cài đặt kết nối</button></div>
+    <div class="muted small">Khai Public Hostname trên Cloudflare theo dòng này. App không tự tạo mapping.</div>
+    <div class="row" style="margin-top:16px"><button class="btn" id="btn-save-connection">Lưu</button></div>
 
-    <h3>cloudflared binary</h3>
+    <h3>cloudflared</h3>
     <div id="c-cloudflared"></div>
 
-    <h3>Cloudflare Tunnel token <span class="muted small">(chỉ máy gateway mới cần)</span></h3>
+    <h3>Cloudflare Tunnel token</h3>
     <div class="muted" id="c-token-status">—</div>
-    <label>Dán token mới (không hiển thị lại sau khi lưu)</label>
+    <label>Token mới</label>
     <div class="row">
       <input type="password" id="c-token" class="grow" placeholder="eyJhIjoi…" autocomplete="off">
       <button class="btn" id="btn-save-token">Lưu token</button>
@@ -204,43 +209,43 @@
     </div>
 
     <h3>API key</h3>
-    <label>Key hiện tại (che sẵn)</label>
+    <label>API key</label>
     <div class="row">
       <input type="text" id="c-apikey" class="grow mono" readonly>
       <button class="btn secondary" id="btn-reveal-key">Hiện</button>
       <button class="btn secondary" id="btn-copy-key">Copy</button>
       <button class="btn danger" id="btn-regen-key">Gen lại</button>
     </div>
-    <div class="muted small">Gen lại sẽ làm key cũ mất hiệu lực ngay lập tức; Emi phải cập nhật key mới trong két an toàn.</div>
+    <div class="muted small">Gen lại làm key cũ mất hiệu lực ngay.</div>
 
-    <h3>File key (link xem file trong chat)</h3>
-    <label>Key chỉ-đọc-file cho endpoint GET /file (che sẵn)</label>
+    <h3>File key</h3>
+    <label>Key đọc file qua GET /file</label>
     <div class="row">
       <input type="text" id="c-filekey" class="grow mono" readonly>
       <button class="btn secondary" id="btn-reveal-filekey">Hiện</button>
       <button class="btn secondary" id="btn-copy-filekey">Copy</button>
       <button class="btn danger" id="btn-rotate-filekey">Xoay key</button>
     </div>
-    <div class="muted small">Emi tự lấy key này qua kênh MCP để dựng link xem video/file trong chat — anh không phải nhập. Link không hết hạn; xoay key sẽ làm mọi link cũ chết ngay, key MCP không bị ảnh hưởng. Lộ link chỉ đọc được file trong thư mục được phép, không chạy được lệnh.</div>
+    <div class="muted small">Dùng để tạo link xem file trong chat. Xoay key làm link cũ mất hiệu lực ngay.</div>
 
-    <h3>Khởi động cùng máy</h3>
-    <label class="switch"><input type="checkbox" id="c-autostart"> Chạy muse-device-agent khi đăng nhập Windows (thu nhỏ xuống khay hệ thống)</label>
-    <div class="muted small">Đóng cửa sổ = thu xuống khay, device agent vẫn chạy. Thoát hẳn bằng menu khay hệ thống → Quit.</div>
+    <h3>Khởi động</h3>
+    <label class="switch"><input type="checkbox" id="c-autostart"> Chạy khi đăng nhập Windows</label>
+    <div class="muted small">Đóng cửa sổ chỉ thu xuống khay hệ thống. Thoát hẳn: menu khay → Quit.</div>
   </section>
 
   <!-- MCP parameters -->
   <section class="tab" id="tab-mcp">
-    <h2>Thông số cài đặt MCP</h2>
+    <h2>MCP</h2>
     <div class="grid">
       <div class="card"><div class="label">Endpoint</div><div class="value mono" id="m-endpoint">—</div><button class="btn secondary small" data-copy="m-endpoint" style="margin-top:10px">Copy</button></div>
       <div class="card"><div class="label">Transport</div><div class="value">Streamable HTTP</div><div class="hint">POST /mcp, JSON-RPC 2.0</div></div>
-      <div class="card"><div class="label">Xác thực</div><div class="value mono" id="m-auth">Authorization: Bearer ••••••••</div><button class="btn secondary small" id="btn-copy-auth" style="margin-top:10px">Copy header (kèm key thật)</button></div>
+      <div class="card"><div class="label">Xác thực</div><div class="value mono" id="m-auth">Authorization: Bearer ••••••••</div><button class="btn secondary small" id="btn-copy-auth" style="margin-top:10px">Copy header</button></div>
     </div>
-    <h3>JSON cấu hình mẫu</h3>
+    <h3>JSON cấu hình</h3>
     <pre id="m-json" class="mono">—</pre>
     <div class="row">
-      <button class="btn" id="btn-copy-json">Copy JSON (kèm key thật)</button>
-      <span class="muted small">JSON hiển thị trên màn hình đã che key; nút copy mới lấy key thật.</span>
+      <button class="btn" id="btn-copy-json">Copy JSON</button>
+      <span class="muted small">Key trên màn hình đã che. Nút copy lấy key thật.</span>
     </div>
     <h3>Tools</h3>
     <div class="muted mono" id="m-tools">system_status · run_command · run_background · get_job_output · list_jobs · kill_job · read_file · write_file · list_dir · glob · grep · upload_begin/chunk/status/complete/abort · file_link · batch_call</div>
@@ -248,9 +253,9 @@
 
   <!-- History -->
   <section class="tab" id="tab-history">
-    <h2>Lịch sử thao tác MCP</h2>
+    <h2>Lịch sử thao tác</h2>
     <div class="hist-filters">
-      <input type="text" id="h-filter" placeholder="Tìm theo tool, lệnh, đường dẫn, output… (tìm phía backend)">
+      <input type="text" id="h-filter" placeholder="Tìm theo tool, lệnh, đường dẫn, output…">
       <select id="h-status">
         <option value="">Mọi trạng thái</option>
         <option value="ok">ok</option>
@@ -286,14 +291,14 @@
         </div>
       </div>
       <div class="hist-detail" id="h-detail">
-        <div class="muted">Chọn một thao tác ở danh sách để xem chi tiết và output.</div>
+        <div class="muted">Chọn một mục để xem chi tiết.</div>
       </div>
     </div>
   </section>
 
   <!-- Jobs -->
   <section class="tab" id="tab-jobs">
-    <h2>Jobs nền</h2>
+    <h2>Jobs<span class="jobs-running-count" id="j-running-count"></span></h2>
     <div class="jobs-layout">
       <div class="hist-main">
         <div class="hist-list jobs-list">
@@ -304,25 +309,25 @@
         </div>
       </div>
       <div class="hist-detail" id="j-detail">
-        <div class="muted">Chọn một job ở danh sách để xem log đầy đủ.</div>
+        <div class="muted">Chọn một job để xem log.</div>
       </div>
     </div>
   </section>
 
   <!-- Permissions -->
   <section class="tab" id="tab-permissions">
-    <h2>Quyền &amp; thư mục được phép</h2>
+    <h2>Quyền &amp; thư mục</h2>
     <div id="p-approvals"></div>
     <label>Chế độ quyền</label>
     <select id="p-mode">
-      <option value="read-only">Read-only — chỉ đọc, chặn ghi file và chạy lệnh</option>
-      <option value="normal">Normal — việc thường trong thư mục được phép chạy tự do; lệnh nguy hiểm xin duyệt</option>
-      <option value="full">Full — cho phép tất cả (chỉ dùng trong máy ảo riêng của Emi; file vẫn bị giới hạn trong thư mục được phép)</option>
+      <option value="read-only">Read-only — chỉ đọc</option>
+      <option value="normal">Normal — lệnh nguy hiểm cần duyệt</option>
+      <option value="full">Full — cho phép tất cả</option>
     </select>
-    <label>Thư mục được phép (allowed roots, mỗi dòng một thư mục tuyệt đối)</label>
+    <label>Thư mục được phép, mỗi dòng một thư mục</label>
     <textarea id="p-roots" spellcheck="false"></textarea>
-    <div class="muted small">Mọi tool file và thư mục làm việc của lệnh đều bị khóa trong các thư mục này. Thư mục hệ thống/credential (.ssh, .aws, Windows\System32…) luôn bị chặn.</div>
-    <div class="row" style="margin-top:16px"><button class="btn" id="btn-save-permissions">Lưu quyền &amp; thư mục</button></div>
+    <div class="muted small">File và lệnh chỉ chạy trong các thư mục này. Thư mục hệ thống và credential luôn bị chặn.</div>
+    <div class="row" style="margin-top:16px"><button class="btn" id="btn-save-permissions">Lưu</button></div>
   </section>
 
   <!-- Diagnostics -->
@@ -330,14 +335,14 @@
     <h2>Chẩn đoán</h2>
     <div class="grid" id="diag-grid"></div>
     <div class="notice" id="diag-secret-warning" style="display:none"></div>
-    <h3>cloudflared binary</h3>
+    <h3>cloudflared</h3>
     <div id="diag-cloudflared"></div>
-    <h3>Log cloudflared gần nhất</h3>
+    <h3>Log cloudflared</h3>
     <pre id="diag-tunnel-log" class="mono">—</pre>
     <h3>Môi trường shell</h3>
-    <div class="muted small" style="margin-bottom:10px">Device agent harvest môi trường từ PowerShell kèm profile (giống khi anh mở PowerShell) để lệnh/job nhận đủ PATH và biến của fnm/nvm/volta. Harvest sẽ chạy script profile của anh. Nếu harvest lỗi, device agent dùng PATH từ registry.</div>
+    <div class="muted small" style="margin-bottom:10px">Lấy PATH và biến môi trường từ PowerShell profile. Lỗi thì dùng PATH từ registry.</div>
     <div class="row"><button class="btn secondary" id="btn-refresh-env">Làm mới môi trường</button>
-    <button class="btn secondary" id="btn-copy-diag">Copy báo cáo chẩn đoán (không chứa secret)</button></div>
+    <button class="btn secondary" id="btn-copy-diag">Copy báo cáo</button></div>
   </section>
 </main>
 </div>
@@ -368,7 +373,7 @@ const mockState = {
     {id:"5",time:"2026-12-19 12:37:02 UTC",tool:"auth",args:{},duration_ms:0,status:"auth_failure",detail:"Invalid or missing API key"}
   ],
   jobs:[
-    {id:"job-1",command:"cd C:\\Users\\Administrator\\Desktop\\Code\\video-tools && npm run render:full -- --project two-loose-strings-sandbag-elevator --chunks 14",cwd:"D:\\projects\\seventh-chair",status:"running",exit_code:null,started_time:"2026-12-19 12:41:03 UTC"},
+    {id:"job-1",command:"cd C:\\Users\\Administrator\\Desktop\\Code\\video-tools && npm run render:full -- --project two-loose-strings-sandbag-elevator --chunks 14",cwd:"D:\\projects\\seventh-chair",status:"running",exit_code:null,started_at:Math.floor(Date.now()/1000)-95,started_time:"2026-12-19 12:41:03 UTC"},
     {id:"job-2",command:"ffmpeg -i in.mp4 -c:v h264_nvenc out.mp4",cwd:"D:\\projects",status:"done",exit_code:0,started_time:"2026-12-19 12:20:11 UTC"},
     {id:"job-3",command:"node qa.js",cwd:"D:\\projects",status:"interrupted",exit_code:null,started_time:"2026-12-19 11:58:40 UTC"}
   ],
@@ -525,7 +530,7 @@ function render(){
   if(!state) return;
   const s=state;
   document.getElementById("hdr-version").textContent="v"+s.version+(MOCK?" · MOCK":"");
-  document.getElementById("hdr-device").textContent=s.device_name+" · Device agent MCP thường trú cho local-vm của Emi";
+  document.getElementById("hdr-device").textContent=s.device_name+" · MCP server cho máy này";
   const pillServer=document.getElementById("pill-server");
   pillServer.textContent="server: "+s.server_status;
   pillServer.className="pill "+(s.server_status.startsWith("listening")?"ok":"bad");
@@ -552,7 +557,7 @@ function render(){
   document.getElementById("c-cloudflared").innerHTML=cfdHtml;
   document.getElementById("diag-cloudflared").innerHTML=cfdHtml;
   document.getElementById("d-approvals").innerHTML=approvalsHtml(s.approvals);
-  document.getElementById("btn-pause").textContent=s.paused?"Resume MCP":"Pause MCP (dừng khẩn cấp)";
+  document.getElementById("btn-pause").textContent=s.paused?"Resume MCP":"Pause MCP";
   const tgl=document.getElementById("btn-tunnel-toggle");
   const tglHint=document.getElementById("tunnel-toggle-hint");
   if(s.tunnel_mode==="behind-shared-tunnel"){
@@ -678,15 +683,50 @@ async function showHistoryDetail(id){
 }
 function renderHistory(){ /* rows load via loadHistory(); kept for render() hook */ }
 
-let jobSelectedId=null;
+let jobSelectedId=null, jobLogTimer=null;
+function jobElapsed(j){
+  if(j.status!=="running"||!j.started_at) return "";
+  const s=Math.max(0,Math.floor(Date.now()/1000)-j.started_at);
+  return s<60?` ${s}s`:` ${Math.floor(s/60)}m${String(s%60).padStart(2,"0")}s`;
+}
 function renderJobs(){
-  document.getElementById("j-body").innerHTML=(state.jobs||[]).map(j=>`
-    <tr class="job-row${j.id===jobSelectedId?" selected":""}" data-action="job-detail" data-id="${esc(j.id)}">
+  // Running jobs pinned to the top so a job pushed to the background is
+  // visible the moment it starts, however long the history below it is.
+  const jobs=[...(state.jobs||[])].sort((a,b)=>
+    (a.status==="running"?0:1)-(b.status==="running"?0:1));
+  const running=jobs.filter(j=>j.status==="running").length;
+  document.getElementById("j-running-count").textContent=
+    running?`${running} job đang chạy`:"";
+  document.getElementById("j-body").innerHTML=jobs.map(j=>`
+    <tr class="job-row${j.status==="running"?" running":""}${j.id===jobSelectedId?" selected":""}" data-action="job-detail" data-id="${esc(j.id)}">
       <td class="small" style="white-space:nowrap" title="${esc(j.started_time)}">${esc(j.started_time.slice(5,16))}</td>
       <td class="mono small summary" title="${esc(j.command)}">${esc(j.command)}</td>
-      <td><b>${esc(j.status)}</b></td>
+      <td>${j.status==="running"
+        ?`<span class="job-status-running">đang chạy${jobElapsed(j)}</span>`
+        :`<b>${esc(j.status)}</b>`}</td>
       <td>${j.exit_code??"—"}</td>
     </tr>`).join("")||'<tr><td colspan="4" class="muted">Chưa có job nào.</td></tr>';
+  // Keep an open detail pane live: while its job runs, poll the log;
+  // the 3s state refresh flips the row/pane to done/failed on exit.
+  if(jobSelectedId){
+    const sel=jobs.find(j=>j.id===jobSelectedId);
+    const st=document.getElementById("j-detail-status");
+    if(sel&&st) st.textContent=sel.status==="running"
+      ?"đang chạy"+jobElapsed(sel):sel.status;
+    if(sel&&sel.status==="running"&&!jobLogTimer){
+      jobLogTimer=setInterval(async()=>{
+        try{
+          const out=await call("get_job_output",{id:jobSelectedId});
+          const log=document.getElementById("j-log");
+          if(log){log.textContent=out.output||"(log trống)";
+            log.scrollTop=log.scrollHeight;}
+          if(out.status!=="running"){clearInterval(jobLogTimer);jobLogTimer=null;refresh();}
+        }catch(e){clearInterval(jobLogTimer);jobLogTimer=null;}
+      },2000);
+    }else if((!sel||sel.status!=="running")&&jobLogTimer){
+      clearInterval(jobLogTimer);jobLogTimer=null;
+    }
+  }
 }
 async function showJobDetail(id){
   jobSelectedId=id;
@@ -704,7 +744,7 @@ async function showJobDetail(id){
     <div class="grid">
       <div class="card"><div class="label">Lệnh</div><div class="value mono">${esc(j.command)}</div></div>
       <div class="card"><div class="label">Thư mục</div><div class="value mono">${esc(j.cwd)}</div></div>
-      <div class="card"><div class="label">Trạng thái</div><div class="value" id="j-detail-status">${esc(j.status)}</div></div>
+      <div class="card"><div class="label">Trạng thái</div><div class="value" id="j-detail-status">${j.status==="running"?"đang chạy"+jobElapsed(j):esc(j.status)}</div></div>
       <div class="card"><div class="label">Bắt đầu</div><div class="value">${esc(j.started_time)}</div></div>
       <div class="card"><div class="label">Mã thoát</div><div class="value">${j.exit_code??"—"}</div></div>
     </div>
@@ -715,7 +755,7 @@ async function showJobDetail(id){
     const log=document.getElementById("j-log");
     if(log) log.textContent=out.output||"(log trống)";
     const st=document.getElementById("j-detail-status");
-    if(st&&out.status) st.textContent=out.status;
+    if(st&&out.status) st.textContent=out.status==="running"?"đang chạy":out.status;
   }catch(e){toast("Lỗi: "+e);}
 }
 async function killJob(id){
@@ -740,7 +780,9 @@ document.addEventListener("click",e=>{
   else if(d.action==="history-copy-output") copyText(histDetail?(histDetail.output||""):"","output");
   else if(d.action==="history-copy-detail") copyText(histDetail?JSON.stringify(histDetail,null,2):"","chi tiết");
   else if(d.action==="job-detail") showJobDetail(d.id);
-  else if(d.action==="job-close") document.getElementById("j-detail").classList.remove("open");
+  else if(d.action==="job-close"){jobSelectedId=null;
+    if(jobLogTimer){clearInterval(jobLogTimer);jobLogTimer=null;}
+    document.getElementById("j-detail").classList.remove("open");renderJobs();}
   else if(d.action==="kill-job") killJob(d.id);
 });
 
