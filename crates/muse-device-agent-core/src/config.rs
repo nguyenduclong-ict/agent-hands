@@ -51,6 +51,27 @@ impl TunnelMode {
     }
 }
 
+/// A registered project folder on this device. Projects are the
+/// coding-agent unit of work (cwd); allowed_roots stay the security
+/// boundary underneath them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    /// May run MCP servers declared in <path>/.agents/mcp.json.
+    #[serde(default)]
+    pub trusted: bool,
+    /// Hash of .agents/mcp.json at trust time; a changed config
+    /// must be trusted again before its servers run.
+    #[serde(default)]
+    pub trusted_config_hash: Option<String>,
+    #[serde(default)]
+    pub added_at: String,
+    #[serde(default)]
+    pub last_opened_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Display name of this device. Serialized as `device_name`;
@@ -79,6 +100,8 @@ pub struct Config {
     pub allowed_roots: Vec<String>,
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
+    #[serde(default)]
+    pub projects: Vec<Project>,
 }
 
 fn default_true() -> bool {
@@ -124,6 +147,7 @@ impl Default for Config {
             permission_mode: PermissionMode::Normal,
             allowed_roots: default_roots(),
             approval_timeout_secs: default_approval_timeout(),
+            projects: Vec::new(),
         }
     }
 }
@@ -163,6 +187,13 @@ impl Config {
         }
         for root in &self.allowed_roots {
             crate::guard::validate_root(root)?;
+        }
+        let mut ids = std::collections::HashSet::new();
+        for project in &self.projects {
+            if project.id.trim().is_empty() || !ids.insert(project.id.clone()) {
+                return Err(format!("Duplicate or empty project id: {}", project.id));
+            }
+            crate::guard::validate_root(&project.path)?;
         }
         Ok(())
     }

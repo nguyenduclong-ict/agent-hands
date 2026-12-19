@@ -17,6 +17,8 @@ pub fn tool_definitions() -> serde_json::Value {
     let obj = |props: serde_json::Value, required: serde_json::Value| serde_json::json!({"type":"object","properties":props,"required":required});
     serde_json::json!([
         {"name":"system_status","description":"Machine status: OS, CPU, RAM, disk, GPU, uptime, running jobs, permission mode","inputSchema":obj(serde_json::json!({}), serde_json::json!([]))},
+        {"name":"list_projects","description":"List project folders on this device: registered projects plus folders discovered inside allowed roots, with git branch, AGENTS.md/MCP-config markers and MCP server names. Pick a project, then pass its id or path as cwd to other tools.","inputSchema":obj(serde_json::json!({}), serde_json::json!([]))},
+        {"name":"get_project_context","description":"One read-only call to start work in a project: instruction files (global ~/.agents/AGENTS.md + project AGENTS.md/CLAUDE.md + nested), skill/agent/command metadata (name/description/path — read the file for the body), MCP servers visible at the cwd, and environment. Pass cwd as project id/name/path (argument or params.cwd).","inputSchema":obj(serde_json::json!({"cwd":{"type":"string"}}), serde_json::json!([]))},
         {"name":"run_command","description":"Run a short shell command inside allowed roots. Timeout + output cap. Use run_background for long work.","inputSchema":obj(serde_json::json!({"command":{"type":"string"},"cwd":{"type":"string"},"timeout_secs":{"type":"integer"}}), serde_json::json!(["command"]))},
         {"name":"run_background","description":"Start a long command as a background job; returns job_id immediately","inputSchema":obj(serde_json::json!({"command":{"type":"string"},"cwd":{"type":"string"},"idempotency_key":{"type":"string"}}), serde_json::json!(["command"]))},
         {"name":"get_job_output","description":"Get job status and log output from a byte offset","inputSchema":obj(serde_json::json!({"job_id":{"type":"string"},"offset":{"type":"integer"}}), serde_json::json!(["job_id"]))},
@@ -92,6 +94,35 @@ async fn health(State(device): State<Arc<DeviceAgent>>) -> impl IntoResponse {
     }))
 }
 
+async fn projects_get(
+    State(device): State<Arc<DeviceAgent>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !host_allowed(&device, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"Host header not allowed"})),
+        )
+            .into_response();
+    }
+    let presented = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        });
+    if let Err(code) = device.check_auth(presented) {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED);
+        return (
+            status,
+            Json(serde_json::json!({"error":"Invalid or missing API key"})),
+        )
+            .into_response();
+    }
+    Json(device.list_projects()).into_response()
+}
+
 async fn mcp_get() -> impl IntoResponse {
     (
         StatusCode::METHOD_NOT_ALLOWED,
@@ -162,10 +193,27 @@ async fn mcp_post(
             StatusCode::ACCEPTED.into_response()
         }
         "ping" => Json(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})).into_response(),
-        "tools/list" => Json(serde_json::json!({
-            "jsonrpc":"2.0","id":id,"result":{"tools":tool_definitions()}
-        }))
-        .into_response(),
+        "tools/list" => {
+            // params.cwd is a muse-device-agent extension: project
+            // id/name/path selecting which project's MCP tools join
+            // the built-ins. Absent = built-ins + global servers.
+            let cwd = req
+                .get("params")
+                .and_then(|p| p.get("cwd"))
+                .and_then(|v| v.as_str())
+                .map(|c| c.to_string());
+            match device.tools_list(cwd.as_deref()).await {
+                Ok(result) => Json(serde_json::json!({
+                    "jsonrpc":"2.0","id":id,"result":result
+                }))
+                .into_response(),
+                Err(e) => Json(serde_json::json!({
+                    "jsonrpc":"2.0","id":id,
+                    "error":{"code":-32602,"message":e}
+                }))
+                .into_response(),
+            }
+        }
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or_default();
             let name = params
@@ -177,9 +225,18 @@ async fn mcp_post(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
+            let cwd = params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(|c| c.to_string());
             let started = Instant::now();
-            let result = device.call_tool(&name, &args).await;
-            let history_args = sanitize_history_args(&name, &args);
+            let result = device
+                .call_tool_with_cwd(&name, &args, cwd.as_deref())
+                .await;
+            let mut history_args = sanitize_history_args(&name, &args);
+            if let (Some(cwd), Some(obj)) = (&cwd, history_args.as_object_mut()) {
+                obj.insert("_cwd".into(), serde_json::Value::String(cwd.clone()));
+            }
             let duration_ms = started.elapsed().as_millis() as u64;
             match result {
                 Ok(value) => {
@@ -384,6 +441,7 @@ pub fn router(device: Arc<DeviceAgent>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/file", get(file_get))
+        .route("/projects", get(projects_get))
         .route("/mcp", post(mcp_post).get(mcp_get))
         // A max-size 2 MiB chunk is ~2.8 MB of base64 plus JSON
         // overhead; axum's 2 MB default would reject it.
@@ -430,8 +488,14 @@ mod tests {
     #[test]
     fn tool_names_match_definitions_for_ui() {
         let names = tool_names();
-        assert_eq!(names.len(), 20);
-        for expected in ["edit_file", "undo_edit", "file_link", "batch_call"] {
+        assert_eq!(names.len(), 22);
+        for expected in [
+            "edit_file",
+            "undo_edit",
+            "file_link",
+            "batch_call",
+            "list_projects",
+        ] {
             assert!(names.iter().any(|n| n == expected), "missing {expected}");
         }
     }

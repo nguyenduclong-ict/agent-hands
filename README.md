@@ -78,10 +78,50 @@ wins, jobs left `running` at startup are marked `interrupted`.
 
 ## Tools
 
-`system_status`, `run_command`, `run_background`, `get_job_output`,
-`list_jobs`, `kill_job`, `read_file`, `write_file`, `list_dir`, `glob`,
-`grep`, the upload tools below, `file_link`, `batch_call`,
-`edit_file`, `undo_edit` (20 total).
+`system_status`, `list_projects`, `get_project_context`, `run_command`, `run_background`,
+`get_job_output`, `list_jobs`, `kill_job`, `read_file`, `write_file`,
+`list_dir`, `glob`, `grep`, the upload tools below, `file_link`,
+`batch_call`, `edit_file`, `undo_edit` (22 total).
+
+### Projects
+
+Registered project folders are managed in tab **Cài đặt** (Settings),
+which replaced the old allowed-roots textarea: adding a project grants
+access to its folder, removing it revokes that grant, and only a
+project marked trusted may run MCP servers declared in its
+`.agents/mcp.json`. `list_projects` (MCP tool) and `GET /projects`
+(same bearer auth) return registered projects plus folders discovered
+one level inside the allowed roots, with git branch, `AGENTS.md` /
+MCP-config markers and MCP server names (never env values).
+
+### cwd + MCP proxy
+
+`tools/list` and `tools/call` accept a `params.cwd` extension
+(project id, name or path): relative file paths and commands resolve
+in that project, `batch_call` items inherit it (per-item `cwd`
+overrides), and an invalid cwd is an error rather than a fallback.
+With a cwd, `tools/list` also maps tools from MCP server configs —
+global `~/.agents/mcp.json` plus the project's `.agents/mcp.json`,
+project winning on server-name clash — as `mcp__<server>__<tool>`,
+and `tools/call` proxies to the downstream stdio server (spawned
+lazily, cached per config hash, killed on config change). Project
+servers run only for a trusted project whose `mcp.json` still
+matches the hash recorded at trust time; global servers are trusted
+by placement. One broken server is reported in `mcp_errors` and
+never breaks the list. Proxied tools are blocked in Read-only mode
+and need one approval per server per session in Normal mode.
+Streamable HTTP servers (`url` + `headers`, `${VAR}` expansion in
+header values, `Mcp-Session-Id` replay, JSON or SSE responses) are
+proxied the same way, over a direct connection that ignores proxy
+environment variables; legacy SSE (`"type":"sse"`) is reported as
+unsupported in `mcp_errors`.
+
+`get_project_context` returns, in one read-only call for a cwd:
+instruction files merged global (`~/.agents/AGENTS.md`) → project
+(`AGENTS.md`/`CLAUDE.md`) → nested folders down to the cwd,
+skill/agent/command metadata from `.agents/` (name/description/path,
+project overriding global; bodies are read on demand), the MCP
+servers visible there, and the environment.
 
 ### Binary upload (push files from Emi's VM into local-vm)
 
@@ -262,7 +302,7 @@ behind-shared-tunnel machine never downloads and never runs cloudflared.
    ingress exactly as the copyable line in tab **Kết nối** shows
    (`<hostname> -> http://<lan-ip>:<port>`; gateway itself:
    `http://localhost:<port>`).
-4. Tab **Quyền & thư mục**: confirm Normal mode and allowed roots.
+4. Tab **Cài đặt**: confirm Normal mode and register your project folders.
 5. Enable autostart in tab **Kết nối**.
 6. Dashboard → **Test kết nối**: local health, local tools/list, and public
    hostname tools/list must all pass; failures name the layer
@@ -351,7 +391,7 @@ CD does the rest; the installer appears on the repo's Releases page.
 ## Real vs stubbed / untested (honest list)
 
 Real and tested on Emi's Linux VM (see test results in the build report):
-MCP server + auth + rate limiting, all 20 tools, allowed-roots guard,
+MCP server + auth + rate limiting, all 22 tools, allowed-roots guard,
 dangerous classifier, permission modes, approval queue with timeout-deny,
 background jobs with JSONL persistence/idempotency/interrupted marking,
 history with redaction, pause switch, tunnel supervisor logic, cloudflared

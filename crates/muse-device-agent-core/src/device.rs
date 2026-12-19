@@ -41,6 +41,7 @@ pub struct DeviceAgent {
     pub history: History,
     pub jobs: Arc<JobManager>,
     pub uploads: crate::uploads::UploadManager,
+    pub mcp: Arc<crate::mcp_client::McpManager>,
     pub tunnel: Arc<TunnelSupervisor>,
     pub cloudflared: Arc<CloudflaredManager>,
     approvals: Mutex<HashMap<String, ApprovalSlot>>,
@@ -81,6 +82,7 @@ impl DeviceAgent {
             history: History::load(&data_dir),
             jobs: JobManager::load(&data_dir),
             uploads: crate::uploads::UploadManager::new(&data_dir),
+            mcp: Arc::new(crate::mcp_client::McpManager::new()),
             tunnel: TunnelSupervisor::new(),
             cloudflared: CloudflaredManager::new(&data_dir),
             data_dir,
@@ -216,6 +218,128 @@ impl DeviceAgent {
         }
         cfg.save(&self.data_dir.join("config.json"))
             .map_err(|e| e.to_string())
+    }
+
+    // ---- Projects ---------------------------------------------------------
+    pub fn list_projects(&self) -> serde_json::Value {
+        crate::projects::list_projects(&self.config())
+    }
+
+    fn persist_config(&self, cfg: &Config) -> Result<(), String> {
+        cfg.validate()?;
+        cfg.save(&self.data_dir.join("config.json"))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Register a project folder. The folder becomes an allowed root
+    /// if it is not already inside one, so project management replaces
+    /// hand-editing the allowed-roots list.
+    pub fn add_project(&self, path: &str, name: Option<&str>) -> Result<serde_json::Value, String> {
+        let raw = std::path::Path::new(path.trim());
+        if !raw.is_absolute() {
+            return Err(format!("Project path must be absolute: {path}"));
+        }
+        let canon = raw
+            .canonicalize()
+            .map_err(|_| format!("Project folder does not exist: {path}"))?;
+        if !canon.is_dir() {
+            return Err(format!("Project path is not a folder: {path}"));
+        }
+        if crate::guard::is_blocked_path(&canon) {
+            return Err(format!(
+                "Refusing system/credential folder as project: {path}"
+            ));
+        }
+        let mut cfg = self.config.write().unwrap();
+        if cfg
+            .projects
+            .iter()
+            .any(|p| std::path::Path::new(&p.path).canonicalize().ok().as_ref() == Some(&canon))
+        {
+            return Err(format!("Project already registered: {}", canon.display()));
+        }
+        let name = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| {
+                canon
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "project".into())
+            });
+        let project = crate::config::Project {
+            id: crate::projects::unique_id(&crate::projects::slugify(&name), &cfg.projects),
+            name,
+            path: canon.to_string_lossy().into_owned(),
+            trusted: false,
+            trusted_config_hash: None,
+            added_at: crate::util::fmt_ts(crate::util::now_unix()),
+            last_opened_at: None,
+        };
+        let inside_root = cfg.allowed_roots.iter().any(|root| {
+            std::path::Path::new(root)
+                .canonicalize()
+                .map(|r| canon.starts_with(&r))
+                .unwrap_or(false)
+        });
+        if !inside_root {
+            cfg.allowed_roots.push(project.path.clone());
+        }
+        cfg.projects.push(project.clone());
+        self.persist_config(&cfg)?;
+        Ok(crate::projects::project_value(&project, true))
+    }
+
+    pub fn remove_project(&self, id: &str) -> Result<(), String> {
+        let mut cfg = self.config.write().unwrap();
+        let Some(pos) = cfg.projects.iter().position(|p| p.id == id) else {
+            return Err(format!("Unknown project: {id}"));
+        };
+        let removed = cfg.projects.remove(pos);
+        // Drop the allowed root that only existed for this project,
+        // keeping the default workspace and roots other projects use.
+        let removed_canon = std::path::Path::new(&removed.path).canonicalize().ok();
+        let still_used = cfg.projects.iter().any(|p| {
+            std::path::Path::new(&p.path)
+                .canonicalize()
+                .map(|c| {
+                    removed_canon
+                        .as_ref()
+                        .map(|r| c.starts_with(r))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        });
+        if !still_used {
+            let default_ws = crate::config::default_workspace();
+            cfg.allowed_roots.retain(|root| {
+                let root_canon = std::path::Path::new(root).canonicalize().ok();
+                root_canon != removed_canon || root_canon.as_ref() == Some(&default_ws)
+            });
+            if cfg.allowed_roots.is_empty() {
+                cfg.allowed_roots
+                    .push(default_ws.to_string_lossy().into_owned());
+            }
+        }
+        self.persist_config(&cfg)
+    }
+
+    pub fn set_project_trust(&self, id: &str, trusted: bool) -> Result<(), String> {
+        let mut cfg = self.config.write().unwrap();
+        let Some(project) = cfg.projects.iter_mut().find(|p| p.id == id) else {
+            return Err(format!("Unknown project: {id}"));
+        };
+        project.trusted = trusted;
+        project.trusted_config_hash = if trusted {
+            crate::mcp_client::config_file_hash(
+                &std::path::Path::new(&project.path)
+                    .join(".agents")
+                    .join("mcp.json"),
+            )
+        } else {
+            None
+        };
+        self.persist_config(&cfg)
     }
 
     pub fn apply_tunnel(self: &Arc<Self>) {
@@ -589,13 +713,217 @@ impl DeviceAgent {
         }
     }
 
+    /// MCP servers visible at `ctx_cwd`: global always, project only
+    /// when the cwd is inside a registered, trusted project whose
+    /// mcp.json still matches the hash recorded at trust time.
+    fn collect_mcp_servers(
+        &self,
+        ctx_cwd: Option<&std::path::Path>,
+    ) -> (Vec<crate::mcp_client::ServerConfig>, Vec<String>) {
+        let cfg = self.config();
+        let mut errors = Vec::new();
+        let (global, err) =
+            crate::mcp_client::parse_config_file(&crate::mcp_client::global_mcp_path(), "global");
+        if let Some(err) = err {
+            errors.push(err);
+        }
+        let mut project_servers = Vec::new();
+        if let Some(cwd) = ctx_cwd {
+            if let Some(project) = crate::projects::project_for_cwd(&cfg, cwd) {
+                let config_path = std::path::Path::new(&project.path)
+                    .join(".agents")
+                    .join("mcp.json");
+                if config_path.is_file() {
+                    let hash = crate::mcp_client::config_file_hash(&config_path);
+                    if !project.trusted {
+                        errors.push(format!(
+                            "Project '{}' is not trusted; its MCP servers are not running. Trust it in tab Cài đặt.",
+                            project.name
+                        ));
+                    } else if hash != project.trusted_config_hash {
+                        errors.push(format!(
+                            "Project '{}' mcp.json changed since it was trusted; trust it again in tab Cài đặt before its MCP servers run.",
+                            project.name
+                        ));
+                    } else {
+                        let (servers, err) =
+                            crate::mcp_client::parse_config_file(&config_path, "project");
+                        if let Some(err) = err {
+                            errors.push(err);
+                        }
+                        project_servers = servers;
+                    }
+                }
+            }
+        }
+        (
+            crate::mcp_client::merge_servers(global, project_servers),
+            errors,
+        )
+    }
+
+    /// tools/list result for a cwd: built-ins plus namespaced
+    /// `mcp__<server>__<tool>` tools from global/project MCP configs.
+    /// A broken or slow server is reported in `mcp_errors` and never
+    /// breaks the rest of the list.
+    pub async fn tools_list(
+        self: &Arc<Self>,
+        cwd: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let cfg = self.config();
+        let ctx = crate::projects::resolve_cwd(&cfg, cwd)?;
+        let base = ctx
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&cfg.allowed_roots[0]));
+        let (servers, mut errors) = self.collect_mcp_servers(ctx.as_deref());
+        let active: std::collections::HashSet<String> = servers
+            .iter()
+            .map(|s| crate::mcp_client::McpManager::active_key(s, &base))
+            .collect();
+        self.mcp.prune(&active).await;
+
+        let mut tools = crate::server::tool_definitions()
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut handles = Vec::new();
+        for server in servers {
+            let device = self.clone();
+            let base = base.clone();
+            handles.push(tokio::spawn(async move {
+                let listed = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    device.mcp.list_tools(&server, &base),
+                )
+                .await;
+                (server, listed)
+            }));
+        }
+        for handle in handles {
+            let Ok((server, listed)) = handle.await else {
+                continue;
+            };
+            match listed {
+                Ok(Ok(server_tools)) => {
+                    for tool in server_tools {
+                        let Some(tool_name) = tool.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let mut mapped = tool.clone();
+                        if let Some(obj) = mapped.as_object_mut() {
+                            obj.insert(
+                                "name".into(),
+                                serde_json::Value::String(format!(
+                                    "mcp__{}__{}",
+                                    server.name, tool_name
+                                )),
+                            );
+                            obj.insert(
+                                "_meta".into(),
+                                serde_json::json!({
+                                    "source": "mcp",
+                                    "server": server.name,
+                                    "scope": server.scope,
+                                    "tool": tool_name,
+                                }),
+                            );
+                        }
+                        tools.push(mapped);
+                    }
+                }
+                Ok(Err(e)) => errors.push(format!("MCP server '{}': {e}", server.name)),
+                Err(_) => errors.push(format!(
+                    "MCP server '{}': tools/list timed out",
+                    server.name
+                )),
+            }
+        }
+        let mut result = serde_json::json!({"tools": tools});
+        if let Some(cwd) = &ctx {
+            result["cwd"] = serde_json::Value::String(cwd.to_string_lossy().into_owned());
+        }
+        if !errors.is_empty() {
+            result["mcp_errors"] = serde_json::json!(errors);
+        }
+        Ok(result)
+    }
+
+    /// Proxy `mcp__<server>__<tool>` to the downstream MCP server.
+    async fn call_mcp_tool(
+        self: &Arc<Self>,
+        name: &str,
+        args: &serde_json::Value,
+        preapproved: bool,
+        ctx_cwd: Option<PathBuf>,
+    ) -> Result<serde_json::Value, String> {
+        let rest = name.strip_prefix("mcp__").unwrap_or(name);
+        let (server_name, tool_name) = rest
+            .split_once("__")
+            .ok_or_else(|| format!("Unknown tool: {name}"))?;
+        let cfg = self.config();
+        let base = ctx_cwd
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&cfg.allowed_roots[0]));
+        let (servers, errors) = self.collect_mcp_servers(ctx_cwd.as_deref());
+        let server = servers
+            .iter()
+            .find(|s| s.name == server_name)
+            .ok_or_else(|| {
+                let hint = if errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", errors.join("; "))
+                };
+                format!("MCP server '{server_name}' is not available at this cwd{hint}")
+            })?
+            .clone();
+        // Downstream annotations are untrusted: proxied tools are
+        // treated as write/command for permission purposes. Normal
+        // mode approves the first call per server per session.
+        match cfg.permission_mode {
+            PermissionMode::ReadOnly => {
+                return Err("Permission mode is Read-only: MCP proxy tools are blocked".into())
+            }
+            PermissionMode::Normal if !preapproved && !self.mcp.is_approved(&server, &base) => {
+                self.request_approval(
+                    name,
+                    &format!(
+                        "MCP server '{}' ({}) tool '{}' in {}",
+                        server.name,
+                        server.scope,
+                        tool_name,
+                        base.display()
+                    ),
+                    "first call to this MCP server in this session",
+                )
+                .await?;
+                self.mcp.mark_approved(&server, &base);
+            }
+            _ => {}
+        }
+        self.mcp.call_tool(&server, &base, tool_name, args).await
+    }
+
     // ---- tools ------------------------------------------------------------
     pub async fn call_tool(
         self: &Arc<Self>,
         name: &str,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        self.call_tool_inner(name, args, false).await
+        self.call_tool_with_cwd(name, args, None).await
+    }
+
+    /// `cwd` = project id/name/path from tools/call params.cwd; file
+    /// tools resolve relative paths against it and commands run in it
+    /// unless arguments.cwd overrides.
+    pub async fn call_tool_with_cwd(
+        self: &Arc<Self>,
+        name: &str,
+        args: &serde_json::Value,
+        cwd: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let ctx = crate::projects::resolve_cwd(&self.config(), cwd)?;
+        self.call_tool_inner(name, args, false, ctx).await
     }
 
     /// Boxed so batch_call can spawn items (recursive async fn).
@@ -604,10 +932,11 @@ impl DeviceAgent {
         name: &'a str,
         args: &'a serde_json::Value,
         preapproved: bool,
+        ctx_cwd: Option<PathBuf>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
     > {
-        Box::pin(self.call_tool_inner_impl(name, args, preapproved))
+        Box::pin(self.call_tool_inner_impl(name, args, preapproved, ctx_cwd))
     }
 
     async fn call_tool_inner_impl(
@@ -615,6 +944,7 @@ impl DeviceAgent {
         name: &str,
         args: &serde_json::Value,
         preapproved: bool,
+        ctx_cwd: Option<PathBuf>,
     ) -> Result<serde_json::Value, String> {
         if self.paused.load(Ordering::SeqCst) {
             return Err(
@@ -630,6 +960,9 @@ impl DeviceAgent {
                 .ok_or_else(|| format!("Missing string argument: {key}"))
         };
 
+        if name.starts_with("mcp__") {
+            return self.call_mcp_tool(name, args, preapproved, ctx_cwd).await;
+        }
         match name {
             "system_status" => {
                 let diag = self.diagnostics_fresh();
@@ -648,10 +981,43 @@ impl DeviceAgent {
                     "allowed_roots": cfg.allowed_roots,
                 }))
             }
+            "list_projects" => Ok(self.list_projects()),
+            "get_project_context" => {
+                let arg_cwd = args.get("cwd").and_then(|v| v.as_str());
+                let ctx = match arg_cwd {
+                    Some(cwd) => crate::projects::resolve_cwd(&cfg, Some(cwd))?,
+                    None => ctx_cwd.clone(),
+                };
+                let cwd = ctx
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&cfg.allowed_roots[0]));
+                let project = crate::projects::project_for_cwd(&cfg, &cwd);
+                let (servers, errors) = self.collect_mcp_servers(ctx.as_deref());
+                let server_values: Vec<serde_json::Value> = servers
+                    .iter()
+                    .map(|srv| {
+                        serde_json::json!({
+                            "name": srv.name,
+                            "scope": srv.scope,
+                            "transport": if srv.url.is_some() { "http" } else { "stdio" },
+                        })
+                    })
+                    .collect();
+                Ok(crate::context::project_context(
+                    &cwd,
+                    project.map(|p| std::path::Path::new(&p.path)),
+                    project.map(|p| crate::projects::project_value(p, true)),
+                    server_values,
+                    errors,
+                    cfg.permission_mode.as_str(),
+                    &cfg.device_name,
+                ))
+            }
             "read_file" => {
                 // Backward compatible: no offset/limit = whole file
                 // (256 KB cap) as before. offset is 1-based lines.
-                let path = crate::guard::resolve_in_roots(roots, &get_str("path")?)?;
+                let path =
+                    crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), &get_str("path")?)?;
                 let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let total_lines = text.lines().count();
@@ -701,7 +1067,7 @@ impl DeviceAgent {
                 // new_string, unique unless replace_all. One file
                 // per call; many files via repeated calls/batch_call.
                 let input = get_str("path")?;
-                let path = crate::guard::resolve_in_roots(roots, &input)?;
+                let path = crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), &input)?;
                 let current =
                     std::fs::read(&path).map_err(|_| format!("File not found: {input}"))?;
                 let outcome = crate::editfile::compute_edit(
@@ -755,7 +1121,7 @@ impl DeviceAgent {
             "undo_edit" => {
                 let edit_id = get_str("edit_id")?;
                 let (meta, before) = crate::editfile::load_snapshot(&self.data_dir, &edit_id)?;
-                let path = crate::guard::resolve_in_roots(roots, &meta.path)?;
+                let path = crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), &meta.path)?;
                 let current =
                     std::fs::read(&path).map_err(|_| format!("File not found: {}", meta.path))?;
                 if crate::editfile::sha256_hex(&current) != meta.sha_after {
@@ -806,7 +1172,8 @@ impl DeviceAgent {
                     .map_err(|e| format!("Invalid glob pattern: {e}"))?;
                 let mut matches = Vec::new();
                 for root in roots {
-                    let root_path = crate::guard::resolve_in_roots(roots, root)?;
+                    let root_path =
+                        crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), root)?;
                     for entry in walkdir::WalkDir::new(&root_path)
                         .max_depth(12)
                         .into_iter()
@@ -837,7 +1204,7 @@ impl DeviceAgent {
                     .and_then(|v| v.as_str())
                     .unwrap_or(".")
                     .to_string();
-                let base = crate::guard::resolve_in_roots(roots, &sub)?;
+                let base = crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), &sub)?;
                 let mut matches = Vec::new();
                 'outer: for entry in walkdir::WalkDir::new(&base)
                     .max_depth(12)
@@ -875,7 +1242,8 @@ impl DeviceAgent {
                 Ok(serde_json::json!({"query": query, "matches": matches}))
             }
             "write_file" => {
-                let path = crate::guard::resolve_in_roots(roots, &get_str("path")?)?;
+                let path =
+                    crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), &get_str("path")?)?;
                 let content = get_str("content")?;
                 if content.len() > 5 * 1024 * 1024 {
                     return Err("write_file content exceeds 5 MB cap".into());
@@ -902,7 +1270,7 @@ impl DeviceAgent {
                 // server never records results), so the key stays out
                 // of operations history.
                 let input = get_str("path")?;
-                let path = crate::guard::resolve_in_roots(roots, &input)?;
+                let path = crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), &input)?;
                 let meta =
                     std::fs::metadata(&path).map_err(|_| format!("File not found: {input}"))?;
                 if !meta.is_file() {
@@ -936,7 +1304,8 @@ impl DeviceAgent {
                 }))
             }
             "upload_begin" => {
-                let path = crate::guard::resolve_in_roots(roots, &get_str("path")?)?;
+                let path =
+                    crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), &get_str("path")?)?;
                 let total_bytes = args
                     .get("total_bytes")
                     .and_then(|v| v.as_u64())
@@ -998,7 +1367,7 @@ impl DeviceAgent {
                 // current allowed roots before it materializes.
                 let status = self.uploads.status(&upload_id)?;
                 if let Some(dest) = status.get("path").and_then(|v| v.as_str()) {
-                    crate::guard::resolve_in_roots(roots, dest)?;
+                    crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), dest)?;
                 }
                 self.uploads.complete(&upload_id)
             }
@@ -1009,7 +1378,7 @@ impl DeviceAgent {
             }
             "run_command" => {
                 let command = get_str("command")?;
-                let cwd = self.resolve_cwd(roots, args)?;
+                let cwd = self.resolve_cwd(roots, args, ctx_cwd.as_deref())?;
                 self.gate_pre(
                     name,
                     &command,
@@ -1027,7 +1396,7 @@ impl DeviceAgent {
             }
             "run_background" => {
                 let command = get_str("command")?;
-                let cwd = self.resolve_cwd(roots, args)?;
+                let cwd = self.resolve_cwd(roots, args, ctx_cwd.as_deref())?;
                 self.gate_pre(
                     name,
                     &command,
@@ -1079,7 +1448,7 @@ impl DeviceAgent {
                 let rec = self.jobs.kill(&id)?;
                 Ok(serde_json::json!({"job_id": rec.id, "status": rec.status}))
             }
-            "batch_call" => self.batch_call(args).await,
+            "batch_call" => self.batch_call(args, ctx_cwd.clone()).await,
             other => Err(format!("Unknown tool: {other}")),
         }
     }
@@ -1092,6 +1461,7 @@ impl DeviceAgent {
     async fn batch_call(
         self: &Arc<Self>,
         args: &serde_json::Value,
+        ctx_cwd: Option<PathBuf>,
     ) -> Result<serde_json::Value, String> {
         const MAX_ITEMS: usize = 20;
         const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -1110,20 +1480,24 @@ impl DeviceAgent {
             .get("stop_on_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let items: Vec<(String, serde_json::Value)> = calls
-            .iter()
-            .map(|c| {
-                (
-                    c.get("tool")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    c.get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!({})),
-                )
-            })
-            .collect();
+        let cfg_for_cwd = self.config();
+        let mut items: Vec<(String, serde_json::Value, Option<PathBuf>)> = Vec::new();
+        for c in calls {
+            let item_cwd = match c.get("cwd").and_then(|v| v.as_str()) {
+                Some(cwd) => crate::projects::resolve_cwd(&cfg_for_cwd, Some(cwd))?,
+                None => ctx_cwd.clone(),
+            };
+            items.push((
+                c.get("tool")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                c.get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({})),
+                item_cwd,
+            ));
+        }
 
         // One approval for all sensitive items (Normal mode only;
         // Read-only still blocks writes per item, Full allows all).
@@ -1131,7 +1505,7 @@ impl DeviceAgent {
         if self.config().permission_mode == PermissionMode::Normal {
             let roots = self.config().allowed_roots;
             let mut sensitive: Vec<String> = Vec::new();
-            for (tool, a) in &items {
+            for (tool, a, _) in &items {
                 let verdict = match tool.as_str() {
                     "run_command" | "run_background" => a
                         .get("command")
@@ -1164,7 +1538,11 @@ impl DeviceAgent {
             }
         }
 
-        let run_one = |device: Arc<DeviceAgent>, idx: usize, tool: String, a: serde_json::Value| async move {
+        let run_one = |device: Arc<DeviceAgent>,
+                       idx: usize,
+                       tool: String,
+                       a: serde_json::Value,
+                       item_cwd: Option<PathBuf>| async move {
             if tool == "batch_call" {
                 return (
                     idx,
@@ -1179,7 +1557,10 @@ impl DeviceAgent {
                         "error": "Missing tool name"}),
                 );
             }
-            match device.call_tool_inner(&tool, &a, preapproved).await {
+            match device
+                .call_tool_inner(&tool, &a, preapproved, item_cwd)
+                .await
+            {
                 Ok(value) => {
                     // Per-item output stays compact in the batch result.
                     let text = value.to_string();
@@ -1205,9 +1586,9 @@ impl DeviceAgent {
         let mut results: Vec<serde_json::Value> = Vec::with_capacity(items.len());
         if parallel {
             let mut handles = Vec::new();
-            for (idx, (tool, a)) in items.into_iter().enumerate() {
+            for (idx, (tool, a, item_cwd)) in items.into_iter().enumerate() {
                 let device = self.clone();
-                handles.push(tokio::spawn(run_one(device, idx, tool, a)));
+                handles.push(tokio::spawn(run_one(device, idx, tool, a, item_cwd)));
             }
             let mut done: Vec<(usize, serde_json::Value)> = Vec::new();
             for h in handles {
@@ -1223,8 +1604,8 @@ impl DeviceAgent {
             done.sort_by_key(|(idx, _)| *idx);
             results = done.into_iter().map(|(_, v)| v).collect();
         } else {
-            for (idx, (tool, a)) in items.into_iter().enumerate() {
-                let (_, v) = run_one(self.clone(), idx, tool, a).await;
+            for (idx, (tool, a, item_cwd)) in items.into_iter().enumerate() {
+                let (_, v) = run_one(self.clone(), idx, tool, a, item_cwd).await;
                 let failed = v.get("ok").and_then(|x| x.as_bool()) == Some(false);
                 results.push(v);
                 if failed && stop_on_error {
@@ -1245,10 +1626,24 @@ impl DeviceAgent {
         }))
     }
 
-    fn resolve_cwd(&self, roots: &[String], args: &serde_json::Value) -> Result<PathBuf, String> {
-        match args.get("cwd").and_then(|v| v.as_str()) {
-            Some(cwd) if !cwd.trim().is_empty() => crate::guard::resolve_in_roots(roots, cwd),
-            _ => crate::guard::resolve_in_roots(roots, &roots[0]),
+    fn resolve_cwd(
+        &self,
+        roots: &[String],
+        args: &serde_json::Value,
+        ctx_cwd: Option<&std::path::Path>,
+    ) -> Result<PathBuf, String> {
+        // arguments.cwd (project id or path) wins, then params.cwd
+        // context, then the historical first allowed root.
+        if let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) {
+            if !cwd.trim().is_empty() {
+                let cfg = self.config();
+                return crate::projects::resolve_cwd(&cfg, Some(cwd))?
+                    .ok_or_else(|| "Invalid cwd".to_string());
+            }
+        }
+        match ctx_cwd {
+            Some(ctx) => Ok(ctx.to_path_buf()),
+            None => crate::guard::resolve_in_roots(roots, &roots[0]),
         }
     }
 
@@ -1340,6 +1735,7 @@ impl DeviceAgent {
             "ingress_line": self.ingress_line(),
             "permission_mode": cfg.permission_mode.as_str(),
             "allowed_roots": cfg.allowed_roots,
+            "projects": crate::projects::list_projects(&cfg)["projects"].clone(),
             "approval_timeout_secs": cfg.approval_timeout_secs,
             "has_token": self.has_token(),
             "api_key_masked": self.api_key_masked(),
@@ -1844,6 +2240,309 @@ mod tests {
             )
             .await
             .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cwd_projects_and_mcp_proxy() {
+        let (device, dir) = temp_device("cwd-mcp", serde_json::json!({"permission_mode":"full"}));
+        // Isolate global MCP config from the developer machine.
+        let agents_home = dir.join("agents-home");
+        std::fs::create_dir_all(&agents_home).unwrap();
+        std::env::set_var("MUSE_DEVICE_AGENT_AGENTS_HOME", &agents_home);
+
+        let proj = dir.join("myproj");
+        std::fs::create_dir_all(proj.join(".agents")).unwrap();
+        std::fs::write(proj.join("note.txt"), "from project").unwrap();
+        std::fs::write(
+            proj.join("fake_mcp.py"),
+            "import sys, json\n\
+             for line in sys.stdin:\n\
+             \x20   req = json.loads(line)\n\
+             \x20   if 'id' not in req: continue\n\
+             \x20   m = req.get('method')\n\
+             \x20   if m == 'initialize': result = {'protocolVersion':'2025-03-26','capabilities':{},'serverInfo':{'name':'fake','version':'1'}}\n\
+             \x20   elif m == 'tools/list': result = {'tools':[{'name':'echo','description':'echo back','inputSchema':{'type':'object','properties':{'text':{'type':'string'}}}}]}\n\
+             \x20   elif m == 'tools/call': result = {'content':[{'type':'text','text':'echo:'+req['params']['arguments'].get('text','')}],'isError':False}\n\
+             \x20   else: result = {}\n\
+             \x20   print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".agents").join("mcp.json"),
+            serde_json::json!({"mcpServers":{
+                "fake":{"command":"python3","args":[proj.join("fake_mcp.py").to_string_lossy()]},
+                "broken":{"command":"/nonexistent/mcp-server-xyz"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        device.add_project(&proj.to_string_lossy(), None).unwrap();
+
+        // Untrusted: project MCP tools absent, error explains, and
+        // relative file paths already resolve against cwd project.
+        let listed = device.tools_list(Some("myproj")).await.unwrap();
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"list_projects"));
+        assert!(!names.iter().any(|n| n.starts_with("mcp__")));
+        assert!(listed["mcp_errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("not trusted"));
+        let read = device
+            .call_tool_with_cwd(
+                "read_file",
+                &serde_json::json!({"path":"note.txt"}),
+                Some("myproj"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read["content"], "from project");
+
+        // Trusted: fake server tools mapped, broken server isolated.
+        device.set_project_trust("myproj", true).unwrap();
+        let listed = device.tools_list(Some("myproj")).await.unwrap();
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"mcp__fake__echo"), "{names:?}");
+        assert!(listed["mcp_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("broken")));
+        let echoed = device
+            .call_tool_with_cwd(
+                "mcp__fake__echo",
+                &serde_json::json!({"text":"hello"}),
+                Some("myproj"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(echoed["content"][0]["text"], "echo:hello");
+
+        // Config changed after trust: servers stop until re-trusted.
+        std::fs::write(
+            proj.join(".agents").join("mcp.json"),
+            serde_json::json!({"mcpServers":{
+                "fake":{"command":"python3","args":[proj.join("fake_mcp.py").to_string_lossy()]}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let listed = device.tools_list(Some("myproj")).await.unwrap();
+        assert!(listed["mcp_errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("changed since it was trusted"));
+
+        // Invalid cwd is an error, not a silent fallback.
+        assert!(device.tools_list(Some("/etc")).await.is_err());
+        assert!(device
+            .call_tool_with_cwd(
+                "read_file",
+                &serde_json::json!({"path":"../escape"}),
+                Some("myproj")
+            )
+            .await
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_http_proxy_with_session_and_sse() {
+        use std::io::{Read, Write};
+        let (device, dir) = temp_device("mcp-http", serde_json::json!({"permission_mode":"full"}));
+        let agents_home = dir.join("agents-home");
+        std::fs::create_dir_all(&agents_home).unwrap();
+        std::env::set_var("MUSE_DEVICE_AGENT_AGENTS_HOME", &agents_home);
+        std::env::set_var("MDA_HTTP_TOKEN", "http-secret");
+
+        // Fake streamable-HTTP MCP server: JSON for initialize (with
+        // session id), SSE for tools/list, JSON for tools/call.
+        // Asserts the Authorization header and session replay.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_thread = std::thread::spawn(move || {
+            let mut seen_session = false;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read headers, then Content-Length body.
+                let mut header_end = None;
+                while header_end.is_none() {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                }
+                let Some(header_end) = header_end else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                assert!(
+                    headers.contains("authorization: bearer http-secret"),
+                    "{headers}"
+                );
+                if headers.contains("mcp-session-id: sess-1") {
+                    seen_session = true;
+                }
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < header_end + 4 + content_length {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[header_end + 4..]).unwrap_or_default();
+                let method = body["method"].as_str().unwrap_or("");
+                let id = body["id"].clone();
+                let (status, ctype, extra, payload) = match method {
+                    "initialize" => (
+                        "200 OK",
+                        "application/json",
+                        "Mcp-Session-Id: sess-1\r\n",
+                        serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
+                            "protocolVersion":"2025-03-26","capabilities":{},
+                            "serverInfo":{"name":"fake-http","version":"1"}}})
+                        .to_string(),
+                    ),
+                    "tools/list" => (
+                        "200 OK",
+                        "text/event-stream",
+                        "",
+                        format!(
+                            "event: message\ndata: {}\n\n",
+                            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[
+                                {"name":"ping","description":"ping","inputSchema":{"type":"object"}}
+                            ]}})
+                        ),
+                    ),
+                    "tools/call" => (
+                        "200 OK",
+                        "application/json",
+                        "",
+                        serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
+                            "content":[{"type":"text","text":"pong"}],"isError":false}})
+                        .to_string(),
+                    ),
+                    _ => ("202 Accepted", "application/json", "", String::new()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                if method == "tools/call" {
+                    break;
+                }
+            }
+            seen_session
+        });
+
+        let proj = dir.join("httpproj");
+        std::fs::create_dir_all(proj.join(".agents")).unwrap();
+        std::fs::write(
+            proj.join(".agents").join("mcp.json"),
+            serde_json::json!({"mcpServers":{"web":{
+                "url": format!("http://127.0.0.1:{port}/mcp"),
+                "headers": {"Authorization": "Bearer ${MDA_HTTP_TOKEN}"}
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        device.add_project(&proj.to_string_lossy(), None).unwrap();
+        device.set_project_trust("httpproj", true).unwrap();
+
+        let listed = device.tools_list(Some("httpproj")).await.unwrap();
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"mcp__web__ping"), "{names:?} {listed}");
+        assert!(!listed.to_string().contains("http-secret"));
+        let pong = device
+            .call_tool_with_cwd("mcp__web__ping", &serde_json::json!({}), Some("httpproj"))
+            .await
+            .unwrap();
+        assert_eq!(pong["content"][0]["text"], "pong");
+        assert!(server_thread.join().unwrap(), "session id was not replayed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_project_context_merges_instructions_and_metadata() {
+        let (device, dir) = temp_device("context", serde_json::json!({}));
+        let agents_home = dir.join("agents-home");
+        std::fs::create_dir_all(agents_home.join("skills").join("shared")).unwrap();
+        std::fs::write(agents_home.join("AGENTS.md"), "global rules").unwrap();
+        std::fs::write(
+            agents_home.join("skills").join("shared").join("SKILL.md"),
+            "---\nname: shared\ndescription: global version\n---\nbody",
+        )
+        .unwrap();
+        std::env::set_var("MUSE_DEVICE_AGENT_AGENTS_HOME", &agents_home);
+
+        let proj = dir.join("ctxproj");
+        std::fs::create_dir_all(proj.join(".agents").join("skills").join("shared")).unwrap();
+        std::fs::create_dir_all(proj.join(".agents").join("commands")).unwrap();
+        std::fs::create_dir_all(proj.join("src").join("deep")).unwrap();
+        std::fs::write(proj.join("AGENTS.md"), "project rules").unwrap();
+        std::fs::write(proj.join("src").join("AGENTS.md"), "nested rules").unwrap();
+        std::fs::write(
+            proj.join(".agents").join("skills").join("shared").join("SKILL.md"),
+            "---\nname: shared\ndescription: project version\n---\nbody",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".agents").join("commands").join("ship.md"),
+            "# Ship it\nsteps",
+        )
+        .unwrap();
+        device.add_project(&proj.to_string_lossy(), None).unwrap();
+
+        let ctx = device
+            .call_tool_with_cwd(
+                "get_project_context",
+                &serde_json::json!({}),
+                Some(&proj.join("src").join("deep").to_string_lossy()),
+            )
+            .await
+            .unwrap();
+        let sources: Vec<&str> = ctx["instructions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["source"].as_str())
+            .collect();
+        assert_eq!(sources, ["global", "project", "nested"]);
+        assert_eq!(ctx["project"]["id"], "ctxproj");
+        assert_eq!(ctx["skills"].as_array().unwrap().len(), 1);
+        assert_eq!(ctx["skills"][0]["description"], "project version");
+        assert_eq!(ctx["skills"][0]["scope"], "project");
+        assert_eq!(ctx["commands"][0]["name"], "ship");
+        assert_eq!(ctx["commands"][0]["description"], "Ship it");
+        assert_eq!(ctx["environment"]["permission_mode"], "normal");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

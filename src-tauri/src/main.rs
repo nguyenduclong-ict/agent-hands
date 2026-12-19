@@ -124,6 +124,25 @@ fn save_permissions(
 }
 
 #[tauri::command]
+fn add_project(
+    state: State<AppState>,
+    path: String,
+    name: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state.device.add_project(&path, name.as_deref())
+}
+
+#[tauri::command]
+fn remove_project(state: State<AppState>, id: String) -> Result<(), String> {
+    state.device.remove_project(&id)
+}
+
+#[tauri::command]
+fn set_project_trust(state: State<AppState>, id: String, trusted: bool) -> Result<(), String> {
+    state.device.set_project_trust(&id, trusted)
+}
+
+#[tauri::command]
 fn resolve_approval(state: State<AppState>, id: String, approve: bool) -> Result<(), String> {
     state.device.resolve_approval(&id, approve)
 }
@@ -169,7 +188,11 @@ fn jobs_page(
     let (items, total) = state.device.jobs.list_page(
         page_size,
         page * page_size,
-        if status.is_empty() { None } else { Some(&status) },
+        if status.is_empty() {
+            None
+        } else {
+            Some(&status)
+        },
     );
     serde_json::json!({"total": total, "page": page, "page_size": page_size, "items": items})
 }
@@ -231,6 +254,9 @@ fn main() {
             refresh_env,
             test_connection,
             save_permissions,
+            add_project,
+            remove_project,
+            set_project_trust,
             resolve_approval,
             kill_job,
             get_job_output,

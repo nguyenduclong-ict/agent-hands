@@ -137,6 +137,22 @@ pub fn resolve_in_roots(roots: &[String], input: &str) -> Result<PathBuf, String
     }
 }
 
+/// Like resolve_in_roots, but relative paths resolve against `base`
+/// (the call's cwd/project) instead of the first allowed root.
+pub fn resolve_with_base(
+    roots: &[String],
+    base: Option<&Path>,
+    input: &str,
+) -> Result<PathBuf, String> {
+    let raw = Path::new(input);
+    match base {
+        Some(base) if !raw.is_absolute() => {
+            resolve_in_roots(roots, &base.join(raw).to_string_lossy())
+        }
+        _ => resolve_in_roots(roots, input),
+    }
+}
+
 /// Channel-profile paths (Chrome user data etc.) need approval in Normal mode
 /// even inside an allowed root.
 pub fn looks_like_channel_profile(path: &Path) -> bool {

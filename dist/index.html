@@ -139,7 +139,7 @@
   <button data-tab="mcp">MCP</button>
   <button data-tab="history">Lịch sử thao tác</button>
   <button data-tab="jobs">Jobs</button>
-  <button data-tab="permissions">Quyền &amp; thư mục</button>
+  <button data-tab="settings">Cài đặt</button>
   <button data-tab="diagnostics">Chẩn đoán</button>
 </nav>
 
@@ -333,9 +333,11 @@
     </div>
   </section>
 
-  <!-- Permissions -->
-  <section class="tab" id="tab-permissions">
-    <h2>Quyền &amp; thư mục</h2>
+  <!-- Settings: permission mode + project management.
+       Project folders replace the old allowed-roots textarea: adding
+       a project grants access to that folder, removing it revokes. -->
+  <section class="tab" id="tab-settings">
+    <h2>Cài đặt</h2>
     <div id="p-approvals"></div>
     <label>Chế độ quyền</label>
     <select id="p-mode">
@@ -343,10 +345,21 @@
       <option value="normal">Normal — lệnh nguy hiểm cần duyệt</option>
       <option value="full">Full — cho phép tất cả</option>
     </select>
-    <label>Thư mục được phép, mỗi dòng một thư mục</label>
-    <textarea id="p-roots" spellcheck="false"></textarea>
-    <div class="muted small">File và lệnh chỉ chạy trong các thư mục này. Thư mục hệ thống và credential luôn bị chặn.</div>
-    <div class="row" style="margin-top:16px"><button class="btn" id="btn-save-permissions">Lưu</button></div>
+    <div class="row" style="margin-top:12px"><button class="btn" id="btn-save-permissions">Lưu chế độ quyền</button></div>
+
+    <h3>Project</h3>
+    <div class="muted small" style="margin-bottom:10px">Emi làm việc theo project: chọn project rồi chạy lệnh và đọc/ghi file trong thư mục đó. Thêm project là cấp quyền vào thư mục của nó; xóa project là thu quyền. Chỉ project được đánh dấu tin cậy mới được chạy MCP server khai trong <span class="mono">.agents/mcp.json</span> của nó. Thư mục hệ thống và credential luôn bị chặn.</div>
+    <table>
+      <thead><tr><th>Project</th><th>Trạng thái</th><th>MCP server</th><th></th></tr></thead>
+      <tbody id="p-projects"></tbody>
+    </table>
+    <label>Thêm project — đường dẫn thư mục trên máy này</label>
+    <div class="row">
+      <input type="text" id="p-project-path" class="grow" placeholder="C:\Users\Administrator\Desktop\Code\video-tools" spellcheck="false">
+      <input type="text" id="p-project-name" placeholder="Tên (để trống thì lấy tên thư mục)" spellcheck="false" style="flex:1 1 200px">
+      <button class="btn" id="btn-add-project">Thêm project</button>
+    </div>
+    <div class="muted small" id="p-roots-list" style="margin-top:14px"></div>
   </section>
 
   <!-- Diagnostics -->
@@ -377,7 +390,12 @@ let revealedFileKey = null;
 const mockState = {
   version:"0.3.1", device_name:"muse-device-1", port:8765, hostname:"device1.example.com",
   tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
-  allowed_roots:["C:\\Users\\ADMIN\\muse-device-agent-workspace","D:\\projects"],
+  allowed_roots:["C:\\Users\\ADMIN\\muse-device-agent-workspace","C:\\Users\\Administrator\\Desktop\\Code"],
+  projects:[
+    {id:"video-tools",name:"video-tools",path:"C:\\Users\\Administrator\\Desktop\\Code\\video-tools",registered:true,trusted:true,exists:true,git_branch:"master",has_agents_md:false,has_mcp_config:true,mcp_servers:["playwright"],added_at:"2026-12-20 04:00:00 UTC",last_opened_at:null},
+    {id:"muse-device-agent",name:"muse-device-agent",path:"C:\\Users\\Administrator\\Desktop\\Code\\muse-device-agent",registered:true,trusted:false,exists:true,git_branch:"feat/projects-settings-ui",has_agents_md:true,has_mcp_config:false,mcp_servers:[],added_at:"2026-12-20 04:05:00 UTC",last_opened_at:null},
+    {id:"cartoonkit-lite",name:"cartoonkit-lite",path:"C:\\Users\\Administrator\\Desktop\\Code\\cartoonkit-lite",registered:false,trusted:false,exists:true,git_branch:"main",has_agents_md:false,has_mcp_config:false,mcp_servers:[],added_at:"",last_opened_at:null}
+  ],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", file_key_masked:"••••••••f9e8", history_total:5, paused:false,
   server_status:"listening on 127.0.0.1:8765",
   tunnel:{state:"running",detail:"cloudflared running",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
@@ -401,7 +419,7 @@ const mockState = {
   ],
   cloudflared:{state:"ready",detail:"cloudflared sẵn sàng tại C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",pinned_version:"2026.12.2",version:"cloudflared version 2026.12.2 (built 2026-12-16-…)",path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",downloaded_bytes:56006800,total_bytes:56006800,percent:100},
   diagnostics:{os:"windows",arch:"x86_64",cpu_cores:12,ram_total_mb:32768,ram_available_mb:18944,disk_free_mb:412000,gpu:"NVIDIA GeForce RTX 4060, 8188 MiB, 2310 MiB",cloudflared_path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",cloudflared_version:"cloudflared version 2026.12.2",ffmpeg_present:true,node_present:true,node_path:"C:\\Users\\ADMIN\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe",ffmpeg_path:"C:\\Users\\ADMIN\\scoop\\shims\\ffmpeg.exe",env_source:"PowerShell profile (pwsh)",env_harvested_at:"2026-12-19 12:40:05 UTC"},
-  tools:["system_status","run_command","run_background","get_job_output","list_jobs","kill_job","read_file","edit_file","undo_edit","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","batch_call","file_link"],
+  tools:["system_status","list_projects","get_project_context","run_command","run_background","get_job_output","list_jobs","kill_job","read_file","edit_file","undo_edit","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","batch_call","file_link"],
   secret_backend:"Windows Credential Manager",
   data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data"
 };
@@ -485,6 +503,15 @@ async function call(cmd, args){
       {step:"Public https://device1.example.com/mcp tools/list",ok:true,detail:"Reachable through tunnel, auth OK"}]};
     if(cmd==="stop_tunnel"){mockState.tunnel_enabled=false;mockState.tunnel={state:"stopped",detail:"Tunnel đang tắt — bấm Start tunnel để bật lại.",restarts:0,log_tail:[]};return null;}
     if(cmd==="start_tunnel"){mockState.tunnel_enabled=true;mockState.tunnel={state:"running",detail:"cloudflared running",restarts:0,log_tail:[]};return null;}
+    if(cmd==="save_permissions"){mockState.permission_mode=args.mode;return null;}
+    if(cmd==="add_project"){
+      const name=(args.name||args.path.split(/[\\/]/).filter(Boolean).pop()||"project");
+      const existing=mockState.projects.find(p=>p.path===args.path);
+      if(existing){existing.registered=true;}
+      else mockState.projects.unshift({id:name.toLowerCase().replace(/[^a-z0-9]+/g,"-"),name,path:args.path,registered:true,trusted:false,exists:true,git_branch:null,has_agents_md:false,has_mcp_config:false,mcp_servers:[],added_at:"",last_opened_at:null});
+      return null;}
+    if(cmd==="remove_project"){mockState.projects=mockState.projects.filter(p=>p.id!==args.id);return null;}
+    if(cmd==="set_project_trust"){const p=mockState.projects.find(p=>p.id===args.id);if(p)p.trusted=args.trusted;return null;}
     if(cmd==="get_job_output") return {job_id:args.id,status:"running",output:"[render] chunk 7/14 done\n[render] chunk 8/14 …",next_offset:1024};
     return null;
   }
@@ -572,6 +599,30 @@ async function downloadCloudflared(force){
   }catch(e){toast("Lỗi tải cloudflared: "+e);}
 }
 
+function renderProjects(s){
+  const rows=(s.projects||[]).map(p=>{
+    const badges=[];
+    if(!p.exists) badges.push('<span class="status-error">không thấy thư mục</span>');
+    if(p.git_branch) badges.push('git: '+esc(p.git_branch));
+    if(p.has_agents_md) badges.push('AGENTS.md');
+    if(!p.registered) badges.push('chưa đăng ký');
+    const mcp=(p.mcp_servers&&p.mcp_servers.length)
+      ? esc(p.mcp_servers.join(", "))+(p.trusted?'':' <span class="muted">(chưa tin cậy, chưa chạy)</span>')
+      : '<span class="muted">không có</span>';
+    const actions=p.registered
+      ? '<label class="switch" style="margin:0"><input type="checkbox" data-action="project-trust" data-id="'+esc(p.id)+'"'+(p.trusted?' checked':'')+'> Tin cậy</label>'
+        +' <button class="btn danger small" data-action="project-remove" data-id="'+esc(p.id)+'">Xóa</button>'
+      : '<button class="btn secondary small" data-action="project-register" data-path="'+esc(p.path)+'">Đăng ký</button>';
+    return '<tr><td><b>'+esc(p.name)+'</b><div class="mono small muted">'+esc(p.path)+'</div></td>'
+      +'<td>'+(badges.join(" · ")||'<span class="muted">—</span>')+'</td>'
+      +'<td>'+mcp+'</td><td style="white-space:nowrap">'+actions+'</td></tr>';
+  }).join("");
+  document.getElementById("p-projects").innerHTML=rows
+    ||'<tr><td colspan="4" class="muted">Chưa có project nào. Thêm thư mục project ở dưới.</td></tr>';
+  document.getElementById("p-roots-list").textContent=
+    "Thư mục Emi được phép vào (tự suy ra từ project): "+(s.allowed_roots||[]).join("  ·  ");
+}
+
 function render(){
   if(!state) return;
   const s=state;
@@ -655,7 +706,7 @@ function render(){
   renderHistory(); renderJobs();
   document.getElementById("p-approvals").innerHTML=approvalsHtml(s.approvals);
   if(document.activeElement.id!=="p-mode") document.getElementById("p-mode").value=s.permission_mode;
-  if(document.activeElement.id!=="p-roots") document.getElementById("p-roots").value=(s.allowed_roots||[]).join("\n");
+  renderProjects(s);
 
   const d=s.diagnostics||{};
   const cards=[
@@ -860,7 +911,27 @@ document.addEventListener("click",e=>{
     if(jobLogTimer){clearInterval(jobLogTimer);jobLogTimer=null;}
     document.getElementById("j-detail").classList.remove("open");renderJobs();}
   else if(d.action==="kill-job") killJob(d.id);
+  else if(d.action==="project-remove") removeProject(d.id);
+  else if(d.action==="project-register") addProject(d.path,"");
 });
+
+document.addEventListener("change",e=>{
+  const el=e.target.closest('[data-action="project-trust"]');
+  if(el) setProjectTrust(el.dataset.id, el.checked);
+});
+async function addProject(path,name){
+  try{await call("add_project",{path,name:name||null});toast("Đã thêm project");refresh();}
+  catch(err){toast("Lỗi thêm project: "+err);}
+}
+async function removeProject(id){
+  try{await call("remove_project",{id});toast("Đã xóa project");refresh();}
+  catch(err){toast("Lỗi xóa project: "+err);}
+}
+async function setProjectTrust(id,trusted){
+  try{await call("set_project_trust",{id,trusted});
+    toast(trusted?"Đã tin cậy project — MCP server của nó được phép chạy":"Đã bỏ tin cậy project");refresh();}
+  catch(err){toast("Lỗi: "+err);refresh();}
+}
 
 async function refresh(){
   try{ state=await call("get_state"); render(); loadJobs(); }
@@ -1003,9 +1074,16 @@ document.getElementById("btn-save-permissions").onclick=async()=>{
   try{
     await call("save_permissions",{
       mode:document.getElementById("p-mode").value,
-      allowedRoots:document.getElementById("p-roots").value.split("\n")});
-    toast("Đã lưu quyền & thư mục");refresh();
+      allowedRoots:(state&&state.allowed_roots)||[]});
+    toast("Đã lưu chế độ quyền");refresh();
   }catch(e){toast("Lỗi: "+e);}
+};
+document.getElementById("btn-add-project").onclick=()=>{
+  const path=document.getElementById("p-project-path").value.trim();
+  if(!path){toast("Nhập đường dẫn thư mục project trước");return;}
+  addProject(path,document.getElementById("p-project-name").value.trim());
+  document.getElementById("p-project-path").value="";
+  document.getElementById("p-project-name").value="";
 };
 document.getElementById("btn-refresh-env").onclick=async()=>{
   const b=document.getElementById("btn-refresh-env"); b.disabled=true; b.textContent="Đang harvest môi trường PowerShell…";
