@@ -1,6 +1,6 @@
 [package]
 name = "muse-device-agent"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "muse-device-agent — resident MCP device agent for Emi's local-vm"
 
