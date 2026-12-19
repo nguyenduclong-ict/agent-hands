@@ -130,14 +130,40 @@ impl JobManager {
         self.data_dir.join("logs").join(format!("{id}.log"))
     }
 
-    pub fn list(&self) -> Vec<JobRecord> {
+    /// Newest first, paginated. `limit` is clamped to 1..=200 so a long
+    /// job history never returns (or renders) thousands of rows at once.
+    /// Returns (page, total matching `status`).
+    pub fn list_page(
+        &self,
+        limit: usize,
+        offset: usize,
+        status: Option<&str>,
+    ) -> (Vec<JobRecord>, usize) {
         let records = self.records.lock().unwrap();
         let order = self.order.lock().unwrap();
-        order
+        let matching: Vec<&JobRecord> = order
             .iter()
             .rev()
-            .filter_map(|id| records.get(id).cloned())
-            .collect()
+            .filter_map(|id| records.get(id))
+            .filter(|r| status.map_or(true, |st| r.status == st))
+            .collect();
+        let total = matching.len();
+        let page = matching
+            .into_iter()
+            .skip(offset)
+            .take(limit.clamp(1, 200))
+            .cloned()
+            .collect();
+        (page, total)
+    }
+
+    /// First page (50 newest) — UI snapshot / default list_jobs.
+    pub fn list(&self) -> Vec<JobRecord> {
+        self.list_page(50, 0, None).0
+    }
+
+    pub fn total(&self) -> usize {
+        self.records.lock().unwrap().len()
     }
 
     pub fn get(&self, id: &str) -> Option<JobRecord> {
@@ -368,6 +394,40 @@ mod tests {
         }
         assert_eq!(mgr.list()[0].status, "done");
         assert_eq!(mgr.running_count(), 0);
+    }
+
+    #[test]
+    fn list_page_paginates_and_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = String::new();
+        for i in 0..120 {
+            let rec = JobRecord {
+                id: format!("job-{i}"),
+                command: format!("echo {i}"),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                status: if i % 3 == 0 { "failed" } else { "done" }.into(),
+                exit_code: Some(0),
+                started_at: i,
+                started_time: String::new(),
+                finished_at: Some(i),
+                idempotency_key: String::new(),
+                pid: None,
+            };
+            lines += &(serde_json::to_string(&rec).unwrap() + "\n");
+        }
+        std::fs::write(dir.path().join("jobs.jsonl"), lines).unwrap();
+        let mgr = JobManager::load(dir.path());
+        let (page, total) = mgr.list_page(50, 0, None);
+        assert_eq!((page.len(), total), (50, 120));
+        assert_eq!(page[0].id, "job-119");
+        let (page3, _) = mgr.list_page(50, 100, None);
+        assert_eq!(page3.len(), 20);
+        assert_eq!(mgr.list().len(), 50);
+        let (failed, ftotal) = mgr.list_page(50, 0, Some("failed"));
+        assert_eq!(ftotal, 40);
+        assert!(failed.iter().all(|j| j.status == "failed"));
+        // Oversized limit is clamped, never unbounded.
+        assert_eq!(mgr.list_page(100_000, 0, None).0.len(), 120.min(200));
     }
 
     #[tokio::test]

@@ -1049,7 +1049,23 @@ impl DeviceAgent {
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
                 self.jobs.output(&id, offset)
             }
-            "list_jobs" => Ok(serde_json::json!({"jobs": self.jobs.list()})),
+            "list_jobs" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(50)
+                    .clamp(1, 200) as usize;
+                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let status = args.get("status").and_then(|v| v.as_str());
+                let (jobs, total) = self.jobs.list_page(limit, offset, status);
+                Ok(serde_json::json!({
+                    "jobs": jobs,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": offset + jobs.len() < total,
+                }))
+            }
             "kill_job" => {
                 let id = get_str("job_id")?;
                 self.gate_pre(
@@ -1338,6 +1354,7 @@ impl DeviceAgent {
             "tools": crate::server::tool_names(),
             "history_total": self.history.total(),
             "jobs": self.jobs.list(),
+            "jobs_total": self.jobs.total(),
             "approvals": self.pending_approvals(),
             "diagnostics": diag,
             "secret_backend": crate::secrets::backend_name(),

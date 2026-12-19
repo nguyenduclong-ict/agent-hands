@@ -157,6 +157,23 @@ fn history_page(
     serde_json::json!({"total": total, "page": page, "page_size": page_size, "items": items})
 }
 
+/// Paginated jobs (newest first); the UI never loads the whole history.
+#[tauri::command]
+fn jobs_page(
+    state: State<AppState>,
+    page: usize,
+    page_size: usize,
+    status: String,
+) -> serde_json::Value {
+    let page_size = page_size.clamp(1, 200);
+    let (items, total) = state.device.jobs.list_page(
+        page_size,
+        page * page_size,
+        if status.is_empty() { None } else { Some(&status) },
+    );
+    serde_json::json!({"total": total, "page": page, "page_size": page_size, "items": items})
+}
+
 /// Full detail incl. stored output, lazy-loaded on row click.
 #[tauri::command]
 fn history_detail(state: State<AppState>, id: String) -> Option<serde_json::Value> {
@@ -218,6 +235,7 @@ fn main() {
             kill_job,
             get_job_output,
             history_page,
+            jobs_page,
             history_detail,
             get_autostart,
             set_autostart

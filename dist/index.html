@@ -307,6 +307,25 @@
             <tbody id="j-body"></tbody>
           </table>
         </div>
+        <div class="hist-pager" style="flex-wrap:nowrap;gap:6px">
+          <button class="btn secondary small" id="j-prev">← Trang trước</button>
+          <span class="muted small" id="j-page-info">—</span>
+          <button class="btn secondary small" id="j-next">Trang sau →</button>
+          <span class="spacer"></span>
+          <select id="j-status" style="width:auto;display:inline-block;padding:3px 6px">
+            <option value="">Mọi trạng thái</option>
+            <option value="running">running</option>
+            <option value="done">done</option>
+            <option value="failed">failed</option>
+            <option value="killed">killed</option>
+            <option value="interrupted">interrupted</option>
+          </select>
+          <label class="small muted" style="margin:0">Mỗi trang
+            <select id="j-pagesize" style="width:auto;display:inline-block;padding:3px 6px">
+              <option>25</option><option selected>50</option><option>100</option>
+            </select>
+          </label>
+        </div>
       </div>
       <div class="hist-detail" id="j-detail">
         <div class="muted">Chọn một job để xem log.</div>
@@ -397,6 +416,12 @@ for(let i=0;i<130;i++){
     duration_ms:20+i,status:i%17===0?"error":"ok",detail:i%17===0?"File not found":"",output:"mock output "+i});
 }
 mockState.history_total=mockState.history.length;
+for(let i=0;i<137;i++){
+  mockState.jobs.push({id:"job-mx"+i,command:"node render.js --scene "+i,cwd:"D:\\projects",
+    status:i%11===0?"failed":"done",exit_code:i%11===0?1:0,
+    started_time:"2026-12-19 11:"+String(59-Math.floor(i/3)).padStart(2,"0")+":"+String(59-(i%60)).padStart(2,"0")+" UTC"});
+}
+mockState.jobs_total=mockState.jobs.length;
 const mockParam=new URLSearchParams(location.search).get("mock");
 if(mockParam==="downloading"){
   Object.assign(mockState,{has_token:true,
@@ -446,6 +471,12 @@ async function call(cmd, args){
         id:h.id,time:h.time,tool:h.tool,status:h.status,duration_ms:h.duration_ms,
         summary:(h.args.command||h.args.path||h.detail||JSON.stringify(h.args)).slice(0,120)}));
       return {total,page:args.page,page_size:args.pageSize,items};
+    }
+    if(cmd==="jobs_page"){
+      let rows=[...mockState.jobs].filter(j=>!args.status||j.status===args.status);
+      const total=rows.length;
+      return {total,page:args.page,page_size:args.pageSize,
+        items:rows.slice(args.page*args.pageSize,(args.page+1)*args.pageSize)};
     }
     if(cmd==="history_detail") return mockState.history.find(h=>h.id===args.id)||null;
     if(cmd==="test_connection") return {ok:true,steps:[
@@ -711,6 +742,24 @@ async function showHistoryDetail(id){
 function renderHistory(){ /* rows load via loadHistory(); kept for render() hook */ }
 
 let jobSelectedId=null, jobLogTimer=null;
+let jobsPage=0, jobsTotal=0, jobsItems=null;
+async function loadJobs(){
+  const pageSize=parseInt(document.getElementById("j-pagesize").value,10)||50;
+  let res;
+  try{
+    res=await call("jobs_page",{page:jobsPage,pageSize,
+      status:document.getElementById("j-status").value||""});
+  }catch(e){return;}
+  if(!res) return;
+  jobsTotal=res.total; jobsItems=res.items;
+  const pages=Math.max(1,Math.ceil(jobsTotal/pageSize));
+  if(jobsPage>=pages){jobsPage=pages-1;}
+  document.getElementById("j-page-info").textContent=
+    `Trang ${jobsPage+1}/${pages} · ${jobsTotal} job`;
+  document.getElementById("j-prev").disabled=jobsPage<=0;
+  document.getElementById("j-next").disabled=jobsPage>=pages-1;
+  if(state) renderJobs();
+}
 function jobElapsed(j){
   if(j.status!=="running"||!j.started_at) return "";
   const s=Math.max(0,Math.floor(Date.now()/1000)-j.started_at);
@@ -719,9 +768,9 @@ function jobElapsed(j){
 function renderJobs(){
   // Running jobs pinned to the top so a job pushed to the background is
   // visible the moment it starts, however long the history below it is.
-  const jobs=[...(state.jobs||[])].sort((a,b)=>
+  const jobs=[...(jobsItems||state.jobs||[])].sort((a,b)=>
     (a.status==="running"?0:1)-(b.status==="running"?0:1));
-  const running=jobs.filter(j=>j.status==="running").length;
+  const running=state.running_jobs??jobs.filter(j=>j.status==="running").length;
   document.getElementById("j-running-count").textContent=
     running?`${running} job đang chạy`:"";
   document.getElementById("j-body").innerHTML=jobs.map(j=>`
@@ -761,7 +810,7 @@ async function showJobDetail(id){
     r.classList.toggle("selected",r.dataset.id===id));
   const box=document.getElementById("j-detail");
   box.classList.add("open");
-  const j=(state.jobs||[]).find(x=>x.id===id)||{id,command:"",cwd:"",status:"",exit_code:null,started_time:""};
+  const j=(jobsItems||state.jobs||[]).find(x=>x.id===id)||{id,command:"",cwd:"",status:"",exit_code:null,started_time:""};
   box.innerHTML=`
     <div class="row"><h3 style="flex:1">Chi tiết job</h3>
       <button class="btn secondary small" data-action="job-detail" data-id="${esc(id)}">Làm mới log</button>
@@ -814,7 +863,7 @@ document.addEventListener("click",e=>{
 });
 
 async function refresh(){
-  try{ state=await call("get_state"); render(); }
+  try{ state=await call("get_state"); render(); loadJobs(); }
   catch(e){ toast("Không đọc được trạng thái: "+e); }
 }
 
@@ -943,6 +992,10 @@ document.getElementById("h-tool").onchange=()=>{histPage=0;loadHistory();};
 document.getElementById("h-pagesize").onchange=()=>{histPage=0;loadHistory();};
 document.getElementById("h-prev").onclick=()=>{if(histPage>0){histPage--;loadHistory();}};
 document.getElementById("h-next").onclick=()=>{histPage++;loadHistory();};
+document.getElementById("j-status").onchange=()=>{jobsPage=0;loadJobs();};
+document.getElementById("j-pagesize").onchange=()=>{jobsPage=0;loadJobs();};
+document.getElementById("j-prev").onclick=()=>{if(jobsPage>0){jobsPage--;loadJobs();}};
+document.getElementById("j-next").onclick=()=>{jobsPage++;loadJobs();};
 document.getElementById("btn-refresh-history").onclick=()=>{loadHistory();refresh();};
 document.getElementById("h-tool").innerHTML='<option value="">Mọi tool</option>'+
   HIST_TOOLS.map(t=>`<option value="${t}">${t}</option>`).join("");
