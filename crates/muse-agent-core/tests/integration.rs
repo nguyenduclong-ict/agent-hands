@@ -162,3 +162,30 @@ async fn health_tools_list_and_call() {
     assert!(!history.contains(&key), "history leaked api key");
     let _: Arc<Agent> = agent;
 }
+
+/// Regression guard (v0.1.3): dynamically rendered UI buttons must not
+/// use inline event-handler attributes. Tauri v2 injects CSP hashes for
+/// inline scripts, which makes WebView2/Chromium ignore 'unsafe-inline'
+/// and silently block inline handlers — the cloudflared download button
+/// (and approval/job/history actions) did nothing on Windows.
+#[test]
+fn ui_has_no_inline_event_handlers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../dist/index.html");
+    let html = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    for attr in ["onclick=\"", "onchange=\"", "oninput=\"", "onsubmit=\""] {
+        assert!(
+            !html.contains(attr),
+            "dist/index.html contains inline handler {attr} — use data-action + delegated listener"
+        );
+    }
+    assert!(
+        html.contains("data-action=\"download-cloudflared\""),
+        "download button must use delegated data-action"
+    );
+    assert!(
+        html.contains("addEventListener(\"click\""),
+        "delegated click listener missing"
+    );
+}

@@ -255,7 +255,7 @@ let state = null;
 let revealedKey = null;
 
 const mockState = {
-  version:"0.1.2", agent_name:"muse-agent-1", port:8765, hostname:"agent1.example.com",
+  version:"0.1.3", agent_name:"muse-agent-1", port:8765, hostname:"agent1.example.com",
   tunnel_mode:"gateway", bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"agent1.example.com -> http://192.168.100.136:8765", permission_mode:"normal",
   allowed_roots:["C:\\Users\\ADMIN\\muse-agent-workspace","D:\\projects"],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", paused:false,
@@ -345,8 +345,8 @@ function approvalsHtml(list){
       <div class="mono" style="margin:8px 0">${esc(a.summary)}</div>
       <div class="muted small">Yêu cầu lúc ${esc(a.requested_time)} · tự từ chối sau ${a.timeout_secs}s nếu không duyệt</div>
       <div class="row" style="margin-top:10px">
-        <button class="btn" onclick="resolveApproval('${a.id}',true)">Duyệt cho chạy</button>
-        <button class="btn danger" onclick="resolveApproval('${a.id}',false)">Từ chối</button>
+        <button class="btn" data-action="resolve-approval" data-id="${esc(a.id)}" data-approve="true">Duyệt cho chạy</button>
+        <button class="btn danger" data-action="resolve-approval" data-id="${esc(a.id)}" data-approve="false">Từ chối</button>
       </div>
     </div>`).join("");
 }
@@ -364,11 +364,11 @@ function cloudflaredHtml(s){
   } else if(c.state==="downloading"){
     btn='<button class="btn secondary" disabled>Đang tải… '+c.percent+'%</button>';
   } else if(c.state==="error"){
-    btn='<button class="btn" onclick="downloadCloudflared(false)">Thử tải lại cloudflared</button>';
+    btn='<button class="btn" data-action="download-cloudflared" data-force="false">Thử tải lại cloudflared</button>';
   } else if(c.state==="not-installed"){
-    btn='<button class="btn" onclick="downloadCloudflared(false)">Tải cloudflared '+esc(c.pinned_version)+'</button>';
+    btn='<button class="btn" data-action="download-cloudflared" data-force="false">Tải cloudflared '+esc(c.pinned_version)+'</button>';
   } else if(c.state==="ready"){
-    btn='<button class="btn secondary" onclick="downloadCloudflared(true)">Tải lại / Cập nhật cloudflared</button>';
+    btn='<button class="btn secondary" data-action="download-cloudflared" data-force="true">Tải lại / Cập nhật cloudflared</button>';
   }
   const bar=c.state==="downloading"
     ? '<div class="progress"><div style="width:'+c.percent+'%"></div></div>'
@@ -433,7 +433,7 @@ function render(){
   if(document.activeElement.id!=="c-bind") document.getElementById("c-bind").value=s.bind_address;
   document.getElementById("c-ingress").value=s.ingress_line||"";
   document.getElementById("c-lan-ips").innerHTML=(s.lan_ips&&s.lan_ips.length)
-    ? "IP LAN phát hiện: "+s.lan_ips.map(ip=>`<button class="btn secondary small" onclick="document.getElementById('c-bind').value='${ip}';updateBindWarning()">${ip}</button>`).join(" ")
+    ? "IP LAN phát hiện: "+s.lan_ips.map(ip=>`<button class="btn secondary small" data-action="bind-ip" data-ip="${esc(ip)}">${esc(ip)}</button>`).join(" ")
     : "Không phát hiện IP LAN";
   updateBindWarning();
   document.getElementById("c-token-status").textContent=s.has_token
@@ -479,7 +479,7 @@ function renderHistory(){
   const filter=(document.getElementById("h-filter").value||"").toLowerCase();
   const rows=(state.history||[]).filter(h=>!filter||JSON.stringify(h).toLowerCase().includes(filter));
   document.getElementById("h-body").innerHTML=rows.map((h,i)=>`
-    <tr class="clickable" onclick="showHistoryDetail(${i})">
+    <tr class="clickable" data-action="history-detail" data-index="${i}">
       <td class="small">${esc(h.time)}</td><td class="mono">${esc(h.tool)}</td>
       <td class="mono small">${esc(JSON.stringify(h.args))}</td>
       <td>${h.duration_ms} ms</td>
@@ -501,8 +501,8 @@ function renderJobs(){
       <td><b>${esc(j.status)}</b></td>
       <td>${j.exit_code??"—"}</td>
       <td><div class="row">
-        <button class="btn secondary small" onclick="showJobLog('${j.id}')">Xem log</button>
-        ${j.status==="running"?`<button class="btn danger small" onclick="killJob('${j.id}')">Kill</button>`:""}
+        <button class="btn secondary small" data-action="job-log" data-id="${esc(j.id)}">Xem log</button>
+        ${j.status==="running"?`<button class="btn danger small" data-action="kill-job" data-id="${esc(j.id)}">Kill</button>`:""}
       </div></td>
     </tr>`).join("")||'<tr><td colspan="5" class="muted">Chưa có job nào.</td></tr>';
 }
@@ -517,6 +517,23 @@ async function killJob(id){
   try{await call("kill_job",{id});toast("Đã kill job");refresh();}
   catch(e){toast("Lỗi: "+e);}
 }
+
+// Delegated clicks for dynamically rendered buttons/rows. Inline
+// event-handler attributes must NOT be used here: Tauri v2 injects CSP
+// hashes for inline scripts, which makes Chromium/WebView2 ignore
+// 'unsafe-inline' and silently block inline handlers (the download
+// button did nothing on Windows in v0.1.1/v0.1.2).
+document.addEventListener("click",e=>{
+  const el=e.target.closest("[data-action]");
+  if(!el) return;
+  const d=el.dataset;
+  if(d.action==="download-cloudflared") downloadCloudflared(d.force==="true");
+  else if(d.action==="resolve-approval") resolveApproval(d.id,d.approve==="true");
+  else if(d.action==="bind-ip"){document.getElementById("c-bind").value=d.ip;updateBindWarning();}
+  else if(d.action==="history-detail") showHistoryDetail(Number(d.index));
+  else if(d.action==="job-log") showJobLog(d.id);
+  else if(d.action==="kill-job") killJob(d.id);
+});
 
 async function refresh(){
   try{ state=await call("get_state"); render(); }
