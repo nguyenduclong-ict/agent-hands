@@ -61,32 +61,36 @@ jobs:
           releaseBody: |
             ## agent-hands — local MCP hands for AI agents
 
-            This release refreshes the desktop UI and fixes time display and
-            project listing behaviour.
+            This release fixes two day-to-day issues on top of v0.6.1.
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
-            ### What's included
-            - **Orca-style redesign**: near-black graphite surfaces, hairline
-              borders, sky-cyan accent, 12px radius and a more readable type
-              scale (Inter / JetBrains Mono). Light theme stays in sync.
-            - **Tool-call detail modal**: clicking a Tool History row opens a
-              centered, keyboard-accessible dialog with a metric strip,
-              collapsible Arguments / Output / Error sections, copy buttons
-              and a Metadata grid.
-            - **Local-time timestamps**: History, Tasks and Diagnostics show
-              times in the machine's own timezone instead of UTC.
-            - **Numbered pagination**: Tasks and Tool History have page
-              numbers with ellipsis and a page-size selector
-              (10 / 20 / 50 / 100, default 20).
-            - **No Refresh buttons**: the snapshot reloads when the window
-              regains focus or becomes visible, and polls every 30 seconds
-              while on the Dashboard.
-            - **Projects list is exactly what you registered**: adding a
-              folder no longer surfaces its subfolders as read-only
-              "discovered" entries; `list_projects` (UI and MCP tool) returns
-              registered projects only. Paths inside allowed roots remain
-              accessible.
+            ### What's new in v0.6.2
+            - **`~/.agents` is always allowed**: the shared agent definitions
+              folder is automatically part of the allowed roots (read + write)
+              for fresh and existing installations, so global skills, commands
+              and MCP config are reachable without manual configuration. It is
+              shown in Settings → Global Permissions → Allowed roots.
+            - **Pending OAuth pairings update live**: with Connections → AI
+              clients open, pairing requests from a connecting client now
+              appear within a couple of seconds (and expire on their own) —
+              no need to restart the app. The panel shows a Live indicator.
+              The snapshot polls every 2.5s on Connections and every 5s on
+              Settings while the window is visible.
+
+            ### Also in this line (v0.6.1)
+            - Orca-style dark redesign (graphite surfaces, sky-cyan accent,
+              12px radius, Inter / JetBrains Mono) with matching light theme.
+            - Tool History detail now opens in a centered, accessible modal
+              with collapsible Arguments / Output / Error sections and copy.
+            - Timestamps (History, Tasks, Diagnostics) show the machine's
+              local time instead of UTC.
+            - Numbered pagination with a 10 / 20 / 50 / 100 page-size selector
+              (default 20) on Tasks and Tool History.
+            - Refresh buttons removed; the snapshot reloads on window focus and
+              on a per-page poll.
+            - Projects list shows only folders you registered; subfolders are
+              no longer listed as read-only "discovered" entries.
 
             ### Platform
             This automated release publishes the **Windows x64 NSIS

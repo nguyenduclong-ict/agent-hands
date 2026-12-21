@@ -1,6 +1,6 @@
 [package]
 name = "agent-hands"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 description = "agent-hands — resident MCP device agent for Emi's local-vm"
 

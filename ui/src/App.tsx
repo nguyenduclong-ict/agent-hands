@@ -1537,7 +1537,7 @@ export default function App() {
         <div className="brand-row">
           <div className="brand-mark"><Network size={17} strokeWidth={1.8} /></div>
           <div className="brand-copy"><strong>agent-hands</strong><span>LOCAL AGENT HOST</span></div>
-          <span className="version-tag">v0.6.1</span>
+          <span className="version-tag">v0.6.2</span>
         </div>
         <div className="nav-caption">WORKSPACE</div>
         <nav className="primary-nav" aria-label="Primary navigation">
@@ -1558,7 +1558,7 @@ export default function App() {
           <div><strong>{desktop ? online ? "Agent online" : "Agent status unknown" : "Browser preview"}</strong><small>{desktop ? asText(snapshot?.device_name, "Local device") : "Tauri runtime required"}</small></div>
         </div>
         <div className="sidebar-footer">
-          <span>agent-hands</span><span>{asText(snapshot?.version, "0.6.1-dev")}</span>
+          <span>agent-hands</span><span>{asText(snapshot?.version, "0.6.2-dev")}</span>
         </div>
       </aside>
 
