@@ -461,7 +461,10 @@ impl OAuthStore {
             let data = self.data.lock().unwrap();
             (data.owner_salt.clone(), data.owner_hash.clone())
         };
-        let presented_hash = sha256_hex(&format!("{salt}{presented}"));
+        // Generated owner passwords never contain whitespace, so trim
+        // paste artifacts (leading/trailing spaces or newlines from a
+        // saved copy) before comparing.
+        let presented_hash = sha256_hex(&format!("{salt}{}", presented.trim()));
         if crate::util::constant_time_eq(presented_hash.as_bytes(), expected.as_bytes()) {
             self.owner_failures.lock().unwrap().clear();
             Ok(())
@@ -1375,6 +1378,30 @@ mod tests {
         let form = parse_form("a=1&b=hello+world&c=%2Fr%2Fx");
         assert_eq!(form["b"], "hello world");
         assert_eq!(form["c"], "/r/x");
+    }
+
+    #[test]
+    fn owner_password_trims_paste_whitespace() {
+        let (_dir, store) = store();
+        let owner = store.owner_password_once().unwrap();
+        // Paste artifacts around the saved plain password still pass.
+        assert!(store
+            .check_owner_password(&format!("  {owner}\n"))
+            .is_ok());
+        assert!(store
+            .check_owner_password(&format!("\t{owner} \r\n"))
+            .is_ok());
+        // A genuinely wrong password is still rejected, trimmed or not.
+        assert!(store.check_owner_password("  wrong-password\n").is_err());
+        // Lockout unchanged: OWNER_MAX_FAILURES wrong attempts lock
+        // even the correct (trimmed) password for 60 s.
+        for _ in 0..OWNER_MAX_FAILURES {
+            let _ = store.check_owner_password("wrong-password");
+        }
+        let err = store
+            .check_owner_password(&format!(" {owner} "))
+            .unwrap_err();
+        assert_eq!(err.status, 429);
     }
 
     #[test]
