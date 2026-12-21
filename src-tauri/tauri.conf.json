@@ -9,8 +9,8 @@
         "fullscreen": false,
         "height": 820,
         "label": "main",
-        "minHeight": 600,
-        "minWidth": 900,
+        "minHeight": 560,
+        "minWidth": 760,
         "resizable": true,
         "title": "agent-hands",
         "width": 1180
@@ -19,7 +19,10 @@
     "withGlobalTauri": true
   },
   "build": {
-    "frontendDist": "../dist"
+    "beforeDevCommand": "npm run dev:ui",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build:ui",
+    "frontendDist": "../ui-build"
   },
   "bundle": {
     "active": true,

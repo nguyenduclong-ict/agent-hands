@@ -127,6 +127,11 @@ fn save_permissions(
     state.device.save_permissions(mode, allowed_roots)
 }
 
+#[tauri::command]
+fn save_approval_timeout(state: State<AppState>, timeout_secs: u64) -> Result<(), String> {
+    state.device.set_approval_timeout(timeout_secs)
+}
+
 /// Open the OS folder picker (Settings → Thêm project). Returns the
 /// chosen absolute path, or None when the user cancels. Runs on a
 /// blocking thread: the native dialog waits for the user.
@@ -134,12 +139,17 @@ fn save_permissions(
 async fn pick_folder(app: tauri::AppHandle, current: Option<String>) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut dialog = app.dialog().file().set_title("Chọn thư mục project");
-        if let Some(current) = current.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()) {
+        if let Some(current) = current
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+        {
             let path = std::path::PathBuf::from(&current);
             let start = if path.is_dir() {
                 Some(path)
             } else {
-                path.parent().map(|p| p.to_path_buf()).filter(|p| p.is_dir())
+                path.parent()
+                    .map(|p| p.to_path_buf())
+                    .filter(|p| p.is_dir())
             };
             if let Some(start) = start {
                 dialog = dialog.set_directory(start);
@@ -172,6 +182,20 @@ fn remove_project(state: State<AppState>, id: String) -> Result<(), String> {
 #[tauri::command]
 fn set_project_trust(state: State<AppState>, id: String, trusted: bool) -> Result<(), String> {
     state.device.set_project_trust(&id, trusted)
+}
+
+#[tauri::command]
+fn set_project_permission(state: State<AppState>, id: String, mode: String) -> Result<(), String> {
+    let permission_override = match mode.as_str() {
+        "inherit" => None,
+        "read-only" => Some(PermissionMode::ReadOnly),
+        "normal" => Some(PermissionMode::Normal),
+        "full" => Some(PermissionMode::Full),
+        _ => return Err(format!("Invalid project permission mode: {mode}")),
+    };
+    state
+        .device
+        .set_project_permission(&id, permission_override)
 }
 
 #[tauri::command]
@@ -223,11 +247,12 @@ fn history_page(
     query: String,
     status: String,
     tool: String,
+    principal: String,
 ) -> serde_json::Value {
     let (total, items) = state
         .device
         .history
-        .page(page, page_size, &query, &status, &tool);
+        .page(page, page_size, &query, &status, &tool, &principal);
     serde_json::json!({"total": total, "page": page, "page_size": page_size, "items": items})
 }
 
@@ -260,6 +285,16 @@ fn history_detail(state: State<AppState>, id: String) -> Option<serde_json::Valu
         .history
         .get(&id)
         .map(|e| serde_json::to_value(e).unwrap_or_default())
+}
+
+#[tauri::command]
+fn dashboard_analytics(state: State<AppState>, days: usize) -> serde_json::Value {
+    state.device.dashboard_analytics(days)
+}
+
+#[tauri::command]
+async fn probe_mcp_diagnostics(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    state.device.probe_mcp_diagnostics().await
 }
 
 #[tauri::command]
@@ -310,10 +345,14 @@ fn main() {
             refresh_env,
             test_connection,
             save_permissions,
+            save_approval_timeout,
+            dashboard_analytics,
+            probe_mcp_diagnostics,
             pick_folder,
             add_project,
             remove_project,
             set_project_trust,
+            set_project_permission,
             set_default_project,
             cancel_pairing,
             revoke_oauth_client,

@@ -1,15 +1,32 @@
 {
-  "description": "Vanilla frontend in dist/ \u2014 no build step. Scripts are conveniences only.",
+  "description": "React + TypeScript frontend for agent-hands, built with Vite into ui-build/ for the Tauri desktop application.",
   "name": "agent-hands",
   "private": true,
   "scripts": {
     "check-app": "cargo check -p agent-hands",
     "check-core": "cargo check -p agent-hands-core",
     "test-core": "cargo test -p agent-hands-core",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "dev:app": "tauri dev",
+    "build:app": "tauri build",
+    "dev:ui": "vite --config ui/vite.config.mts",
+    "build:ui": "tsc -p ui/tsconfig.json && vite build --config ui/vite.config.mts",
+    "preview:ui": "vite preview --config ui/vite.config.mts"
   },
   "version": "0.5.3",
   "devDependencies": {
-    "@tauri-apps/cli": "^2"
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "^3.11.3"
   }
 }

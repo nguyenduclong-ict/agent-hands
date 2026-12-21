@@ -187,6 +187,73 @@ impl JobManager {
             .count()
     }
 
+    /// Aggregate durable job records into daily outcomes. The map stores the
+    /// latest persisted state per job id, including after application restart.
+    pub fn analytics(&self, requested_days: usize, now: i64) -> serde_json::Value {
+        const SECONDS_PER_DAY: i64 = 86_400;
+        let days = if requested_days >= 30 {
+            30usize
+        } else {
+            7usize
+        };
+        let today = now.div_euclid(SECONDS_PER_DAY) * SECONDS_PER_DAY;
+        let first_day = today - (days as i64 - 1) * SECONDS_PER_DAY;
+        let status_names = ["done", "failed", "killed", "interrupted", "running"];
+
+        let mut buckets: Vec<serde_json::Value> = (0..days)
+            .map(|index| {
+                let mut bucket = serde_json::json!({
+                    "ts": first_day + index as i64 * SECONDS_PER_DAY,
+                    "jobs": 0u64
+                });
+                for status in status_names {
+                    bucket[status] = serde_json::json!(0u64);
+                }
+                bucket
+            })
+            .collect();
+        let mut by_status: HashMap<String, u64> = HashMap::new();
+        let mut in_range = 0u64;
+        let records = self.records.lock().unwrap();
+        let running = records
+            .values()
+            .filter(|record| record.status == "running")
+            .count();
+
+        for record in records.values() {
+            let event_time = record.finished_at.unwrap_or(record.started_at);
+            if event_time < first_day || event_time > now {
+                continue;
+            }
+            let day_index = ((event_time - first_day) / SECONDS_PER_DAY) as usize;
+            if day_index >= buckets.len() {
+                continue;
+            }
+            in_range = in_range.saturating_add(1);
+            *by_status.entry(record.status.clone()).or_default() += 1;
+            let bucket = &mut buckets[day_index];
+            bucket["jobs"] =
+                serde_json::json!(bucket["jobs"].as_u64().unwrap_or(0).saturating_add(1));
+            if status_names.contains(&record.status.as_str()) {
+                bucket[&record.status] = serde_json::json!(bucket[&record.status]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(1));
+            }
+        }
+
+        serde_json::json!({
+            "days": days,
+            "from": first_day,
+            "to": now,
+            "total_jobs": records.len(),
+            "jobs_in_range": in_range,
+            "running": running,
+            "by_status": by_status,
+            "daily": buckets
+        })
+    }
+
     pub fn output(&self, id: &str, offset: u64) -> Result<serde_json::Value, String> {
         let rec = self
             .get(id)
@@ -567,5 +634,75 @@ mod tests {
         .unwrap();
         let mgr = JobManager::load(dir.path());
         assert_eq!(mgr.get("job-x").unwrap().status, "interrupted");
+    }
+
+    #[test]
+    fn analytics_aggregates_latest_durable_job_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = JobManager::load(dir.path());
+        let now = crate::util::now_unix();
+        let statuses = ["done", "failed", "killed", "interrupted", "running"];
+        for (index, status) in statuses.into_iter().enumerate() {
+            let started_at = now - index as i64 * 86_400;
+            let record = JobRecord {
+                id: format!("analytics-job-{index}"),
+                command: "echo test".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                status: status.into(),
+                exit_code: None,
+                started_at,
+                started_time: String::new(),
+                finished_at: if status == "running" {
+                    None
+                } else {
+                    Some(started_at)
+                },
+                idempotency_key: String::new(),
+                pid: None,
+                detail: String::new(),
+            };
+            mgr.append_record(&record);
+            mgr.records
+                .lock()
+                .unwrap()
+                .insert(record.id.clone(), record.clone());
+            mgr.order.lock().unwrap().push(record.id);
+        }
+
+        let analytics = mgr.analytics(7, now);
+        assert_eq!(analytics["total_jobs"], 5);
+        assert_eq!(analytics["running"], 1);
+        assert_eq!(analytics["jobs_in_range"], 5);
+        assert_eq!(
+            analytics["daily"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|bucket| bucket["jobs"].as_u64().unwrap())
+                .sum::<u64>(),
+            5
+        );
+        for status in statuses {
+            assert_eq!(analytics["by_status"][status], 1);
+            assert_eq!(
+                analytics["daily"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|bucket| bucket[status].as_u64().unwrap())
+                    .sum::<u64>(),
+                1
+            );
+        }
+
+        // The JSONL file is the source of truth after reload.
+        let reloaded = JobManager::load(dir.path());
+        let after_reload = reloaded.analytics(7, now);
+        assert_eq!(after_reload["total_jobs"], 5);
+        assert_eq!(
+            after_reload["by_status"]["running"],
+            serde_json::Value::Null
+        );
+        assert_eq!(after_reload["by_status"]["interrupted"], 2);
     }
 }

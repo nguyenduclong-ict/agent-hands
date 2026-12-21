@@ -167,8 +167,12 @@ pub fn project_context(
             }
         }
         // Nested instruction files between project root and cwd.
-        if let Ok(rel) = cwd.strip_prefix(root) {
-            let mut dir = root.to_path_buf();
+        // Normalize both paths because Windows canonical paths may use
+        // the \\?\ prefix while persisted project paths do not.
+        let normalized_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let normalized_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        if let Ok(rel) = normalized_cwd.strip_prefix(&normalized_root) {
+            let mut dir = normalized_root.clone();
             for part in rel.components() {
                 dir.push(part);
                 for name in ["AGENTS.md", "CLAUDE.md"] {
