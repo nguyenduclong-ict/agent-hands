@@ -327,3 +327,20 @@ chỉ thiếu 2 chỗ, đã patch:
 - [ ] Chưa kiểm chứng: dialog thật trên Windows, tunnel http2 và
       Gemini/ChatGPT cắm thật (chờ Đại ca cài v0.5.1 lên GPU-VM-1).
       Widget UI nhúng ChatGPT (MCP Apps) chưa chốt, không làm đợt này.
+
+### Patch v0.5.2 — cache CI + widget ChatGPT + mã ghép nối (21/12)
+
+Đại ca duyệt merge cả ba PR và release v0.5.2 một đợt 12:40 21/12:
+
+- [x] PR #7: workflow hâm rust-cache trên main (shared-key
+      `windows-release`), bỏ sccache khỏi release, modal confirm
+      trong trang sửa bug thu hồi client (window.confirm async).
+- [x] PR #8: MCP Apps UI widget plan/task/system_status cho
+      ChatGPT (`ui://agent-hands/plan-task.html`).
+- [x] PR #9: mã ghép nối 6 số mỗi lần connect thay owner
+      password (sống 5 phút, sai 5 lần hủy, client đã duyệt giữ
+      token). Trim owner password của PR #7 thành thừa, đã bỏ khi
+      gỡ conflict.
+- [ ] Chưa kiểm chứng: cài v0.5.2 lên GPU-VM-1, widget render thật
+      trong ChatGPT, connect Gemini bằng mã ghép nối, cache hit
+      của release sau khi hâm trên main.
