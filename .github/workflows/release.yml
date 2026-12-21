@@ -61,12 +61,24 @@ jobs:
           releaseBody: |
             ## agent-hands — local MCP hands for AI agents
 
-            This release adds the Grok web connector and lets the owner
-            approve an OAuth redirect origin without a rebuild.
+            This release makes the pairing code easy to copy, and rewrites
+            the README for people using the app instead of developing it.
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
-            ### What's new in v0.6.4
+            ### What's new in v0.6.5
+            - **Copy pairing code**: every row under Connections → AI clients →
+              Pending pairings now has a **Copy code** button. One click
+              copies the 6-digit code and the button briefly confirms
+              "Copied" (plus a toast) — no more selecting the digits by hand
+              while the code is counting down.
+            - **README rewritten for users**: short, visual, task-oriented —
+              what it is, how it works, install, connect Gemini / ChatGPT /
+              Grok, a tour of the six screens, permission modes and
+              troubleshooting. The technical reference now lives in
+              docs/ENGINEERING.md.
+
+            ### Also in this line (v0.6.4)
             - **Grok custom MCP connector**: `grok.com/connectors → New
               Connector → Custom`, paste the MCP URL, leave the client
               credentials empty. Grok registers via DCR and exchanges the
@@ -83,20 +95,9 @@ jobs:
               Allowing an origin never approves a client — the 6-digit
               pairing code is still required.
 
-            ### Also in this line (v0.6.3)
-            - **Tool History without the Principal column**: the table is now
-              Time · Tool · Summary · Status · Duration. The principal filter
-              and the principal in the detail modal stay.
-            - **Detail modal fixed on smaller windows**: code sections keep
-              their full height and the modal body scrolls instead of
-              clipping; the Metadata grid no longer shows an empty ghost cell;
-              a duplicated Error block is hidden when it repeats Output.
-            - **Live Tasks and Tool History**: both lists refresh every 3
-              seconds while visible, and immediately when the window regains
-              focus. New tool calls and task status/output changes appear
-              automatically without a manual refresh.
-
             ### Earlier in this line
+            - v0.6.3: Tool History without the Principal column; detail modal
+              fixed on smaller windows; Tasks and Tool History live-refresh.
             - v0.6.2: `~/.agents` is always an allowed root (read + write);
               pending OAuth pairings update live on Connections → AI clients.
             - v0.6.1: Orca-style dark/light redesign; centered tool-call detail
