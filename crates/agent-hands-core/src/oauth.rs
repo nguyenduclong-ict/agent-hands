@@ -98,6 +98,29 @@ struct OAuthData {
     refresh: Vec<RefreshToken>,
 }
 
+/// Why a presented OAuth access token did not validate. Recorded
+/// in local history only — the client always gets a generic 401.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessTokenFailure {
+    /// No stored token hash matches the presented token.
+    Unknown,
+    /// Hash matches a token whose expiry has passed.
+    Expired,
+    /// Hash matches a live token bound to a different resource host.
+    HostMismatch,
+}
+
+impl AccessTokenFailure {
+    /// Stable reason string for history: `auth_failure: <reason>`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AccessTokenFailure::Unknown => "unknown_token",
+            AccessTokenFailure::Expired => "expired_token",
+            AccessTokenFailure::HostMismatch => "host_mismatch",
+        }
+    }
+}
+
 pub struct OAuthStore {
     path: PathBuf,
     data: Mutex<OAuthData>,
@@ -333,7 +356,11 @@ impl OAuthStore {
         let now = crate::util::now_unix();
         let mut data = self.data.lock().unwrap();
         data.codes.retain(|c| c.expires_at > now);
-        data.access.retain(|t| t.expires_at > now);
+        // Keep expired access-token hashes for a day past expiry so
+        // validate_access can still classify a presented token as
+        // expired_token (vs unknown_token) in the history diagnosis.
+        // Only the SHA-256 hash is retained, never the token itself.
+        data.access.retain(|t| t.expires_at + 24 * 3600 > now);
         data.refresh.retain(|t| t.expires_at > now);
         data.clients
             .retain(|c| c.approved_at.is_some() || now - c.created_at < UNAPPROVED_CLIENT_TTL_SECS);
@@ -878,19 +905,30 @@ impl OAuthStore {
     }
 
     /// Validate an OAuth access token for this host. Returns the
-    /// client_id (principal) on success.
-    pub fn validate_access(&self, presented: &str, host: &str) -> Option<String> {
+    /// client_id (principal) on success, or the failure reason for
+    /// the local history diagnosis (never sent to the client).
+    pub fn validate_access(
+        &self,
+        presented: &str,
+        host: &str,
+    ) -> Result<String, AccessTokenFailure> {
         let hash = sha256_hex(presented);
         let now = crate::util::now_unix();
         let data = self.data.lock().unwrap();
-        data.access
+        let Some(record) = data
+            .access
             .iter()
-            .find(|t| {
-                crate::util::constant_time_eq(t.hash.as_bytes(), hash.as_bytes())
-                    && t.expires_at > now
-                    && resource_host(&t.resource) == host.to_lowercase()
-            })
-            .map(|t| t.client_id.clone())
+            .find(|t| crate::util::constant_time_eq(t.hash.as_bytes(), hash.as_bytes()))
+        else {
+            return Err(AccessTokenFailure::Unknown);
+        };
+        if record.expires_at <= now {
+            return Err(AccessTokenFailure::Expired);
+        }
+        if resource_host(&record.resource) != host.to_lowercase() {
+            return Err(AccessTokenFailure::HostMismatch);
+        }
+        Ok(record.client_id.clone())
     }
 
     pub fn clients_snapshot(&self) -> Vec<serde_json::Value> {
@@ -1206,9 +1244,16 @@ mod tests {
         let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
         assert_eq!(
             store.validate_access(&access, "host.example.com"),
-            Some(client_id.clone())
+            Ok(client_id.clone())
         );
-        assert_eq!(store.validate_access(&access, "other.example.com"), None);
+        assert_eq!(
+            store.validate_access(&access, "other.example.com"),
+            Err(AccessTokenFailure::HostMismatch)
+        );
+        assert_eq!(
+            store.validate_access("ah-access-never-issued", "host.example.com"),
+            Err(AccessTokenFailure::Unknown)
+        );
 
         // Refresh rotation, then reuse of the old token revokes family.
         let mut rform = HashMap::new();
@@ -1224,11 +1269,41 @@ mod tests {
             store.token(&rform, None).is_err(),
             "family revoked after reuse"
         );
-        assert_eq!(store.validate_access(&access, "host.example.com"), None);
+        assert_eq!(
+            store.validate_access(&access, "host.example.com"),
+            Err(AccessTokenFailure::Unknown),
+            "revoked family reads as unknown_token"
+        );
 
         // Revoke removes the client entirely.
         store.revoke_client(&client_id).unwrap();
         assert!(store.clients_snapshot().is_empty());
+    }
+
+    #[test]
+    fn expired_access_token_classified_and_survives_prune() {
+        let (_dir, store) = store();
+        let now = crate::util::now_unix();
+        store.data.lock().unwrap().access.push(AccessToken {
+            hash: sha256_hex("ah-access-expired"),
+            client_id: "client-1".into(),
+            resource: "https://host.example.com/mcp".into(),
+            expires_at: now - 60,
+        });
+        assert_eq!(
+            store.validate_access("ah-access-expired", "host.example.com"),
+            Err(AccessTokenFailure::Expired)
+        );
+        // Prune keeps the hash for a day past expiry so the reason
+        // stays expired_token instead of degrading to unknown_token.
+        store.prune();
+        assert_eq!(
+            store.validate_access("ah-access-expired", "host.example.com"),
+            Err(AccessTokenFailure::Expired)
+        );
+        assert_eq!(AccessTokenFailure::Expired.as_str(), "expired_token");
+        assert_eq!(AccessTokenFailure::Unknown.as_str(), "unknown_token");
+        assert_eq!(AccessTokenFailure::HostMismatch.as_str(), "host_mismatch");
     }
 
     #[test]

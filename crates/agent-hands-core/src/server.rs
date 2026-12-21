@@ -4,7 +4,7 @@
 //! Gemini web + ChatGPT plugins: discovery, DCR, /authorize, /token.
 //! Bearer auth (API key or OAuth access token), Host validation.
 
-use crate::device::{DeviceAgent, VERSION};
+use crate::device::{DeviceAgent, PresentedToken, VERSION};
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
@@ -135,14 +135,24 @@ fn origin(device: &DeviceAgent, headers: &HeaderMap) -> String {
     }
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        })
+/// Split the Authorization header for the history diagnosis:
+/// absent (discovery probe) vs present-but-not-Bearer vs a token.
+/// The auth scheme is case-insensitive (RFC 7235).
+fn bearer(headers: &HeaderMap) -> PresentedToken<'_> {
+    let Some(value) = headers.get("authorization") else {
+        return PresentedToken::Missing;
+    };
+    let Ok(value) = value.to_str() else {
+        return PresentedToken::Malformed;
+    };
+    let (scheme, token) = match value.split_once(' ') {
+        Some((scheme, token)) => (scheme, token.trim()),
+        None => return PresentedToken::Malformed,
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() || token.contains(' ') {
+        return PresentedToken::Malformed;
+    }
+    PresentedToken::Token(token)
 }
 
 /// 401/429 with the RFC 9728 pointer OAuth clients (Gemini/ChatGPT) need to
@@ -961,9 +971,71 @@ mod tests {
         assert!(device.check_auth(Some(&key)).is_ok());
         assert_eq!(device.check_auth(Some("wrong")), Err(401));
         assert_eq!(device.check_auth(None), Err(401));
-        for _ in 0..12 {
-            let _ = device.check_auth(Some("wrong"));
+
+        // Discovery probes (missing/malformed Authorization) never
+        // feed the brute-force bucket: 15 of each, no lockout.
+        for _ in 0..15 {
+            assert_eq!(
+                device.authenticate(PresentedToken::Missing, Some("host.example.com")),
+                Err(401)
+            );
+            assert_eq!(
+                device.authenticate(PresentedToken::Malformed, Some("host.example.com")),
+                Err(401)
+            );
         }
-        assert_eq!(device.check_auth(Some(&key)), Err(429));
+        assert!(device.check_auth(Some(&key)).is_ok());
+
+        // 10 wrong tokens in 60 s lock wrong tokens out (429)…
+        for _ in 0..10 {
+            assert_eq!(device.check_auth(Some("wrong")), Err(401));
+        }
+        assert_eq!(device.check_auth(Some("wrong")), Err(429));
+        // …but a correct credential always passes while locked and
+        // clears the bucket, so the next wrong token is a plain 401.
+        assert!(device.check_auth(Some(&key)).is_ok());
+        assert_eq!(device.check_auth(Some("wrong")), Err(401));
+
+        // History carries the classified reason, never the token.
+        let details: Vec<String> = device
+            .history
+            .list(100)
+            .into_iter()
+            .filter(|e| e.status == "auth_failure")
+            .map(|e| e.detail)
+            .collect();
+        for reason in [
+            "auth_failure: missing_token",
+            "auth_failure: malformed_bearer",
+            "auth_failure: unknown_token",
+            "auth_failure: unknown_token (locked, 429)",
+        ] {
+            assert!(
+                details.iter().any(|d| d == reason),
+                "missing history reason {reason}: {details:?}"
+            );
+        }
+        assert!(
+            details.iter().all(|d| !d.contains("wrong")),
+            "token value must never reach history: {details:?}"
+        );
+    }
+
+    #[test]
+    fn bearer_header_classification() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(bearer(&headers), PresentedToken::Missing);
+        headers.insert("authorization", "Basic abc".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Malformed);
+        headers.insert("authorization", "Bearer".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Malformed);
+        headers.insert("authorization", "Bearer ".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Malformed);
+        headers.insert("authorization", "Bearer tok en".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Malformed);
+        headers.insert("authorization", "bearer tok123".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Token("tok123"));
+        headers.insert("authorization", "BEARER tok123".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Token("tok123"));
     }
 }
