@@ -344,3 +344,15 @@ chỉ thiếu 2 chỗ, đã patch:
 - [ ] Chưa kiểm chứng: cài v0.5.2 lên GPU-VM-1, widget render thật
       trong ChatGPT, connect Gemini bằng mã ghép nối, cache hit
       của release sau khi hâm trên main.
+
+### Patch v0.5.3 — dọn cloudflared mồ côi (21/12)
+
+Đại ca duyệt PR #10 merge + release v0.5.3 lúc 13:08 21/12:
+
+- [x] PR #10: dọn cloudflared mồ côi đúng binary app-managed trước
+      khi spawn, Windows Job Object KILL_ON_JOB_CLOSE, generation
+      guard + stop chờ thoát, Dashboard hiện PID/cảnh báo replica
+      trùng. Merge `1dd5169`.
+- [ ] Chưa kiểm chứng: Windows thật (Job Object, End task app xem
+      cloudflared chết theo, dọn replica hiện tại trên GPU-VM-1),
+      cài v0.5.3 lên GPU-VM-1.
