@@ -563,6 +563,24 @@ async fn oauth_authorization_server(
     .into_response()
 }
 
+/// Record an OAuth failure in local history with its sanitized
+/// diagnosis (`oauth_register_failure: invalid_redirect_uri
+/// host=… path=…`) so a screenshot of the history tab is enough
+/// to tell tunnel timeouts from metadata rejections. The detail
+/// is built in oauth.rs and never contains secret/code/token/
+/// password values.
+fn record_oauth_failure(device: &DeviceAgent, kind: &str, detail: &str) {
+    device.record_history_output_principal(
+        "auth",
+        serde_json::json!({}),
+        0,
+        "auth_failure",
+        &format!("{kind}: {detail}"),
+        "",
+        "unknown",
+    );
+}
+
 async fn oauth_register(
     State(device): State<Arc<DeviceAgent>>,
     headers: HeaderMap,
@@ -575,6 +593,11 @@ async fn oauth_register(
     match device.oauth.register(&parsed) {
         Ok(value) => (StatusCode::CREATED, Json(value)).into_response(),
         Err(e) => {
+            record_oauth_failure(
+                &device,
+                "oauth_register_failure",
+                e.history.as_deref().unwrap_or(e.error),
+            );
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
             (status, Json(e.to_json())).into_response()
         }
@@ -607,15 +630,24 @@ async fn oauth_authorize_get(
             crate::oauth::authorize_page(&req, None),
         )
             .into_response(),
-        Err((302, url)) => {
-            (StatusCode::FOUND, [(axum::http::header::LOCATION, url)], "").into_response()
+        Err(failure) => {
+            record_oauth_failure(&device, "oauth_authorize_failure", &failure.history);
+            if failure.status == 302 {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, failure.body)],
+                    "",
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_REQUEST),
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    failure.body,
+                )
+                    .into_response()
+            }
         }
-        Err((status, html)) => (
-            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
-            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            html,
-        )
-            .into_response(),
     }
 }
 
@@ -640,30 +672,32 @@ async fn oauth_authorize_post(
     let resource = format!("{issuer}/mcp");
     let req = match device.oauth.validate_authorize(&params, &resource, &issuer) {
         Ok(req) => req,
-        Err((302, url)) => {
-            return (StatusCode::FOUND, [(axum::http::header::LOCATION, url)], "").into_response()
-        }
-        Err((status, html)) => {
+        Err(failure) => {
+            record_oauth_failure(&device, "oauth_authorize_failure", &failure.history);
+            if failure.status == 302 {
+                return (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, failure.body)],
+                    "",
+                )
+                    .into_response();
+            }
             return (
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_REQUEST),
                 [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                html,
+                failure.body,
             )
-                .into_response()
+                .into_response();
         }
     };
     let password = form.get("owner_password").cloned().unwrap_or_default();
     match device.oauth.approve(&req, &password) {
         Ok(url) => (StatusCode::FOUND, [(axum::http::header::LOCATION, url)], "").into_response(),
         Err(e) => {
-            device.record_history_output_principal(
-                "auth",
-                serde_json::json!({"client_id": req.client_id}),
-                0,
-                "auth_failure",
-                "Wrong owner password on /authorize",
-                "",
-                "unknown",
+            record_oauth_failure(
+                &device,
+                "oauth_authorize_failure",
+                e.history.as_deref().unwrap_or(e.error),
             );
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::UNAUTHORIZED);
             (
@@ -704,6 +738,11 @@ async fn oauth_token(
     match device.oauth.token(&form, basic) {
         Ok(value) => Json(value).into_response(),
         Err(e) => {
+            record_oauth_failure(
+                &device,
+                "oauth_token_failure",
+                e.history.as_deref().unwrap_or(e.error),
+            );
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
             (status, Json(e.to_json())).into_response()
         }

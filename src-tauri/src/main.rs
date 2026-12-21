@@ -192,6 +192,14 @@ fn revoke_oauth_client(state: State<AppState>, client_id: String) -> Result<(), 
 }
 
 #[tauri::command]
+fn create_manual_oauth_client(
+    state: State<AppState>,
+    redirect_uri: String,
+) -> Result<serde_json::Value, String> {
+    state.device.create_manual_oauth_client(&redirect_uri)
+}
+
+#[tauri::command]
 fn resolve_approval(state: State<AppState>, id: String, approve: bool) -> Result<(), String> {
     state.device.resolve_approval(&id, approve)
 }
@@ -312,6 +320,7 @@ fn main() {
             rotate_owner_password,
             dismiss_owner_password,
             revoke_oauth_client,
+            create_manual_oauth_client,
             resolve_approval,
             kill_job,
             get_job_output,

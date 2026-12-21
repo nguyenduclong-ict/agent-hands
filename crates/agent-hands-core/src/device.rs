@@ -398,6 +398,17 @@ impl DeviceAgent {
         self.oauth.revoke_client(client_id)
     }
 
+    /// Static OAuth client fallback (owner-created in the UI when
+    /// DCR fails). Returns client_id + secret exactly once.
+    pub fn create_manual_oauth_client(
+        &self,
+        redirect_uri: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.oauth
+            .create_manual_client(redirect_uri)
+            .map_err(|e| e.description)
+    }
+
     pub fn apply_tunnel(self: &Arc<Self>) {
         // Only the gateway machine runs cloudflared. Behind-shared-tunnel
         // devices never download or run it (same token on multiple

@@ -259,6 +259,14 @@
     <div id="g-owner"></div>
     <label>Project mặc định (client không gửi cwd, ví dụ Gemini/ChatGPT, sẽ làm việc ở đây)</label>
     <select id="g-default-project"></select>
+    <h3>Client thủ công (Gemini)</h3>
+    <div class="muted small">Chỉ dùng khi Gemini báo <b>"Automatic registration with this server failed"</b> và đòi nhập Client ID / Client secret: trong Gemini bấm <b>Copy redirect URI</b>, dán vào ô dưới, bấm Tạo client, rồi copy Client ID + Secret hiện ra (chỉ hiện một lần) dán ngược vào Gemini.</div>
+    <label>Redirect URI (từ nút Copy redirect URI của Gemini)</label>
+    <div class="row">
+      <input type="text" id="g-manual-redirect" class="grow mono" placeholder="https://oauth-redirect.googleusercontent.com/r/…">
+      <button class="btn" data-action="create-manual-client">Tạo client</button>
+    </div>
+    <div id="g-manual-result"></div>
     <h3>OAuth client đã kết nối</h3>
     <div id="g-clients"></div>
 
@@ -423,6 +431,7 @@
 const invoke = (window.__TAURI__ && window.__TAURI__.core) ? window.__TAURI__.core.invoke : null;
 const MOCK = !invoke;
 let state = null;
+let manualClientOnce = null; // {client_id, client_secret} shown once after creation
 let revealedKey = null;
 let revealedFileKey = null;
 
@@ -562,6 +571,13 @@ async function call(cmd, args){
     if(cmd==="rotate_owner_password"){mockState.oauth.owner_password_once="ah-owner-MOCK-NEW-MOCK";return mockState.oauth.owner_password_once;}
     if(cmd==="dismiss_owner_password"){mockState.oauth.owner_password_once=null;return null;}
     if(cmd==="revoke_oauth_client"){mockState.oauth.clients=mockState.oauth.clients.filter(c=>c.client_id!==args.clientId);return null;}
+    if(cmd==="create_manual_oauth_client"){
+      const uri=(args.redirectUri||"").trim();
+      if(!/^https:\/\/(oauth-redirect(-sandbox|-test)?\.googleusercontent\.com\/[ra]\/|chatgpt\.com\/(connector_platform_oauth_redirect|connector\/oauth\/))/.test(uri))
+        throw "Redirect URI is not a Google connected-apps / ChatGPT callback (MOCK)";
+      const client={client_id:"ah-client-MOCK-MANUAL",name:"Gemini (thủ công)",approved_at:null,last_used_at:null,manual:true,redirect_uris:[uri]};
+      mockState.oauth.clients.push(client);
+      return {client_id:client.client_id,client_secret:"ah-secret-MOCK-MOCK-MOCK",redirect_uri:uri,name:client.name};}
     if(cmd==="get_job_output") return {job_id:args.id,status:"running",output:"[render] chunk 7/14 done\n[render] chunk 8/14 …",next_offset:1024};
     return null;
   }
@@ -700,12 +716,21 @@ function renderOAuth(s){
       +registered.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+' — '+esc(p.path)+'</option>').join("");
     sel.value=s.default_project_id||"";
   }
+  const manualResult=document.getElementById("g-manual-result");
+  if(manualClientOnce){
+    manualResult.innerHTML='<div class="notice info"><b>Client ID / Secret chỉ hiện một lần</b> — copy dán vào Gemini ngay, đóng khối này là không xem lại được (mất thì thu hồi client và tạo lại).'
+      +'<label>Client ID</label><div class="row"><input type="text" class="grow mono" readonly value="'+esc(manualClientOnce.client_id)+'">'
+      +'<button class="btn secondary" data-action="copy-manual-id">Copy</button></div>'
+      +'<label>Client secret</label><div class="row"><input type="text" class="grow mono" readonly value="'+esc(manualClientOnce.client_secret)+'">'
+      +'<button class="btn secondary" data-action="copy-manual-secret">Copy</button>'
+      +'<button class="btn secondary" data-action="dismiss-manual-client">Đã dán vào Gemini, ẩn đi</button></div></div>';
+  } else manualResult.innerHTML="";
   const clients=oauth.clients||[];
   document.getElementById("g-clients").innerHTML=clients.length
     ? clients.map(c=>'<div class="card" style="margin-bottom:10px"><div class="row"><b>'+esc(c.name||"OAuth client")+'</b>'
       +'<span class="mono small muted">'+esc(c.client_id)+'</span><span class="spacer"></span>'
       +'<button class="btn danger small" data-action="revoke-oauth" data-id="'+esc(c.client_id)+'">Thu hồi</button></div>'
-      +'<div class="muted small">Duyệt lúc '+(c.approved_at?esc(fmtLocal(c.approved_at)):"chưa duyệt")
+      +'<div class="muted small">'+(c.manual?"Client thủ công · ":"")+'Duyệt lúc '+(c.approved_at?esc(fmtLocal(c.approved_at)):"chưa duyệt")
       +' · dùng gần nhất '+(c.last_used_at?esc(fmtLocal(c.last_used_at)):"—")+'</div></div>').join("")
     : '<div class="muted">Chưa có OAuth client nào. Thêm connector trong Gemini/ChatGPT để bắt đầu.</div>';
 }
@@ -1027,6 +1052,16 @@ document.addEventListener("click",e=>{
       call("rotate_owner_password").then(()=>{toast("Đã sinh owner password mới — lưu lại ngay");refresh();})
       .catch(err=>toast("Lỗi: "+err));
   }
+  else if(d.action==="create-manual-client"){
+    const uri=document.getElementById("g-manual-redirect").value.trim();
+    if(!uri){toast("Dán redirect URI từ Gemini trước đã");return;}
+    call("create_manual_oauth_client",{redirectUri:uri}).then(r=>{
+      manualClientOnce=r;toast("Đã tạo client thủ công — copy Client ID/Secret dán vào Gemini");refresh();
+    }).catch(err=>toast("Lỗi: "+err));
+  }
+  else if(d.action==="copy-manual-id") copyText((manualClientOnce||{}).client_id||"","Client ID");
+  else if(d.action==="copy-manual-secret") copyText((manualClientOnce||{}).client_secret||"","Client secret");
+  else if(d.action==="dismiss-manual-client"){manualClientOnce=null;refresh();}
   else if(d.action==="revoke-oauth"){
     if(confirm("Thu hồi OAuth client này? Token của nó mất hiệu lực ngay."))
       call("revoke_oauth_client",{clientId:d.id}).then(()=>{toast("Đã thu hồi client");refresh();})
