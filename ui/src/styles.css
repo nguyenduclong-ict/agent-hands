@@ -150,18 +150,20 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   inset: 0 auto 0 0;
   display: flex;
   flex-direction: column;
-  padding: 14px 10px 10px;
+  /* No top padding: the brand row is exactly as tall as the top bar so the
+     two header borders meet at the same height. */
+  padding: 0 10px 10px;
   background: var(--sidebar);
   border-right: 1px solid var(--border);
   z-index: 10;
 }
 
 .brand-row {
-  height: 46px;
+  height: 56px;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 8px 14px;
+  padding: 0 8px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -954,7 +956,22 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 
 /* ── Tables ──────────────────────────────────────────────────────────────── */
 .table-panel { padding: 0; overflow: hidden; }
-.table-scroll { width: 100%; overflow: auto; }
+/* The list scrolls inside its own panel (sticky header, pagination stays
+   visible) instead of growing the whole page. The offset is the fixed chrome:
+   topbar 56 + content padding 30/56 + page heading ~56 + toolbar ~36 +
+   two page-stack gaps 36 + pagination ~52 ≈ 322. */
+.table-scroll {
+  width: 100%;
+  overflow: auto;
+  max-height: max(240px, calc(100vh - 326px));
+  overscroll-behavior: contain;
+}
+
+/* Time columns stay on one line: "12/22/2026, 01:04:18" must not wrap. */
+td.cell-time { white-space: nowrap; }
+
+/* Keep the selected task's log inside the same viewport as the table. */
+.detail-panel .log-view { max-height: max(200px, calc(100vh - 420px)); }
 
 table { width: 100%; border-collapse: collapse; text-align: left; }
 
@@ -1236,6 +1253,39 @@ tbody tr:hover { background: var(--surface-2); }
   font-size: 12px;
 }
 
+/* ── Connection-test result dialog ──────────────────────────────────────── */
+.test-dialog { width: min(700px, 100%); }
+.test-dialog .modal-title {
+  font-family: var(--font-sans);
+  font-size: 20px;
+  letter-spacing: -0.02em;
+}
+.test-steps { display: flex; flex-direction: column; gap: 8px; }
+.test-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+.test-step > svg { flex: none; margin-top: 1px; }
+.test-step.ok > svg { color: var(--success); }
+.test-step.fail { border-color: rgba(244, 63, 94, 0.3); background: var(--danger-bg); }
+.test-step.fail > svg { color: var(--danger); }
+.test-step > div { min-width: 0; display: grid; gap: 3px; }
+.test-step strong { font-size: 13px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.test-step p {
+  margin: 0;
+  color: var(--subtle);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.test-step.fail p { color: var(--text); }
+.test-actions { display: flex; align-items: center; gap: 8px; }
+
 .log-view {
   max-height: 64vh;
   overflow: auto;
@@ -1431,7 +1481,12 @@ tbody tr:hover { background: var(--surface-2); }
 }
 
 @media (max-width: 760px) {
-  .sidebar { width: 58px; padding: 14px 6px 8px; }
+  .sidebar { width: 58px; padding: 0 6px 8px; }
+  .brand-copy, .version-tag, .nav-caption, .nav-button span, .nav-counter,
+  .sidebar-status div, .sidebar-footer { display: none; }
+  .brand-row { justify-content: center; padding-inline: 0; }
+  .nav-button { justify-content: center; padding: 0; }
+  .sidebar-status { justify-content: center; padding: 11px 0; }
   .main-shell { margin-left: 58px; }
   .content-area { padding: 20px 14px 36px; }
   .topbar { padding: 0 16px; }

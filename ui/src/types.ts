@@ -187,3 +187,15 @@ export interface PageResult<T> {
   page_size: number;
   items: T[];
 }
+
+/** One step of the "Test connection" run (local server, auth, public host). */
+export interface ConnectionTestStep {
+  step: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  steps: ConnectionTestStep[];
+}

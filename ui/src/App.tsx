@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 import type {
   ApprovalRecord,
+  ConnectionTestResult,
   DashboardAnalytics,
   HistoryRecord,
   JobRecord,
@@ -95,6 +96,7 @@ import {
 const DashboardCharts = lazy(() => import("./components/DashboardCharts"));
 const Pagination = lazy(() => import("./components/Pagination"));
 const ToolCallModal = lazy(() => import("./components/ToolCallModal"));
+const ConnectionTestModal = lazy(() => import("./components/ConnectionTestModal"));
 
 type Page = "dashboard" | "connections" | "projects" | "tasks" | "history" | "settings";
 type SettingsTab = "general" | "permissions" | "diagnostics";
@@ -248,12 +250,75 @@ function permissionLabel(value: PermissionMode): string {
   return value === "read-only" ? "Read-only" : value === "full" ? "Full" : "Normal";
 }
 
+/**
+ * Map a status string to a semantic tone. Exact matches win (history uses
+ * `ok`, tasks use `done`, history failures use `auth_failure` — all three
+ * must be distinguishable from the neutral grey), then a keyword fallback
+ * covers compound values like "listening on 127.0.0.1:8765", "not-probed"
+ * or "behind-shared-tunnel".
+ */
+function statusTone(value: unknown): "success" | "warning" | "danger" | "neutral" {
+  const status = String(value ?? "").toLowerCase().trim();
+  if (!status) return "neutral";
+  switch (status) {
+    case "ok":
+    case "done":
+    case "completed":
+    case "success":
+    case "healthy":
+    case "online":
+    case "connected":
+    case "active":
+    case "approved":
+      return "success";
+    case "error":
+    case "failed":
+    case "denied":
+    case "killed":
+    case "offline":
+    case "auth_failure":
+    case "timeout":
+    case "approval_timeout":
+      return "danger";
+    case "running":
+    case "pending":
+    case "waiting":
+    case "paused":
+    case "starting":
+    case "interrupted":
+      return "warning";
+    default:
+      break;
+  }
+  if (/(fail|error|denied|timeout|offline)/.test(status)) return "danger";
+  if (/(listen|healthy|online|connect|success)/.test(status)) return "success";
+  if (/(running|start|wait|paus|pend|download)/.test(status)) return "warning";
+  return "neutral";
+}
+
 function statusClass(value: unknown): string {
-  const status = String(value ?? "").toLowerCase();
-  if (["done", "success", "completed", "healthy", "online", "connected"].some((x) => status.includes(x))) return "status-pill success";
-  if (["failed", "error", "denied", "killed", "offline", "timeout"].some((x) => status.includes(x))) return "status-pill danger";
-  if (["running", "pending", "waiting", "approval", "paused"].some((x) => status.includes(x))) return "status-pill warning";
-  return "status-pill neutral";
+  return `status-pill ${statusTone(value)}`;
+}
+
+/** Shape the `test_connection` payload into the steps the dialog renders. */
+function normalizeConnectionTest(value: unknown): ConnectionTestResult {
+  const record = asRecord(value);
+  const steps = asArray<Record<string, unknown>>(record.steps).map((step) => ({
+    step: asText(step.step, "Step"),
+    ok: Boolean(step.ok),
+    detail: asText(step.detail, ""),
+  }));
+  if (!steps.length) {
+    return {
+      ok: Boolean(record.ok),
+      steps: [{
+        step: "Connection test",
+        ok: Boolean(record.ok),
+        detail: typeof value === "string" ? value : JSON.stringify(value ?? null),
+      }],
+    };
+  }
+  return { ok: Boolean(record.ok), steps };
 }
 
 /** Quiet list reload cadence for Tasks and Tool History (ms). */
@@ -1171,7 +1236,7 @@ function TasksPage({ desktop, onError }: { desktop: boolean; onError: (message: 
                     <td><strong>{asText(job.command, job.id)}</strong><small>{asText(job.cwd)}</small></td>
                     <td><span className={statusClass(job.status)}>{asText(job.status)}</span></td>
                     <td>{job.exit_code ?? "—"}</td>
-                    <td>{formatTimestamp(job.started_at ?? job.started_time)}</td>
+                    <td className="cell-time" title={formatTimestampLong(job.started_at ?? job.started_time)}>{formatTimestamp(job.started_at ?? job.started_time)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1282,7 +1347,7 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
             <tbody>
               {result?.items.map((item) => (
                 <tr key={item.id} className={selected?.id === item.id ? "row-selected" : ""} onClick={() => void choose(item)}>
-                  <td title={formatTimestampLong(item.ts ?? item.time)}>{formatTimestamp(item.ts ?? item.time)}</td>
+                  <td className="cell-time" title={formatTimestampLong(item.ts ?? item.time)}>{formatTimestamp(item.ts ?? item.time)}</td>
                   <td><code>{asText(item.tool)}</code></td>
                   <td>{asText(item.summary)}</td>
                   <td><span className={statusClass(item.status)}>{asText(item.status)}</span></td>
@@ -1637,6 +1702,8 @@ export default function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
+  const [testOpen, setTestOpen] = useState(false);
+  const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
 
   const notify = useCallback((message: string) => {
     setToast(message);
@@ -1721,7 +1788,23 @@ export default function App() {
 
   const togglePause = () => runAction("pause", () => setPaused(!snapshot?.paused), snapshot?.paused ? "MCP resumed." : "MCP paused.");
   const toggleTunnel = () => runAction("tunnel", () => snapshot?.tunnel_enabled ? stopTunnel() : startTunnel(), snapshot?.tunnel_enabled ? "Tunnel stopped." : "Tunnel started.");
-  const runTest = () => runAction("test", () => testConnection(), "Connection test completed.");
+  // Opens the result dialog immediately (spinner), then fills it with the
+  // per-step outcome: local server, auth, tunnel and public hostname.
+  const runTest = async () => {
+    if (!desktop || busy) return;
+    setTestOpen(true);
+    setTestResult(null);
+    setBusy("test");
+    setError(null);
+    try {
+      setTestResult(normalizeConnectionTest(await testConnection()));
+    } catch (cause) {
+      setTestResult({ ok: false, steps: [{ step: "Connection test", ok: false, detail: String(cause) }] });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const closeTest = useCallback(() => setTestOpen(false), []);
 
   const navigate = (next: Page, tab?: SettingsTab) => {
     setPage(next);
@@ -1790,6 +1873,16 @@ export default function App() {
           {page === "settings" ? <SettingsPage snapshot={snapshot} desktop={desktop} onSnapshot={setSnapshot} onError={handleError} initialTab={settingsTab} /> : null}
         </main>
       </div>
+      {testOpen ? (
+        <Suspense fallback={null}>
+          <ConnectionTestModal
+            result={testResult}
+            running={busy === "test"}
+            onRetry={() => void runTest()}
+            onClose={closeTest}
+          />
+        </Suspense>
+      ) : null}
       {toast ? <div className="toast-message"><CheckCircle2 size={15} />{toast}</div> : null}
     </div>
   );
