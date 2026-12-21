@@ -295,9 +295,13 @@ async fn mcp_post(
                     "capabilities":{"tools":{},"resources":{}},
                     "serverInfo":{
                         "name":"agent-hands",
-                        "title":"agent-hands — local MCP hands for AI agents",
+                        "title":"agent-hands",
                         "version":VERSION,
-                        "icons":[{"src":format!("{origin}/icon.png"),"mimeType":"image/png","sizes":["32x32"]}]
+                        "icons":[
+                            {"src":format!("{origin}/icon.png"),"mimeType":"image/png","sizes":["32x32"]},
+                            {"src":format!("{origin}/icon-128.png"),"mimeType":"image/png","sizes":["128x128"]},
+                            {"src":format!("{origin}/icon-256.png"),"mimeType":"image/png","sizes":["256x256"]}
+                        ]
                     },
                     "instructions": build_instructions(&device),
                 }
@@ -609,6 +613,7 @@ async fn oauth_protected_resource(
     let origin = origin(&device, &headers);
     Json(serde_json::json!({
         "resource": format!("{origin}/mcp"),
+        "resource_name": "agent-hands",
         "authorization_servers": [origin],
         "bearer_methods_supported": ["header"],
         "scopes_supported": ["mcp"],
@@ -626,6 +631,7 @@ async fn oauth_authorization_server(
     let origin = origin(&device, &headers);
     Json(serde_json::json!({
         "issuer": origin,
+        "logo_uri": format!("{origin}/icon-256.png"),
         "authorization_response_iss_parameter_supported": true,
         "authorization_endpoint": format!("{origin}/authorize"),
         "token_endpoint": format!("{origin}/token"),
@@ -838,6 +844,21 @@ async fn icon_png() -> impl IntoResponse {
     )
 }
 
+/// Larger variants for connector cards / OAuth logo (HiDPI).
+async fn icon_128_png() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "image/png")],
+        axum::body::Bytes::from_static(include_bytes!("../../../src-tauri/icons/128x128.png")),
+    )
+}
+
+async fn icon_256_png() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "image/png")],
+        axum::body::Bytes::from_static(include_bytes!("../../../src-tauri/icons/128x128@2x.png")),
+    )
+}
+
 #[derive(serde::Deserialize)]
 struct FileQuery {
     path: Option<String>,
@@ -990,6 +1011,8 @@ pub fn router(device: Arc<DeviceAgent>) -> Router {
         )
         .route("/token", post(oauth_token))
         .route("/icon.png", get(icon_png))
+        .route("/icon-128.png", get(icon_128_png))
+        .route("/icon-256.png", get(icon_256_png))
         // A max-size 2 MiB chunk is ~2.8 MB of base64 plus JSON
         // overhead; axum's 2 MB default would reject it.
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))

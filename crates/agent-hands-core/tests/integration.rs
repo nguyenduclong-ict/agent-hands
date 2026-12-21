@@ -116,6 +116,13 @@ async fn health_tools_list_and_call() {
         r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"muse-custom-connector","version":"1"}}}"#,
     );
     assert!(init.contains("agent-hands"), "{init}");
+    // Connector icon metadata: a clean title and three icon sizes, served
+    // below; clients that read serverInfo.icons can show the connector logo.
+    assert!(init.contains(r#""title":"agent-hands""#), "{init}");
+    assert!(
+        init.contains("/icon.png") && init.contains("/icon-128.png") && init.contains("/icon-256.png"),
+        "icon sizes advertised in serverInfo.icons: {init}"
+    );
     assert!(
         init.contains(r#""protocolVersion":"2025-11-25""#),
         "initialize must negotiate a Muse-supported protocol: {init}"
@@ -419,6 +426,15 @@ async fn oauth_gemini_flow_and_new_tools() {
             || as_meta.contains(r#""authorization_response_iss_parameter_supported": true"#),
         "RFC 9207 advertised: {as_meta}"
     );
+    assert!(discovery.contains(r#""resource_name":"agent-hands""#), "{discovery}");
+    assert!(as_meta.contains(r#""logo_uri":"#), "logo_uri in AS metadata: {as_meta}");
+    for icon in ["/icon.png", "/icon-128.png", "/icon-256.png"] {
+        let resp = http_req(port, "GET", icon, "", "");
+        assert!(
+            resp.contains("200") && resp.contains("image/png"),
+            "{icon} not served: {resp}"
+        );
+    }
     // Discovery aliases clients may derive on their own: RFC 9728
     // path-suffixed variants + OIDC fallback. Same metadata as the
     // canonical routes.
@@ -965,6 +981,10 @@ async fn mcp_apps_ui_resources_and_meta() {
     );
     assert!(read.contains("ui/notifications/tool-result"), "{read}");
     assert!(read.contains("tools/call"), "{read}");
+    assert!(
+        read.contains("ui/notifications/size-changed") && read.contains("ResizeObserver"),
+        "widget reports its height to the host: {read}"
+    );
     assert!(!read.contains("https://cdn"), "widget must be self-contained: {read}");
 
     let missing = post_mcp(
