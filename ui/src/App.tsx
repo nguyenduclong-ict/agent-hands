@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   AlertCircle,
@@ -22,16 +22,18 @@ import {
   Pause,
   Play,
   Plus,
-  RefreshCw,
+  RotateCcw,
   Search,
   Settings2,
   Shield,
   ShieldCheck,
+  Sun,
   Terminal,
   Trash2,
   TriangleAlert,
   Wifi,
   X,
+  Moon,
   type LucideIcon,
 } from "lucide-react";
 import type {
@@ -86,10 +88,15 @@ import {
 } from "./lib/tauri";
 
 const DashboardCharts = lazy(() => import("./components/DashboardCharts"));
+const Pagination = lazy(() => import("./components/Pagination"));
+const ToolCallModal = lazy(() => import("./components/ToolCallModal"));
 
 type Page = "dashboard" | "connections" | "projects" | "tasks" | "history" | "settings";
 type SettingsTab = "general" | "permissions" | "diagnostics";
 type ConnectionTab = "network" | "clients";
+
+const DEFAULT_PAGE_SIZE = 20;
+const DASHBOARD_POLL_MS = 30_000;
 
 const navigation: { id: Page; label: string; icon: LucideIcon }[] = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -134,12 +141,93 @@ function formatDuration(value: unknown): string {
   return `${(ms / 1000).toFixed(2)} s`;
 }
 
-function formatTimestamp(value: unknown): string {
-  if (typeof value === "number") {
-    const date = new Date(value > 10_000_000_000 ? value : value * 1000);
-    return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
+/**
+ * The backend stores a pre-rendered UTC string ("2026-12-21 19:40:39 UTC").
+ * Printing it verbatim would show UTC to an owner who lives elsewhere, so
+ * every timestamp is re-derived from the epoch and rendered in the local
+ * timezone of this machine.
+ */
+function toEpochSeconds(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value > 10_000_000_000 ? Math.floor(value / 1000) : value;
   }
-  return asText(value);
+  if (typeof value === "string" && value.trim()) {
+    const text = value.trim();
+    // A string carrying an explicit timezone is an absolute instant.
+    if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(text)) {
+      const parsed = Date.parse(text);
+      return Number.isNaN(parsed) ? null : Math.floor(parsed / 1000);
+    }
+    // "YYYY-MM-DD HH:MM:SS UTC" (or any space-separated stamp) is UTC by
+    // contract, even though Date.parse would read it as local time.
+    const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(text);
+    if (match) {
+      const [, y, mo, d, h, mi, s] = match.map(Number) as unknown as number[];
+      return Math.floor(Date.UTC(y, mo - 1, d, h, mi, s) / 1000);
+    }
+    const parsed = Date.parse(text);
+    return Number.isNaN(parsed) ? null : Math.floor(parsed / 1000);
+  }
+  return null;
+}
+
+const LOCAL_DATE = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+const LOCAL_TIME = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+const LOCAL_DATE_TIME = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+function localTimeZoneName(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
+  } catch {
+    return "local time";
+  }
+}
+
+/** Short form for table cells: "12/21/2026 19:40:39" in local time. */
+function formatTimestamp(value: unknown): string {
+  const epoch = toEpochSeconds(value);
+  if (epoch === null) return "—";
+  const date = new Date(epoch * 1000);
+  return Number.isNaN(date.getTime()) ? "—" : LOCAL_DATE_TIME.format(date);
+}
+
+/** Absolute local instant plus zone, for detail headers. */
+function formatTimestampLong(value: unknown): string {
+  const epoch = toEpochSeconds(value);
+  if (epoch === null) return "—";
+  const date = new Date(epoch * 1000);
+  if (Number.isNaN(date.getTime())) return "—";
+  return `${LOCAL_DATE.format(date)} ${LOCAL_TIME.format(date)} · ${localTimeZoneName()}`;
+}
+
+/** Relative "3m ago" copy, with the absolute local time as the title. */
+function formatRelative(value: unknown): string {
+  const epoch = toEpochSeconds(value);
+  if (epoch === null) return "—";
+  const delta = Math.floor(Date.now() / 1000) - epoch;
+  if (delta < 5) return "just now";
+  if (delta < 60) return `${delta}s ago`;
+  if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
+  if (delta < 86_400) return `${Math.floor(delta / 3600)}h ago`;
+  if (delta < 2_592_000) return `${Math.floor(delta / 86_400)}d ago`;
+  return formatTimestamp(value);
 }
 
 function permissionLabel(value: PermissionMode): string {
@@ -213,24 +301,42 @@ function EmptyChart({ title, description }: { title: string; description: string
   );
 }
 
+function QuietSelect({ id, label, value, onChange, options, disabled }: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: { value: string; label: string }[];
+  disabled?: boolean;
+}) {
+  return (
+    <label className="quiet-select" htmlFor={id}>
+      <span>{label}</span>
+      <select id={id} className="field-select" value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled}>
+        {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+      </select>
+    </label>
+  );
+}
+
 function Dashboard({
   snapshot,
   desktop,
   busy,
-  onRefresh,
   onPause,
   onTunnel,
   onTest,
   onNavigate,
+  lastUpdated,
 }: {
   snapshot: StateSnapshot | null;
   desktop: boolean;
   busy: string | null;
-  onRefresh: () => void;
   onPause: () => void;
   onTunnel: () => void;
   onTest: () => void;
   onNavigate: (page: Page, tab?: SettingsTab) => void;
+  lastUpdated: number | null;
 }) {
   const historyTotal = asNumber(snapshot?.history_total);
   const jobsTotal = asNumber(snapshot?.jobs_total);
@@ -263,7 +369,10 @@ function Dashboard({
 
   return (
     <div className="page-stack">
-      <PageHeading title="Dashboard" description="Monitor agent activity, service health and actions that need attention.">
+      <PageHeading
+        title="Dashboard"
+        description={lastUpdated ? `Monitor agent activity and service health · updated ${new Date(lastUpdated).toLocaleTimeString()}` : "Monitor agent activity, service health and actions that need attention."}
+      >
         <button className="button" onClick={onPause} disabled={!!busy || !snapshot}>
           {busy === "pause" ? <LoaderCircle className="spin" size={15} /> : paused ? <Play size={15} /> : <Pause size={15} />}
           {paused ? "Resume MCP" : "Pause MCP"}
@@ -275,9 +384,6 @@ function Dashboard({
         <button className="button primary" onClick={onTest} disabled={!!busy || !snapshot}>
           {busy === "test" ? <LoaderCircle className="spin" size={15} /> : <Wifi size={15} />}
           Test connection
-        </button>
-        <button className="icon-button" onClick={onRefresh} title="Refresh state" disabled={!!busy}>
-          <RefreshCw size={16} className={busy === "refresh" ? "spin" : ""} />
         </button>
       </PageHeading>
 
@@ -308,14 +414,14 @@ function Dashboard({
       <div className="toolbar analytics-toolbar">
         <span className="subtle-copy">Historical analytics</span>
         <span className="toolbar-spacer" />
-        <label className="subtle-copy" htmlFor="analytics-range">Range</label>
-        <select id="analytics-range" className="field-select" value={days} onChange={(event) => setDays(Number(event.target.value) as 7 | 30)} disabled={!desktop || analyticsLoading}>
-          <option value={7}>Last 7 days</option>
-          <option value={30}>Last 30 days</option>
-        </select>
-        <button className="icon-button" onClick={() => void loadAnalytics()} title="Refresh analytics" disabled={!desktop || analyticsLoading}>
-          <RefreshCw size={15} className={analyticsLoading ? "spin" : ""} />
-        </button>
+        <QuietSelect
+          id="analytics-range"
+          label="Range"
+          value={String(days)}
+          onChange={(value) => setDays(Number(value) as 7 | 30)}
+          options={[{ value: "7", label: "Last 7 days" }, { value: "30", label: "Last 30 days" }]}
+          disabled={!desktop || analyticsLoading}
+        />
       </div>
       {analyticsError ? <div className="error-banner"><AlertCircle size={15} /><span>{analyticsError}</span></div> : null}
       {desktop ? (
@@ -507,9 +613,7 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
   };
   return (
     <div className="page-stack">
-      <PageHeading title="Connections" description="Configure network exposure and inspect how AI clients authenticate.">
-        <button className="button" onClick={onRefresh} disabled={!!busy}><RefreshCw size={15} /> Refresh</button>
-      </PageHeading>
+      <PageHeading title="Connections" description="Configure network exposure and inspect how AI clients authenticate." />
       <div className="tab-bar">
         <button className={tab === "network" ? "active" : ""} onClick={() => setTab("network")}>Network & tunnel</button>
         <button className={tab === "clients" ? "active" : ""} onClick={() => setTab("clients")}>AI clients</button>
@@ -578,7 +682,7 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
               </div>
               <div className="panel-actions">
                 {!revealedApiKey ? <button className="button" onClick={() => void revealSharedKey()} disabled={!!actionBusy}>{actionBusy === "reveal-api-key" ? <LoaderCircle size={14} className="spin" /> : <Eye size={14} />} Reveal API key</button> : <button className="button" onClick={() => setRevealedApiKey("")}><EyeOff size={14} /> Hide key</button>}
-                <button className="button danger-button" onClick={() => void rotateSharedKey()} disabled={!!actionBusy}>{actionBusy === "rotate-api-key" ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />} Regenerate key</button>
+                <button className="button danger-button" onClick={() => void rotateSharedKey()} disabled={!!actionBusy}>{actionBusy === "rotate-api-key" ? <LoaderCircle size={14} className="spin" /> : <RotateCcw size={14} />} Regenerate key</button>
               </div>
               {revealedApiKey ? <><div className="secret-value">{revealedApiKey}</div><div className="panel-actions"><button className="button" onClick={() => void copySecret(revealedApiKey)}><Copy size={14} /> Copy key</button></div></> : null}
               <p className="muted-note">This Bearer key is shared by API-key clients. Regenerating it immediately invalidates the previous key.</p>
@@ -696,12 +800,11 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
   return (
     <div className="page-stack">
       <PageHeading title="Projects" description="Register workspaces, manage trust and set project permission ceilings.">
-        <button className="button" onClick={onRefresh} disabled={!!busy || adding}><RefreshCw size={15} /> Refresh</button>
         <button className="button primary" onClick={() => void registerProject()} disabled={!!busy || adding}>{adding ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />} Register project</button>
       </PageHeading>
       <div className="split-view">
         <section className="panel project-list">
-          <div className="panel-heading"><div><h2>Workspaces</h2><p>{projects.length} projects reported by the agent</p></div></div>
+          <div className="panel-heading"><div><h2>Workspaces</h2><p>{projects.length === 1 ? "1 registered project" : `${projects.length} registered projects`}</p></div></div>
           {projects.map((project) => (
             <button key={project.id} className={`project-list-item ${active?.id === project.id ? "selected" : ""}`} onClick={() => setSelected(project.id)}>
               <FolderKanban size={17} />
@@ -709,7 +812,7 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
               <ChevronRight size={15} />
             </button>
           ))}
-          {!projects.length ? <div className="empty-inline">No projects reported by the agent.</div> : null}
+          {!projects.length ? <div className="empty-inline">No projects yet. Register a folder to add it here.</div> : null}
         </section>
         <section className="panel">
           <div className="panel-heading"><div><h2>{active ? asText(active.name, active.id) : "Project detail"}</h2><p>Selected workspace</p></div></div>
@@ -717,18 +820,17 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
             <>
               <div className="key-value-list">
                 <div><span>Path</span><strong>{asText(active.path)}</strong></div>
-                <div><span>Registration</span><strong>{active.registered === false ? "Discovered" : "Registered"}</strong></div>
                 <div><span>MCP trust</span><strong>{active.mcp_config_changed ? "Config changed · re-trust required" : active.trusted ? "Trusted" : "Not trusted"}</strong></div>
                 <div><span>Default project</span><strong>{snapshot?.default_project_id === active.id ? "Yes" : "No"}</strong></div>
               </div>
               <div className="panel-actions">
-                <button className="button" onClick={() => toggleTrust(active)} disabled={!!busy || active.registered === false}>
+                <button className="button" onClick={() => toggleTrust(active)} disabled={!!busy}>
                   <Shield size={15} /> {active.mcp_config_changed ? "Review & re-trust" : active.trusted ? "Revoke trust" : "Trust MCP config"}
                 </button>
-                <button className="button" onClick={() => onDefault(active)} disabled={!!busy || active.registered === false || snapshot?.default_project_id === active.id}>
+                <button className="button" onClick={() => onDefault(active)} disabled={!!busy || snapshot?.default_project_id === active.id}>
                   Set as default
                 </button>
-                <button className="button danger-button" onClick={() => removeSelected(active)} disabled={!!busy || active.registered === false}>
+                <button className="button danger-button" onClick={() => removeSelected(active)} disabled={!!busy}>
                   <Trash2 size={14} /> Remove
                 </button>
               </div>
@@ -752,7 +854,7 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
                   className="field-select full-width"
                   value={String(active.permission_override ?? "inherit")}
                   onChange={(event) => onPermission(active, event.target.value as ProjectPermissionOverride)}
-                  disabled={!!busy || active.registered === false}
+                  disabled={!!busy}
                 >
                   <option value="inherit">Inherit global</option>
                   <option value="read-only">Read-only</option>
@@ -770,7 +872,6 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
                     <div><strong>Global ceiling applied</strong><span>The saved project preference is capped by the global permission mode. It cannot grant permissions above the global ceiling.</span></div>
                   </div>
                 ) : null}
-                {active.registered === false ? <p className="muted-note">Register this folder before assigning a project-specific permission.</p> : null}
               </div>
             </>
           ) : null}
@@ -787,13 +888,14 @@ function TasksPage({ desktop, onError }: { desktop: boolean; onError: (message: 
   const [output, setOutput] = useState<string>("");
   const [filter, setFilter] = useState("");
   const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!desktop) return;
     setLoading(true);
     try {
-      const next = await getJobs(page, 50, filter);
+      const next = await getJobs(page, pageSize, filter);
       setResult(next);
       setSelected((current) => current ? next.items.find((item) => item.id === current.id) ?? null : null);
     } catch (error) {
@@ -801,7 +903,7 @@ function TasksPage({ desktop, onError }: { desktop: boolean; onError: (message: 
     } finally {
       setLoading(false);
     }
-  }, [desktop, filter, onError, page]);
+  }, [desktop, filter, onError, page, pageSize]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -833,18 +935,14 @@ function TasksPage({ desktop, onError }: { desktop: boolean; onError: (message: 
 
   return (
     <div className="page-stack">
-      <PageHeading title="Tasks" description="Inspect background processes launched through the agent.">
-        <button className="button" onClick={() => void load()} disabled={loading || !desktop}><RefreshCw size={15} className={loading ? "spin" : ""} /> Refresh</button>
-      </PageHeading>
+      <PageHeading title="Tasks" description="Inspect background processes launched through the agent." />
       {!desktop ? <PreviewNotice /> : null}
       <div className="toolbar">
         <select className="field-select" value={filter} onChange={(event) => { setPage(0); setFilter(event.target.value); }}>
           <option value="">All statuses</option><option value="running">Running</option><option value="done">Completed</option><option value="failed">Failed</option><option value="killed">Killed</option>
         </select>
         <span className="toolbar-spacer" />
-        <span className="subtle-copy">{result ? `${result.total} records · page ${page + 1} of ${Math.max(1, Math.ceil(result.total / 50))}` : "No task data loaded"}</span>
-        <button className="button" onClick={() => setPage((current) => Math.max(0, current - 1))} disabled={page === 0 || loading}>Previous</button>
-        <button className="button" onClick={() => setPage((current) => current + 1)} disabled={!result || (page + 1) * 50 >= result.total || loading}>Next</button>
+        {loading ? <span className="inline-loading"><LoaderCircle size={14} className="spin" />Loading</span> : null}
       </div>
       <div className="split-view">
         <section className="panel table-panel">
@@ -857,13 +955,23 @@ function TasksPage({ desktop, onError }: { desktop: boolean; onError: (message: 
                     <td><strong>{asText(job.command, job.id)}</strong><small>{asText(job.cwd)}</small></td>
                     <td><span className={statusClass(job.status)}>{asText(job.status)}</span></td>
                     <td>{job.exit_code ?? "—"}</td>
-                    <td>{formatTimestamp(job.started_time ?? job.started_at)}</td>
+                    <td>{formatTimestamp(job.started_at ?? job.started_time)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
             {!result?.items.length ? <div className="empty-inline">{loading ? "Loading tasks…" : "No tasks for this filter."}</div> : null}
           </div>
+          <Suspense fallback={null}>
+            <Pagination
+              page={page}
+              pageSize={pageSize}
+              total={result?.total ?? 0}
+              onPageChange={setPage}
+              onPageSizeChange={(size) => { setPageSize(size); setPage(0); }}
+              disabled={loading}
+            />
+          </Suspense>
         </section>
         <section className="panel detail-panel">
           <div className="panel-heading"><div><h2>{selected ? asText(selected.command, selected.id) : "Task details"}</h2><p>{selected ? selected.id : "Choose a task from the list"}</p></div>
@@ -883,40 +991,57 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
   const [status, setStatus] = useState("");
   const [principal, setPrincipal] = useState("");
   const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [selected, setSelected] = useState<HistoryRecord | null>(null);
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const detailRequest = useRef(0);
 
   const load = useCallback(async () => {
     if (!desktop) return;
     setLoading(true);
     try {
-      const next = await getHistory(page, 50, query, status, "", principal);
+      const next = await getHistory(page, pageSize, query, status, "", principal);
       setResult(next);
     } catch (error) {
       onError(String(error));
     } finally {
       setLoading(false);
     }
-  }, [desktop, onError, page, principal, query, status]);
+  }, [desktop, onError, page, pageSize, principal, query, status]);
 
   useEffect(() => { void load(); }, [load]);
 
   const choose = async (item: HistoryRecord) => {
+    const requestId = ++detailRequest.current;
     setSelected(item);
     setDetail(null);
+    setDetailError(null);
+    setDetailLoading(true);
     try {
       const next = await getHistoryDetail(item.id);
+      if (requestId !== detailRequest.current) return;
       setDetail(asRecord(next));
     } catch (error) {
-      onError(String(error));
+      if (requestId !== detailRequest.current) return;
+      setDetailError(String(error));
+    } finally {
+      if (requestId === detailRequest.current) setDetailLoading(false);
     }
   };
 
+  const closeDetail = useCallback(() => {
+    detailRequest.current += 1;
+    setSelected(null);
+    setDetail(null);
+    setDetailError(null);
+    setDetailLoading(false);
+  }, []);
+
   return (
     <div className="page-stack">
-      <PageHeading title="Tool History" description="Search recorded MCP calls and inspect their redacted arguments, outputs and errors.">
-        <button className="button" onClick={() => void load()} disabled={loading || !desktop}><RefreshCw size={15} className={loading ? "spin" : ""} /> Refresh</button>
-      </PageHeading>
+      <PageHeading title="Tool History" description="Search recorded MCP calls and inspect their redacted arguments, outputs and errors." />
       {!desktop ? <PreviewNotice /> : null}
       <div className="toolbar">
         <div className="search-field"><Search size={15} /><input value={query} onChange={(event) => { setPage(0); setQuery(event.target.value); }} onKeyDown={(event) => { if (event.key === "Enter") void load(); }} placeholder="Search tool, arguments, path or output" /></div>
@@ -926,9 +1051,7 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
         <input className="field-input principal-filter" value={principal} onChange={(event) => { setPage(0); setPrincipal(event.target.value); }} onKeyDown={(event) => { if (event.key === "Enter") void load(); }} placeholder="Filter principal" />
         <button className="button" onClick={() => void load()} disabled={loading || !desktop}>Search</button>
         <span className="toolbar-spacer" />
-        <span className="subtle-copy">{result ? `${result.total} records · page ${page + 1} of ${Math.max(1, Math.ceil(result.total / 50))}` : "No history data loaded"}</span>
-        <button className="button" onClick={() => setPage((current) => Math.max(0, current - 1))} disabled={page === 0 || loading}>Previous</button>
-        <button className="button" onClick={() => setPage((current) => current + 1)} disabled={!result || (page + 1) * 50 >= result.total || loading}>Next</button>
+        {loading ? <span className="inline-loading"><LoaderCircle size={14} className="spin" />Loading</span> : null}
       </div>
       <section className="panel table-panel">
         <div className="table-scroll">
@@ -937,7 +1060,7 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
             <tbody>
               {result?.items.map((item) => (
                 <tr key={item.id} className={selected?.id === item.id ? "row-selected" : ""} onClick={() => void choose(item)}>
-                  <td>{formatTimestamp(item.time ?? item.ts)}</td>
+                  <td title={formatTimestampLong(item.ts ?? item.time)}>{formatTimestamp(item.ts ?? item.time)}</td>
                   <td><code>{asText(item.tool)}</code></td>
                   <td>{asText(item.principal, "api-key")}</td>
                   <td>{asText(item.summary)}</td>
@@ -949,23 +1072,37 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
           </table>
           {!result?.items.length ? <div className="empty-inline">{loading ? "Loading history…" : "No history records match this filter."}</div> : null}
         </div>
+        <Suspense fallback={null}>
+          <Pagination
+            page={page}
+            pageSize={pageSize}
+            total={result?.total ?? 0}
+            onPageChange={setPage}
+            onPageSizeChange={(size) => { setPageSize(size); setPage(0); }}
+            disabled={loading}
+          />
+        </Suspense>
       </section>
       {selected ? (
-        <div className="detail-overlay" onClick={() => { setSelected(null); setDetail(null); }}>
-          <aside className="detail-drawer" onClick={(event) => event.stopPropagation()}>
-            <div className="panel-heading"><div><h2>{asText(selected.tool, "Tool call")}</h2><p>{formatTimestamp(selected.time ?? selected.ts)}</p></div><button className="icon-button" onClick={() => { setSelected(null); setDetail(null); }} aria-label="Close detail"><X size={17} /></button></div>
-            {detail ? <pre className="log-view">{JSON.stringify(detail, null, 2)}</pre> : <div className="empty-inline">Loading call detail…</div>}
-          </aside>
-        </div>
+        <Suspense fallback={null}>
+          <ToolCallModal
+            record={selected}
+            detail={detail}
+            loading={detailLoading}
+            error={detailError}
+            onClose={closeDetail}
+            formatAbsolute={formatTimestampLong}
+            formatRelative={formatRelative}
+          />
+        </Suspense>
       ) : null}
     </div>
   );
 }
 
-function SettingsPage({ snapshot, desktop, onRefresh, onSnapshot, onError, initialTab }: {
+function SettingsPage({ snapshot, desktop, onSnapshot, onError, initialTab }: {
   snapshot: StateSnapshot | null;
   desktop: boolean;
-  onRefresh: () => void;
   onSnapshot: (next: StateSnapshot) => void;
   onError: (message: string) => void;
   initialTab: SettingsTab;
@@ -1096,9 +1233,7 @@ function SettingsPage({ snapshot, desktop, onRefresh, onSnapshot, onError, initi
 
   return (
     <div className="page-stack">
-      <PageHeading title="Settings" description="Manage application preferences, global permission policy and diagnostics.">
-        <button className="button" onClick={onRefresh} disabled={!desktop}><RefreshCw size={15} /> Refresh</button>
-      </PageHeading>
+      <PageHeading title="Settings" description="Manage application preferences, global permission policy and diagnostics." />
       <div className="tab-bar">
         {(["general", "permissions", "diagnostics"] as SettingsTab[]).map((item) => (
           <button key={item} className={tab === item ? "active" : ""} onClick={() => setTab(item)}>
@@ -1151,7 +1286,7 @@ function SettingsPage({ snapshot, desktop, onRefresh, onSnapshot, onError, initi
                     <button className="button" onClick={() => setRevealedFileKey("")}><EyeOff size={14} /> Hide key</button>
                   )}
                   <button className="button danger-button" onClick={() => void rotateFileKey()} disabled={!desktop || fileKeyBusy}>
-                    {fileKeyBusy ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />} Regenerate key
+                    {fileKeyBusy ? <LoaderCircle size={14} className="spin" /> : <RotateCcw size={14} />} Regenerate key
                   </button>
                 </div>
                 {revealedFileKey ? (
@@ -1220,7 +1355,7 @@ function SettingsPage({ snapshot, desktop, onRefresh, onSnapshot, onError, initi
                 <div><span>Node.js</span><strong>{snapshot?.diagnostics?.node_present ? "Available" : "Not detected"}</strong></div>
                 <div><span>FFmpeg</span><strong>{snapshot?.diagnostics?.ffmpeg_present ? "Available" : "Not detected"}</strong></div>
                 <div><span>Environment source</span><strong>{asText(snapshot?.diagnostics?.env_source)}</strong></div>
-                <div><span>Environment refreshed</span><strong>{asText(snapshot?.diagnostics?.env_harvested_at)}</strong></div>
+                <div><span>Environment refreshed</span><strong>{formatTimestamp(snapshot?.diagnostics?.env_harvested_at)}</strong></div>
                 <div><span>Secret backend</span><strong>{asText(snapshot?.secret_backend)}</strong></div>
                 <div><span>Data storage</span><strong>{asText(snapshot?.data_storage, "Local")}</strong></div>
                 <div><span>Agent version</span><strong>{asText(snapshot?.version)}</strong></div>
@@ -1230,7 +1365,7 @@ function SettingsPage({ snapshot, desktop, onRefresh, onSnapshot, onError, initi
               <div className="panel-heading">
                 <div><h2>MCP server diagnostics</h2><p>Configured servers are not assumed healthy. Probe runs tools/list with a bounded timeout.</p></div>
                 <button className="button" onClick={() => void runMcpProbe()} disabled={!desktop || probingMcp}>
-                  {probingMcp ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
+                  {probingMcp ? <LoaderCircle size={14} className="spin" /> : <RotateCcw size={14} />}
                   {probingMcp ? "Probing…" : "Probe servers"}
                 </button>
               </div>
@@ -1280,23 +1415,26 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [lastUpdated, setLastUpdated] = useState<number | null>(null);
 
   const notify = useCallback((message: string) => {
     setToast(message);
     window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { quiet?: boolean }) => {
     if (!isDesktopRuntime()) return;
-    setBusy("refresh");
+    const quiet = options?.quiet === true;
+    if (!quiet) setBusy("refresh");
     try {
       const next = await getState();
       setSnapshot(next);
       setError(null);
+      setLastUpdated(Date.now());
     } catch (cause) {
-      setError(String(cause));
+      if (!quiet) setError(String(cause));
     } finally {
-      setBusy(null);
+      if (!quiet) setBusy(null);
       setLoading(false);
     }
   }, []);
@@ -1312,6 +1450,30 @@ export default function App() {
     }
     void refresh();
   }, [refresh]);
+
+  // Keep the snapshot fresh without an explicit Refresh control: reload whenever
+  // the window regains focus/visibility and on a slow poll while on the Dashboard.
+  useEffect(() => {
+    if (!desktop) return;
+    const reloadQuietly = () => {
+      if (document.visibilityState === "hidden") return;
+      void refresh({ quiet: true });
+    };
+    window.addEventListener("focus", reloadQuietly);
+    document.addEventListener("visibilitychange", reloadQuietly);
+    return () => {
+      window.removeEventListener("focus", reloadQuietly);
+      document.removeEventListener("visibilitychange", reloadQuietly);
+    };
+  }, [desktop, refresh]);
+
+  useEffect(() => {
+    if (!desktop || page !== "dashboard") return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh({ quiet: true });
+    }, DASHBOARD_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [desktop, page, refresh]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -1389,7 +1551,7 @@ export default function App() {
           <div className="topbar-spacer" />
           <span className={`connection-label ${online ? "connected" : ""}`}><span className="status-dot" />{desktop ? online ? "Connected" : "Local runtime" : "Preview"}</span>
           <button className="icon-button" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} title="Toggle theme" aria-label="Toggle theme">
-            <span>{theme === "dark" ? "☼" : "◐"}</span>
+            {theme === "dark" ? <Moon size={16} /> : <Sun size={16} />}
           </button>
         </header>
 
@@ -1397,12 +1559,12 @@ export default function App() {
           {!desktop ? <PreviewNotice /> : null}
           {error ? <div className="error-banner"><AlertCircle size={16} /><span>{error}</span><button className="icon-button" onClick={() => setError(null)} aria-label="Dismiss error"><X size={15} /></button></div> : null}
           {loading && desktop ? <div className="loading-state"><LoaderCircle size={20} className="spin" /> Loading local agent state…</div> : null}
-          {page === "dashboard" ? <Dashboard snapshot={snapshot} desktop={desktop} busy={busy} onRefresh={() => void refresh()} onPause={() => void togglePause()} onTunnel={() => void toggleTunnel()} onTest={() => void runTest()} onNavigate={navigate} /> : null}
+          {page === "dashboard" ? <Dashboard snapshot={snapshot} desktop={desktop} busy={busy} onPause={() => void togglePause()} onTunnel={() => void toggleTunnel()} onTest={() => void runTest()} onNavigate={navigate} lastUpdated={lastUpdated} /> : null}
           {page === "connections" ? <ConnectionsPage snapshot={snapshot} onTunnel={() => void toggleTunnel()} onTest={() => void runTest()} onRefresh={() => void refresh()} onError={handleError} busy={busy} /> : null}
           {page === "projects" ? <ProjectsPage snapshot={snapshot} onRefresh={refresh} onTrust={(project, trusted) => void runAction("project-trust", () => setProjectTrust(project.id, trusted), trusted ? "Project MCP configuration trusted." : "Project trust revoked.")} onDefault={(project) => void runAction("default", () => setDefaultProject(project.id), "Default project updated.")} onPermission={(project, mode) => void runAction("project-permission", () => setProjectPermission(project.id, mode), "Project permission saved.")} onRemove={(project) => void runAction("remove-project", () => removeProject(project.id), "Project removed from agent-hands.")} onError={handleError} busy={busy} /> : null}
           {page === "tasks" ? <TasksPage desktop={desktop} onError={handleError} /> : null}
           {page === "history" ? <HistoryPage desktop={desktop} onError={handleError} /> : null}
-          {page === "settings" ? <SettingsPage snapshot={snapshot} desktop={desktop} onRefresh={() => void refresh()} onSnapshot={setSnapshot} onError={handleError} initialTab={settingsTab} /> : null}
+          {page === "settings" ? <SettingsPage snapshot={snapshot} desktop={desktop} onSnapshot={setSnapshot} onError={handleError} initialTab={settingsTab} /> : null}
         </main>
       </div>
       {toast ? <div className="toast-message"><CheckCircle2 size={15} />{toast}</div> : null}

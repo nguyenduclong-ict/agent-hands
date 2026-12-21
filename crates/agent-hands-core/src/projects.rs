@@ -1,7 +1,9 @@
-//! Project registry: registered project folders on this device, plus
-//! one-level discovery inside allowed roots. A project is the unit a
-//! coding-agent client works in (cwd); allowed_roots remain the
-//! security boundary underneath.
+//! Project registry: the project folders explicitly registered by the
+//! owner. Folders are only ever listed because they were registered —
+//! nothing is discovered automatically, so what the UI shows and what
+//! `list_projects` returns is exactly the registered set. A project is
+//! the unit a coding-agent client works in (cwd); allowed_roots remain
+//! the security boundary underneath and still govern plain-path access.
 
 use crate::config::{Config, PermissionMode, Project};
 use std::path::{Path, PathBuf};
@@ -115,15 +117,6 @@ fn git_branch(project_path: &Path) -> Option<String> {
     )
 }
 
-fn has_marker(dir: &Path) -> bool {
-    dir.join(".git").exists()
-        || dir.join("AGENTS.md").is_file()
-        || dir.join("CLAUDE.md").is_file()
-        || dir.join("package.json").is_file()
-        || dir.join("Cargo.toml").is_file()
-        || dir.join(".agents").is_dir()
-}
-
 /// Windows canonicalize() returns verbatim paths (\\?\C:\...). Strip
 /// the prefix for storage/display; the plain path is equivalent.
 pub fn display_path(path: &str) -> String {
@@ -178,57 +171,16 @@ pub fn project_value(
     })
 }
 
-/// Registered projects first, then unregistered folders discovered one
-/// level inside the allowed roots (listed for visibility only; they
-/// are not trusted and their MCP servers never run).
+/// The registered projects only. Folders are never discovered
+/// automatically: adding a folder registers exactly that folder, and
+/// its subfolders stay off the list unless registered on their own.
+/// Access to an unregistered path is still governed by allowed_roots.
 pub fn list_projects(cfg: &Config) -> serde_json::Value {
-    let mut out: Vec<serde_json::Value> = cfg
+    let out: Vec<serde_json::Value> = cfg
         .projects
         .iter()
         .map(|p| project_value(p, true, cfg.permission_mode))
         .collect();
-    let registered_paths: Vec<PathBuf> = cfg
-        .projects
-        .iter()
-        .filter_map(|p| Path::new(&p.path).canonicalize().ok())
-        .collect();
-    for root in &cfg.allowed_roots {
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .filter(|p| {
-                !p.file_name()
-                    .map(|n| n.to_string_lossy().starts_with('.'))
-                    .unwrap_or(true)
-            })
-            .filter(|p| has_marker(p))
-            .filter(|p| {
-                let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
-                !registered_paths.contains(&canon) && !crate::guard::is_blocked_path(&canon)
-            })
-            .collect();
-        found.sort();
-        for dir in found {
-            let name = dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let discovered = Project {
-                id: slugify(&name),
-                name,
-                path: dir.to_string_lossy().into_owned(),
-                trusted: false,
-                trusted_config_hash: None,
-                added_at: String::new(),
-                last_opened_at: None,
-                permission_override: None,
-            };
-            out.push(project_value(&discovered, false, cfg.permission_mode));
-        }
-    }
     serde_json::json!({
         "projects": out,
         "allowed_roots": cfg.allowed_roots,
@@ -312,8 +264,21 @@ mod tests {
         );
     }
 
+    fn registered_project(id: &str, path: &Path) -> Project {
+        Project {
+            id: id.into(),
+            name: id.into(),
+            path: path.to_string_lossy().into_owned(),
+            trusted: false,
+            trusted_config_hash: None,
+            added_at: String::new(),
+            last_opened_at: None,
+            permission_override: None,
+        }
+    }
+
     #[test]
-    fn discovery_and_mcp_names_without_env() {
+    fn mcp_names_without_env() {
         let root = tempfile::tempdir().unwrap();
         let proj = root.path().join("my-app");
         std::fs::create_dir_all(proj.join(".agents")).unwrap();
@@ -323,16 +288,15 @@ mod tests {
             r#"{"mcpServers":{"db":{"command":"C:\\Tools\\private-mcp.exe","args":["--token","ARG_SECRET"],"env":{"PRIVATE_TOKEN":"ENV_SECRET"}},"remote":{"url":"https://mcp.example/path?secret=URL_SECRET","headers":{"Authorization":"BEARER_SECRET"}}}}"#,
         )
         .unwrap();
-        let plain = root.path().join("plain-folder");
-        std::fs::create_dir_all(&plain).unwrap();
 
         let mut cfg = Config::default();
         cfg.allowed_roots = vec![root.path().to_string_lossy().into_owned()];
+        cfg.projects = vec![registered_project("my-app", &proj)];
         let listed = list_projects(&cfg);
         let projects = listed["projects"].as_array().unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0]["id"], "my-app");
-        assert_eq!(projects[0]["registered"], false);
+        assert_eq!(projects[0]["registered"], true);
         assert_eq!(projects[0]["trusted"], false);
         assert_eq!(
             projects[0]["mcp_servers"],
@@ -351,6 +315,54 @@ mod tests {
         assert!(!safe_details.contains("URL_SECRET"));
         assert!(!safe_details.contains("BEARER_SECRET"));
         assert!(!safe_details.contains("C:\\\\Tools"));
+    }
+
+    #[test]
+    fn subfolders_are_not_listed_unless_registered() {
+        let root = tempfile::tempdir().unwrap();
+        // A folder with every discovery marker, plus nested children that
+        // also look like projects.
+        let added = root.path().join("app");
+        let child = added.join("packages").join("nested");
+        std::fs::create_dir_all(&child.join(".agents")).unwrap();
+        for dir in [&added, &child] {
+            std::fs::write(dir.join("AGENTS.md"), "# rules").unwrap();
+            std::fs::write(dir.join("package.json"), "{}").unwrap();
+        }
+        std::fs::create_dir_all(added.join(".git")).unwrap();
+        // A sibling that was never registered.
+        let sibling = root.path().join("sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("AGENTS.md"), "# rules").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.allowed_roots = vec![root.path().to_string_lossy().into_owned()];
+        cfg.projects = vec![registered_project("app", &added)];
+
+        let listed = list_projects(&cfg);
+        let projects = listed["projects"].as_array().unwrap();
+        // Exactly the one folder that was registered — no children, no
+        // siblings, even though all of them carry project markers.
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["id"], "app");
+        assert_eq!(projects[0]["registered"], true);
+    }
+
+    #[test]
+    fn no_registered_projects_lists_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let proj = root.path().join("marked-but-unregistered");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("AGENTS.md"), "# rules").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.allowed_roots = vec![root.path().to_string_lossy().into_owned()];
+        let listed = list_projects(&cfg);
+        assert_eq!(listed["projects"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            listed["allowed_roots"],
+            serde_json::json!([root.path().to_string_lossy().into_owned()])
+        );
     }
 }
 

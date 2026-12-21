@@ -39,6 +39,17 @@ export default function DashboardCharts({
   const hasToolActivity = toolDaily.some((bucket) => bucket.calls > 0);
   const hasTaskActivity = totalTasks > 0;
 
+  const axisTick = { fill: "var(--subtle)", fontSize: 11 };
+  const tooltipStyle = {
+    background: "var(--surface-2)",
+    border: "1px solid var(--border-strong)",
+    borderRadius: 8,
+    fontSize: 12,
+    color: "var(--text)",
+    boxShadow: "var(--shadow)",
+  };
+  const legendStyle = { fontSize: 12, paddingTop: 6 };
+
   return (
     <>
       <div className="two-column-grid">
@@ -52,12 +63,12 @@ export default function DashboardCharts({
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={tools} margin={{ top: 8, right: 10, bottom: 0, left: -18 }}>
                   <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="label" tick={{ fill: "var(--subtle)", fontSize: 9 }} tickLine={false} axisLine={false} />
-                  <YAxis allowDecimals={false} tick={{ fill: "var(--subtle)", fontSize: 9 }} tickLine={false} axisLine={false} />
-                  <Tooltip contentStyle={{ background: "var(--surface)", borderColor: "var(--border)", borderRadius: 6, fontSize: 10 }} />
-                  <Legend wrapperStyle={{ fontSize: 10 }} />
-                  <Line type="monotone" dataKey="calls" name="Calls" stroke="var(--accent)" strokeWidth={2} dot={false} />
-                  <Line type="monotone" dataKey="errors" name="Errors" stroke="var(--danger)" strokeWidth={1.8} dot={false} />
+                  <XAxis dataKey="label" tick={axisTick} tickLine={false} axisLine={false} tickMargin={8} />
+                  <YAxis allowDecimals={false} tick={axisTick} tickLine={false} axisLine={false} width={40} />
+                  <Tooltip contentStyle={tooltipStyle} cursor={{ stroke: "var(--border-strong)" }} />
+                  <Legend wrapperStyle={legendStyle} iconType="plainline" />
+                  <Line type="monotone" dataKey="calls" name="Calls" stroke="var(--accent)" strokeWidth={2} dot={false} activeDot={{ r: 4 }} />
+                  <Line type="monotone" dataKey="errors" name="Errors" stroke="var(--danger)" strokeWidth={1.8} dot={false} activeDot={{ r: 4 }} />
                 </LineChart>
               </ResponsiveContainer>
             </div>
@@ -75,10 +86,10 @@ export default function DashboardCharts({
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={tasks} margin={{ top: 8, right: 10, bottom: 0, left: -18 }}>
                   <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="label" tick={{ fill: "var(--subtle)", fontSize: 9 }} tickLine={false} axisLine={false} />
-                  <YAxis allowDecimals={false} tick={{ fill: "var(--subtle)", fontSize: 9 }} tickLine={false} axisLine={false} />
-                  <Tooltip contentStyle={{ background: "var(--surface)", borderColor: "var(--border)", borderRadius: 6, fontSize: 10 }} />
-                  <Legend wrapperStyle={{ fontSize: 10 }} />
+                  <XAxis dataKey="label" tick={axisTick} tickLine={false} axisLine={false} tickMargin={8} />
+                  <YAxis allowDecimals={false} tick={axisTick} tickLine={false} axisLine={false} width={40} />
+                  <Tooltip contentStyle={tooltipStyle} cursor={{ fill: "var(--surface-2)" }} />
+                  <Legend wrapperStyle={legendStyle} iconType="circle" iconSize={8} />
                   <Bar dataKey="done" name="Done" stackId="outcome" fill="var(--success)" />
                   <Bar dataKey="failed" name="Failed" stackId="outcome" fill="var(--danger)" />
                   <Bar dataKey="killed" name="Killed" stackId="outcome" fill="var(--warning)" />
@@ -99,10 +110,10 @@ export default function DashboardCharts({
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={toolFrequency} layout="vertical" margin={{ top: 4, right: 18, bottom: 0, left: 10 }}>
                 <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" horizontal={false} />
-                <XAxis type="number" allowDecimals={false} tick={{ fill: "var(--subtle)", fontSize: 9 }} tickLine={false} axisLine={false} />
-                <YAxis type="category" dataKey="tool" width={125} tick={{ fill: "var(--muted)", fontSize: 9 }} tickLine={false} axisLine={false} />
-                <Tooltip contentStyle={{ background: "var(--surface)", borderColor: "var(--border)", borderRadius: 6, fontSize: 10 }} />
-                <Bar dataKey="calls" name="Calls" fill="var(--accent)" maxBarSize={18} />
+                <XAxis type="number" allowDecimals={false} tick={axisTick} tickLine={false} axisLine={false} />
+                <YAxis type="category" dataKey="tool" width={150} tick={{ fill: "var(--muted)", fontSize: 11.5 }} tickLine={false} axisLine={false} />
+                <Tooltip contentStyle={tooltipStyle} cursor={{ fill: "var(--surface-2)" }} />
+                <Bar dataKey="calls" name="Calls" fill="var(--accent)" maxBarSize={18} radius={[0, 4, 4, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>

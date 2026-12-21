@@ -42,6 +42,9 @@ const MAX_IN_MEMORY: usize = 500;
 #[derive(Debug, Clone, Serialize)]
 pub struct HistorySummary {
     pub id: String,
+    /// Epoch seconds. Clients format this in the viewer's local timezone;
+    /// `time` is only the pre-rendered UTC string kept for exports/logs.
+    pub ts: i64,
     pub time: String,
     pub tool: String,
     pub status: String,
@@ -70,6 +73,7 @@ impl HistorySummary {
         let summary: String = raw.chars().take(120).collect();
         HistorySummary {
             id: e.id.clone(),
+            ts: e.ts,
             time: e.time.clone(),
             tool: e.tool.clone(),
             status: e.status.clone(),

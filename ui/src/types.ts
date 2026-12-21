@@ -31,7 +31,9 @@ export interface JobRecord {
 
 export interface HistoryRecord {
   id: string;
+  /** Pre-rendered UTC string from the backend; prefer `ts` for display. */
   time?: string;
+  /** Epoch seconds — render this in the machine's local timezone. */
   ts?: number;
   tool?: string;
   principal?: string;
