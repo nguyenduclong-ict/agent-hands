@@ -25,13 +25,12 @@
   .pill{font-size:12px;color:var(--muted);white-space:nowrap}
   .pill::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#a19f9d;margin-right:6px}
   .pill.ok::before{background:var(--ok)} .pill.bad::before{background:var(--danger)} .pill.warn::before{background:#d9a400}
-  .layout{flex:1 1 auto;min-height:0;display:flex;align-items:stretch;width:100%;max-width:1180px;margin:0 auto}
+  .layout{flex:1 1 auto;min-height:0;display:flex;align-items:stretch;width:100%}
   nav{flex:0 0 196px;padding:16px 8px 16px 16px;display:flex;flex-direction:column;gap:2px;overflow-y:auto;scrollbar-gutter:stable}
   nav button{background:none;border:none;border-left:3px solid transparent;text-align:left;color:var(--text);padding:6px 10px;cursor:pointer;font-size:13px;font-weight:400;font-family:inherit}
   nav button:hover{background:#efefec}
   nav button.active{border-left-color:var(--accent);background:#efefec;font-weight:600}
   main{flex:1;min-width:0;min-height:0;padding:20px 28px;overflow-y:auto;scrollbar-gutter:stable}
-  section.tab{max-width:880px}
   section.tab{display:none}
   section.tab.active{display:block}
   h2{margin:0 0 18px;font-size:16px;font-weight:600}
@@ -120,8 +119,8 @@
   }
   /* Settings page: form controls keep natural width, project table
      columns fixed, actions inline right. */
-  .settings .desc{color:var(--muted);max-width:720px;margin:0 0 12px}
-  .settings select{width:420px;max-width:100%}
+  .settings .desc{color:var(--muted);margin:0 0 12px}
+  .settings .mode-row select{flex:1 1 420px;width:auto}
   .settings .mode-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
   .settings table.projects{border:1px solid var(--border);table-layout:fixed}
   .settings table.projects th:nth-child(1){width:44%}
@@ -133,6 +132,8 @@
   .settings td.actions{text-align:right;white-space:nowrap}
   .settings td.actions .switch{display:inline-flex;margin:0 10px 0 0;vertical-align:middle}
   .settings .add-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) auto;gap:10px;align-items:start}
+  .path-row{display:flex;gap:8px;align-items:stretch}
+  .path-row input{flex:1 1 auto;min-width:0}
   .settings .roots{color:var(--muted);font-size:12px;margin-top:12px}
   @media (max-width:760px){.settings .add-grid{grid-template-columns:minmax(0,1fr)}}
 </style>
@@ -390,7 +391,7 @@
     </table>
     <label style="margin-top:18px">Thêm project</label>
     <div class="add-grid">
-      <input type="text" id="p-project-path" placeholder="Đường dẫn thư mục, ví dụ C:\Users\Administrator\Desktop\Code\video-tools" spellcheck="false">
+      <div class="path-row"><input type="text" id="p-project-path" placeholder="Đường dẫn thư mục, ví dụ C:\Users\Administrator\Desktop\Code\video-tools" spellcheck="false"><button class="btn secondary" data-action="pick-folder" data-target="p-project-path">Chọn thư mục…</button></div>
       <input type="text" id="p-project-name" placeholder="Tên (để trống thì lấy tên thư mục)" spellcheck="false">
       <button class="btn" id="btn-add-project">Thêm project</button>
     </div>
@@ -426,7 +427,7 @@ let revealedKey = null;
 let revealedFileKey = null;
 
 const mockState = {
-  version:"0.5.0", device_name:"agent-hands-1", port:8765, hostname:"device1.example.com",
+  version:"0.5.1", device_name:"agent-hands-1", port:8765, hostname:"device1.example.com",
   tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
   allowed_roots:["C:\\Users\\ADMIN\\agent-hands-workspace","C:\\Users\\Administrator\\Desktop\\Code"],
   projects:[
@@ -1015,6 +1016,7 @@ document.addEventListener("click",e=>{
     if(jobLogTimer){clearInterval(jobLogTimer);jobLogTimer=null;}
     document.getElementById("j-detail").classList.remove("open");renderJobs();}
   else if(d.action==="kill-job") killJob(d.id);
+  else if(d.action==="pick-folder") pickFolder(d.target);
   else if(d.action==="project-remove") removeProject(d.id);
   else if(d.action==="project-register") addProject(d.path,"");
   else if(d.action==="copy-gemini-url") copyText(document.getElementById("g-mcp-url").value,"MCP URL");
@@ -1041,6 +1043,15 @@ document.addEventListener("change",e=>{
       .catch(err=>{toast("Lỗi: "+err);refresh();});
   }
 });
+async function pickFolder(targetId){
+  const input=document.getElementById(targetId);
+  if(!input) return;
+  if(MOCK){toast("Chọn thư mục chỉ dùng được trong app agent-hands");return;}
+  try{
+    const picked=await call("pick_folder",{current:input.value.trim()||null});
+    if(picked){input.value=picked;input.focus();}
+  }catch(err){toast("Không mở được hộp chọn thư mục: "+err);}
+}
 async function addProject(path,name){
   try{await call("add_project",{path,name:name||null});toast("Đã thêm project");refresh();}
   catch(err){toast("Lỗi thêm project: "+err);}

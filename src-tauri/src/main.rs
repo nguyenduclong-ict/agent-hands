@@ -8,6 +8,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_dialog::DialogExt;
 
 struct AppState {
     device: Arc<DeviceAgent>,
@@ -121,6 +122,34 @@ fn save_permissions(
         _ => PermissionMode::Normal,
     };
     state.device.save_permissions(mode, allowed_roots)
+}
+
+/// Open the OS folder picker (Settings → Thêm project). Returns the
+/// chosen absolute path, or None when the user cancels. Runs on a
+/// blocking thread: the native dialog waits for the user.
+#[tauri::command]
+async fn pick_folder(app: tauri::AppHandle, current: Option<String>) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app.dialog().file().set_title("Chọn thư mục project");
+        if let Some(current) = current.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()) {
+            let path = std::path::PathBuf::from(&current);
+            let start = if path.is_dir() {
+                Some(path)
+            } else {
+                path.parent().map(|p| p.to_path_buf()).filter(|p| p.is_dir())
+            };
+            if let Some(start) = start {
+                dialog = dialog.set_directory(start);
+            }
+        }
+        dialog
+            .blocking_pick_folder()
+            .and_then(|picked| picked.into_path().ok())
+            .map(|path| path.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
@@ -253,6 +282,7 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -274,6 +304,7 @@ fn main() {
             refresh_env,
             test_connection,
             save_permissions,
+            pick_folder,
             add_project,
             remove_project,
             set_project_trust,
