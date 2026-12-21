@@ -32,7 +32,7 @@ Defaults: permission mode **Normal**, **one agent per machine,
 multiple machines sharing one tunnel via a gateway**, private repo
 with tag-triggered CD releases.
 
-## Connect Gemini web / ChatGPT
+## Connect Gemini web / ChatGPT / Grok
 
 1. In the app, tab **Kết nối → Gemini web / ChatGPT (OAuth)**: copy the MCP URL
    (`https://<hostname>/mcp`). There is no owner password: each
@@ -45,16 +45,27 @@ with tag-triggered CD releases.
    client credentials empty — ChatGPT registers via DCR too and
    uses its stable redirect URI (this server returns the RFC 9207
    `iss` parameter ChatGPT requires for it).
+   In Grok, go to **grok.com/connectors → New Connector → Custom**,
+   paste the same URL and leave the credentials empty: Grok registers
+   via DCR and exchanges the code at `grok.com/connectors-oauth-exchange-code/`
+   (built in since v0.6.4). Grok needs a publicly reachable URL, so the
+   Cloudflare tunnel must be running; a stable named hostname avoids the
+   docs' "remove and re-add the connector" step after a tunnel restart.
 3. The app's tab **Kết nối → Yêu cầu kết nối đang chờ** now shows a
    6-digit pairing code for that request (5-minute, single-use,
    cancelled after 5 wrong entries); type it into the authorize
    page. The client receives an access token (1 h) + rotating
    refresh token; revoke a client any time in tab Kết nối.
-4. Pick a **default project** in the same tab: Gemini/ChatGPT send
+4. Pick a **default project** in the same tab: these clients send
    no cwd, so cwd-less calls land in that project.
 5. One connector per hostname: Google binds connectors by hostname,
    and a second connector on the same host can cause 401s. Use a
    distinct hostname per machine/connector.
+6. If a client is refused with `invalid_redirect_uri`, the app lists it
+   under **Kết nối → AI clients → Blocked connection attempts**. Approve
+   the origin (or the whole host) once and retry in the client — no
+   rebuild or restart needed. Owner-added origins are stored in
+   `config.json` (`oauth_extra_redirect_origins`).
 
 Ordinary MCP clients keep using `Authorization: Bearer <api-key>`
 (tab MCP has copy-ready JSON).

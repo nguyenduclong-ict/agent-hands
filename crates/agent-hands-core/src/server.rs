@@ -191,7 +191,7 @@ fn bearer(headers: &HeaderMap) -> PresentedToken<'_> {
     PresentedToken::Token(token)
 }
 
-/// 401/429 with the RFC 9728 pointer OAuth clients (Gemini/ChatGPT) need to
+/// 401/429 with the RFC 9728 pointer OAuth clients (Gemini/ChatGPT/Grok) need to
 /// discover the authorization server.
 fn auth_error(device: &DeviceAgent, headers: &HeaderMap, code: u16) -> axum::response::Response {
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED);
@@ -597,7 +597,7 @@ fn build_instructions(device: &DeviceAgent) -> String {
     text
 }
 
-// ---- OAuth 2.1 (Gemini web connector + ChatGPT plugin) --------------
+// ---- OAuth 2.1 (Gemini / ChatGPT / Grok connectors) ------------------
 
 async fn oauth_protected_resource(
     State(device): State<Arc<DeviceAgent>>,
@@ -666,7 +666,8 @@ async fn oauth_register(
         return (StatusCode::FORBIDDEN, "Host header not allowed").into_response();
     }
     let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-    match device.oauth.register(&parsed) {
+    let origins = device.config().oauth_extra_redirect_origins;
+    match device.oauth.register_with_origins(&parsed, &origins) {
         Ok(value) => (StatusCode::CREATED, Json(value)).into_response(),
         Err(e) => {
             record_oauth_failure(
@@ -786,7 +787,7 @@ async fn oauth_authorize_post(
                 crate::oauth::authorize_page(
                     &req,
                     &pairing_id,
-                    Some("Mã ghép nối chưa đúng hoặc đã hết hạn. Xem mã trong app agent-hands, tab Kết nối; nếu mã đã bị hủy, hãy kết nối lại trong Gemini/ChatGPT."),
+                    Some("Mã ghép nối chưa đúng hoặc đã hết hạn. Xem mã trong app agent-hands, tab Kết nối; nếu mã đã bị hủy, hãy kết nối lại trong Gemini/ChatGPT/Grok."),
                 ),
             )
                 .into_response()

@@ -26,6 +26,7 @@ import {
   Search,
   Settings2,
   Shield,
+  ShieldAlert,
   ShieldCheck,
   Sun,
   Terminal,
@@ -47,11 +48,14 @@ import type {
   PageResult,
   PermissionMode,
   ProjectRecord,
+  RejectedRedirect,
   StateSnapshot,
 } from "./types";
 import {
   addProject,
+  allowOAuthRedirectOrigin,
   cancelPairing,
+  clearOAuthRejectedRedirects,
   createManualOAuthClient,
   deleteTunnelToken,
   getAutostart,
@@ -83,6 +87,7 @@ import {
   revealFileKey,
   regenerateFileKey,
   removeProject,
+  removeOAuthRedirectOrigin,
   revokeOAuthClient,
   saveConnection,
 } from "./lib/tauri";
@@ -527,6 +532,8 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
   const oauth = asRecord(snapshot?.oauth);
   const clients = asArray<Record<string, unknown>>(oauth.clients);
   const pairings = asArray<Record<string, unknown>>(oauth.pending_pairings);
+  const rejectedRedirects = asArray<RejectedRedirect>(oauth.rejected_redirects);
+  const allowedOrigins = asArray<string>(oauth.allowed_redirect_origins);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [deviceName, setDeviceName] = useState(asText(snapshot?.device_name));
   const [port, setPort] = useState(String(snapshot?.port ?? 8765));
@@ -538,6 +545,7 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
   const [revealedApiKey, setRevealedApiKey] = useState("");
   const [manualRedirectUri, setManualRedirectUri] = useState("");
   const [manualClient, setManualClient] = useState<Record<string, unknown> | null>(null);
+  const [newOrigin, setNewOrigin] = useState("");
 
   useEffect(() => {
     setDeviceName(asText(snapshot?.device_name));
@@ -645,6 +653,39 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
       setActionBusy(null);
     }
   };
+
+  // Approve an origin seen in a blocked registration attempt (or typed in).
+  const allowOrigin = async (origin: string) => {
+    const value = origin.trim();
+    if (!value) return;
+    const saved = await performConnectionAction(
+      `allow-origin-${value}`,
+      () => allowOAuthRedirectOrigin(value),
+      `Redirect origin allowed: ${value}. Retry the connection in the client.`,
+    );
+    if (saved) setNewOrigin("");
+  };
+
+  const removeOrigin = async (origin: string) => {
+    await performConnectionAction(
+      `remove-origin-${origin}`,
+      () => removeOAuthRedirectOrigin(origin),
+      `Redirect origin removed: ${origin}.`,
+    );
+  };
+
+  const clearRejected = async () => {
+    await performConnectionAction(
+      "clear-rejected",
+      () => clearOAuthRejectedRedirects(),
+      "Blocked connection attempts cleared.",
+    );
+  };
+
+  /** `host` for a whole-host approval, `host/path` for the exact callback. */
+  const originOf = (entry: RejectedRedirect) =>
+    [asText(entry.host, ""), asText(entry.path, "")].filter(Boolean).join("");
+
   return (
     <div className="page-stack">
       <PageHeading title="Connections" description="Configure network exposure and inspect how AI clients authenticate." />
@@ -739,6 +780,76 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
               }) : <div className="empty-inline"><CircleHelp size={18} />No pending pairings.</div>}
             </section>
           </div>
+          {rejectedRedirects.length ? (
+            <section className="panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Blocked connection attempts</h2>
+                  <p>A client tried to register a callback this server does not accept yet. Allow the origin to let it through — the 6-digit pairing code is still required.</p>
+                </div>
+                <div className="panel-meta">
+                  <span className="live-tag" title="Updates automatically while this page is open"><span className="live-dot" />Live</span>
+                  <span className="count-pill">{rejectedRedirects.length}</span>
+                </div>
+              </div>
+              {rejectedRedirects.map((entry, index) => {
+                const full = originOf(entry);
+                const host = asText(entry.host, "");
+                const clientName = asText(entry.client_name, "");
+                const count = typeof entry.count === "number" ? entry.count : 1;
+                return (
+                  <div className="simple-list-row" key={`${full}-${index}`}>
+                    <ShieldAlert size={16} />
+                    <div>
+                      <strong>{full || "Unknown redirect"}</strong>
+                      <span>
+                        {clientName ? `${clientName} · ` : ""}
+                        {count > 1 ? `${count} attempts · ` : ""}
+                        last seen {formatRelative(entry.last_seen)}
+                      </span>
+                    </div>
+                    <button className="button" disabled={!!actionBusy} onClick={() => void allowOrigin(full)}>Allow this origin</button>
+                    {entry.path ? (
+                      <button className="button" disabled={!!actionBusy} title="Allow any path on this host (less strict)" onClick={() => void allowOrigin(host)}>Allow whole host</button>
+                    ) : null}
+                  </div>
+                );
+              })}
+              <div className="panel-actions">
+                <button className="button" disabled={!!actionBusy} onClick={() => void clearRejected()}>Clear list</button>
+              </div>
+              <p className="muted-note">Blocked attempts are kept in memory only (1 h). The durable record stays in Tool History as <code>auth_failure</code>.</p>
+            </section>
+          ) : null}
+          <section className="panel">
+            <div className="panel-heading"><div><h2>OAuth redirect origins</h2><p>Where an authorization code may be delivered. Built-in clients are always allowed; add an origin only for a client you trust.</p></div></div>
+            <div className="origin-chips">
+              {["oauth-redirect.googleusercontent.com", "chatgpt.com", "grok.com"].map((host) => (
+                <span className="origin-chip builtin" key={host} title="Built in"><ShieldCheck size={12} />{host}</span>
+              ))}
+              {allowedOrigins.map((origin) => (
+                <span className="origin-chip" key={origin}>
+                  {origin}
+                  <button className="origin-remove" aria-label={`Remove ${origin}`} title="Remove" disabled={!!actionBusy} onClick={() => void removeOrigin(origin)}><X size={12} /></button>
+                </span>
+              ))}
+              {!allowedOrigins.length ? <span className="muted-note">No owner-added origins yet.</span> : null}
+            </div>
+            <div className="inline-field origin-add">
+              <input
+                className="field-input"
+                style={{ flex: "1 1 260px" }}
+                value={newOrigin}
+                onChange={(event) => setNewOrigin(event.target.value)}
+                onKeyDown={(event) => { if (event.key === "Enter") void allowOrigin(newOrigin); }}
+                placeholder="example.com or example.com/oauth-callback"
+                disabled={!!actionBusy}
+              />
+              <button className="button" onClick={() => void allowOrigin(newOrigin)} disabled={!!actionBusy || !newOrigin.trim()}>Add origin</button>
+              <button className="button" title="Allow any path on grok.com" onClick={() => void allowOrigin("grok.com")} disabled={!!actionBusy}>Add Grok</button>
+            </div>
+            <p className="muted-note">Hosts are matched exactly (no wildcards); <code>example.com/oauth</code> also covers paths under it. Loopback (<code>localhost:3000</code>) is accepted over http for local development only.</p>
+          </section>
           <section className="panel">
             <div className="panel-heading"><div><h2>Connected OAuth clients</h2><p>Revoke clients to remove their authorization codes and tokens immediately.</p></div><span className="count-pill">{clients.length}</span></div>
             {clients.length ? clients.map((client, index) => {
@@ -752,7 +863,7 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
             }) : <div className="empty-inline"><CircleHelp size={18} />No OAuth clients registered.</div>}
           </section>
           <section className="panel">
-            <div className="panel-heading"><div><h2>Manual OAuth client</h2><p>Fallback for clients that cannot complete dynamic registration. The secret is returned once.</p></div></div>
+            <div className="panel-heading"><div><h2>Manual OAuth client</h2><p>Fallback for clients that cannot complete dynamic registration (Gemini, ChatGPT, Grok). The secret is returned once.</p></div></div>
             <div className="inline-field">
               <input className="field-input" style={{ flex: "1 1 320px" }} value={manualRedirectUri} onChange={(event) => setManualRedirectUri(event.target.value)} placeholder="https://oauth-redirect.googleusercontent.com/r/..." disabled={!!actionBusy} />
               <button className="button primary" onClick={() => void createManualClient()} disabled={!!actionBusy || !manualRedirectUri.trim()}>{actionBusy === "create-manual-client" ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />} Create client</button>

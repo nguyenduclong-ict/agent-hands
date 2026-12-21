@@ -439,8 +439,41 @@ impl DeviceAgent {
         redirect_uri: &str,
     ) -> Result<serde_json::Value, String> {
         self.oauth
-            .create_manual_client(redirect_uri)
+            .create_manual_client_with_origins(
+                redirect_uri,
+                &self.config().oauth_extra_redirect_origins,
+            )
             .map_err(|e| e.description)
+    }
+
+    /// Owner-approved OAuth redirect origins (beyond the built-in
+    /// Gemini / ChatGPT / Grok allowlist). Adding one only widens where an
+    /// authorization code may be delivered; every new client still needs
+    /// the 6-digit pairing approval.
+    pub fn allow_oauth_redirect_origin(&self, origin: &str) -> Result<(), String> {
+        crate::config::validate_redirect_origin(origin)?;
+        let normalized = origin.trim().trim_end_matches('/').to_string();
+        let mut cfg = self.config.write().unwrap();
+        if !cfg
+            .oauth_extra_redirect_origins
+            .iter()
+            .any(|o| o.eq_ignore_ascii_case(&normalized))
+        {
+            cfg.oauth_extra_redirect_origins.push(normalized);
+        }
+        self.persist_config(&cfg)
+    }
+
+    pub fn remove_oauth_redirect_origin(&self, origin: &str) -> Result<(), String> {
+        let target = origin.trim().trim_end_matches('/');
+        let mut cfg = self.config.write().unwrap();
+        cfg.oauth_extra_redirect_origins
+            .retain(|o| !o.eq_ignore_ascii_case(target));
+        self.persist_config(&cfg)
+    }
+
+    pub fn clear_oauth_rejected_redirects(&self) {
+        self.oauth.clear_rejected_redirects();
     }
 
     pub fn apply_tunnel(self: &Arc<Self>) {
@@ -2535,6 +2568,8 @@ impl DeviceAgent {
                 },
                 "pending_pairings": self.oauth.pairings_snapshot(),
                 "clients": self.oauth.clients_snapshot(),
+                "rejected_redirects": self.oauth.rejected_redirects_snapshot(),
+                "allowed_redirect_origins": cfg.oauth_extra_redirect_origins,
             },
             "plans": self.sessions.plans_snapshot(),
             "global_mcp_servers": crate::mcp_client::parse_config_file(
@@ -2710,6 +2745,58 @@ mod tests {
         )
         .unwrap();
         (DeviceAgent::new(dir.clone()), dir)
+    }
+
+    #[tokio::test]
+    async fn oauth_redirect_origin_approval_and_snapshot() {
+        let (device, _dir) = temp_device("oauth-origins", serde_json::json!({}));
+
+        // An unknown callback is blocked and surfaced for the UI.
+        let body = serde_json::json!({
+            "redirect_uris": ["https://connectors.example.com/cb"],
+            "client_name": "Future Client",
+        });
+        let err = device
+            .oauth
+            .register_with_origins(&body, &device.config().oauth_extra_redirect_origins)
+            .unwrap_err();
+        assert_eq!(err.error, "invalid_redirect_uri");
+        let rejected = device.state_snapshot()["oauth"]["rejected_redirects"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            rejected
+                .iter()
+                .any(|r| r["host"] == "connectors.example.com" && r["path"] == "/cb"),
+            "{rejected:?}"
+        );
+
+        // The owner approves it; the snapshot lists it and registration passes.
+        device
+            .allow_oauth_redirect_origin("connectors.example.com")
+            .unwrap();
+        assert_eq!(
+            device.state_snapshot()["oauth"]["allowed_redirect_origins"],
+            serde_json::json!(["connectors.example.com"])
+        );
+        device
+            .oauth
+            .register_with_origins(&body, &device.config().oauth_extra_redirect_origins)
+            .unwrap();
+
+        // Invalid origins are refused, removal persists, clear empties the list.
+        assert!(device.allow_oauth_redirect_origin("*").is_err());
+        assert!(device.allow_oauth_redirect_origin("http://x.example.com").is_err());
+        device
+            .remove_oauth_redirect_origin("connectors.example.com")
+            .unwrap();
+        assert!(device.config().oauth_extra_redirect_origins.is_empty());
+        device.clear_oauth_rejected_redirects();
+        assert!(device.state_snapshot()["oauth"]["rejected_redirects"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

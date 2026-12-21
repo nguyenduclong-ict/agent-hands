@@ -1,7 +1,7 @@
-//! OAuth 2.1 authorization server for Gemini web custom connectors
-//! and ChatGPT plugins (custom MCP servers).
+//! OAuth 2.1 authorization server for Gemini web custom connectors,
+//! ChatGPT plugins and Grok custom MCP connectors.
 //!
-//! Both are OAuth clients: with Client ID/Secret left empty they
+//! All three are OAuth clients: with Client ID/Secret left empty they
 //! register themselves via Dynamic Client Registration (RFC 7591), then
 //! run Authorization Code + PKCE S256 against `/authorize`, where the
 //! machine owner approves with a 6-digit pairing code shown in the
@@ -9,6 +9,11 @@
 //! Authorization responses carry the RFC 9207 `iss` parameter,
 //! which lets ChatGPT use its stable redirect URI. Bearer API-key auth
 //! stays in parallel for Emi / ordinary MCP clients.
+//!
+//! Redirect URIs are restricted to a built-in allowlist (Google,
+//! ChatGPT, Grok). The owner can additionally approve an origin from
+//! the app when a client is blocked; blocked attempts are kept in RAM
+//! so the UI can offer a one-click approval.
 //!
 //! Storage: `<data_dir>/oauth.json`, atomic tmp+rename, 0600 on Unix.
 //! Client secrets, authorization codes and tokens are stored only as
@@ -29,6 +34,9 @@ const ACCESS_TTL_SECS: i64 = 3600;
 const REFRESH_TTL_SECS: i64 = 30 * 24 * 3600;
 const PAIRING_TTL_SECS: i64 = 300;
 const PAIRING_MAX_ATTEMPTS: usize = 5;
+/// Blocked-redirect list: keep the most recent attempts only.
+const REJECTED_MAX: usize = 20;
+const REJECTED_TTL_SECS: i64 = 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Client {
@@ -143,6 +151,21 @@ pub struct OAuthStore {
     data: Mutex<OAuthData>,
     pendings: Mutex<Vec<PendingPairing>>,
     register_attempts: Mutex<Vec<Instant>>,
+    /// Redirect URIs blocked by the allowlist, kept RAM-only so the owner
+    /// can approve the exact origin from the desktop UI. Sanitized to
+    /// host+path (no query/fragment/userinfo). The durable audit trail
+    /// remains the `auth_failure` history row.
+    rejected_redirects: Mutex<Vec<RejectedRedirect>>,
+}
+
+/// One blocked DCR/manual-client redirect attempt.
+#[derive(Debug, Clone, Serialize)]
+pub struct RejectedRedirect {
+    pub host: String,
+    pub path: String,
+    pub client_name: String,
+    pub count: u32,
+    pub last_seen: i64,
 }
 
 fn sha256_hex(s: &str) -> String {
@@ -255,12 +278,14 @@ fn html_escape(s: &str) -> String {
 }
 
 /// Redirect URIs accepted at Dynamic Client Registration: Google's
-/// OAuth redirect hosts for Gemini connected apps, and ChatGPT's
-/// plugin callbacks (the stable redirect, used because this server
-/// returns the RFC 9207 `iss` parameter, plus the callback-ID form).
-/// Anything else — other hosts, other paths on those hosts,
-/// userinfo, fragments — is rejected so a registered client can
-/// only ever receive codes at Gemini/ChatGPT.
+/// OAuth redirect hosts for Gemini connected apps, ChatGPT's plugin
+/// callbacks (the stable redirect, used because this server returns
+/// the RFC 9207 `iss` parameter, plus the callback-ID form), and
+/// Grok's custom-MCP connector callback. Anything else — other
+/// hosts, other paths on those hosts, userinfo, fragments — is
+/// rejected so a registered client can only ever receive codes at
+/// Gemini/ChatGPT/Grok. The owner can additionally approve an origin
+/// in the app (see `redirect_origin_allowed`).
 fn redirect_uri_allowed(uri: &str) -> bool {
     let Some(rest) = uri.strip_prefix("https://") else {
         return false;
@@ -294,8 +319,67 @@ fn redirect_uri_allowed(uri: &str) -> bool {
                 None => false,
             }
         }
+        // Grok custom MCP connector (grok.com/connectors). The web
+        // connector exchanges the code at this exact path.
+        "grok.com" => {
+            path == "/connectors-oauth-exchange-code" || path == "/connectors-oauth-exchange-code/"
+        }
         _ => false,
     }
+}
+
+/// Does `path` match an optional owner-approved path prefix? A prefix
+/// matches the exact path or a deeper path under it, so
+/// `/connectors-oauth-exchange-code` covers `…/` and `…/step2`.
+fn path_prefix_matches(path: &str, prefix: Option<&str>) -> bool {
+    match prefix {
+        None => true,
+        Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}/")),
+    }
+}
+
+/// Owner-approved origins beyond the built-in allowlist. Entries are
+/// `host` / `host/path-prefix` (https) or a loopback
+/// `localhost:PORT` / `127.0.0.1:PORT` / `[::1]:PORT` (http), parsed
+/// by `config::parse_redirect_origin`. The host must match exactly —
+/// no suffix or wildcard matching — so `grok.com.evil.com` and
+/// `evil-grok.com` never qualify.
+fn redirect_origin_allowed(uri: &str, origins: &[String]) -> bool {
+    if uri.contains('#') || uri.contains('@') {
+        return false;
+    }
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    origins.iter().any(|raw| {
+        let Ok(entry) = crate::config::parse_redirect_origin(raw) else {
+            return false;
+        };
+        match entry {
+            crate::config::RedirectOrigin::Https { host, path: prefix } => {
+                scheme == "https"
+                    && authority.eq_ignore_ascii_case(&host)
+                    && path_prefix_matches(&path, prefix.as_deref())
+            }
+            crate::config::RedirectOrigin::Loopback {
+                authority: want,
+                path: prefix,
+            } => {
+                scheme == "http"
+                    && authority.eq_ignore_ascii_case(&want)
+                    && path_prefix_matches(&path, prefix.as_deref())
+            }
+        }
+    })
+}
+
+/// Built-in allowlist OR an owner-approved origin.
+fn redirect_uri_allowed_with(uri: &str, origins: &[String]) -> bool {
+    redirect_uri_allowed(uri) || redirect_origin_allowed(uri, origins)
 }
 
 #[derive(Debug)]
@@ -328,10 +412,11 @@ impl OAuthError {
     }
 }
 
-/// Host+path of a URI for history diagnosis: query, fragment and
-/// userinfo are stripped (they can carry codes/secrets), length
-/// capped. `https://evil.example.com/r/x?code=…` → `host=evil.example.com path=/r/x`.
-fn history_uri(uri: &str) -> String {
+/// Host+path of a URI, with query, fragment and userinfo stripped (they
+/// can carry codes/secrets) and length capped. Shared by the history
+/// diagnosis string and the blocked-redirect list.
+/// `https://evil.example.com/r/x?code=…` → `("evil.example.com", "/r/x")`.
+fn split_host_path(uri: &str) -> (String, String) {
     let rest = uri
         .strip_prefix("https://")
         .or_else(|| uri.strip_prefix("http://"))
@@ -348,7 +433,13 @@ fn history_uri(uri: &str) -> String {
             .take(80)
             .collect()
     };
-    format!("host={} path={}", clean(host), clean(&path))
+    (clean(host), clean(&path))
+}
+
+/// Sanitized host+path for history diagnosis.
+fn history_uri(uri: &str) -> String {
+    let (host, path) = split_host_path(uri);
+    format!("host={host} path={path}")
 }
 
 /// Attacker-controlled short string (auth method, grant type) for
@@ -378,6 +469,7 @@ impl OAuthStore {
             data: Mutex::new(data),
             pendings: Mutex::new(Vec::new()),
             register_attempts: Mutex::new(Vec::new()),
+            rejected_redirects: Mutex::new(Vec::new()),
         };
         store.prune();
         store.persist();
@@ -471,7 +563,11 @@ impl OAuthStore {
     }
 
     /// RFC 7591 dynamic client registration.
-    pub fn register(&self, body: &serde_json::Value) -> Result<serde_json::Value, OAuthError> {
+    pub fn register_with_origins(
+        &self,
+        body: &serde_json::Value,
+        origins: &[String],
+    ) -> Result<serde_json::Value, OAuthError> {
         {
             let mut attempts = self.register_attempts.lock().unwrap();
             let now = Instant::now();
@@ -501,15 +597,36 @@ impl OAuthStore {
                     .with_history("invalid_redirect_uri redirect_uris_missing"),
             );
         }
-        for uri in &redirect_uris {
-            if !redirect_uri_allowed(uri) {
-                return Err(OAuthError::new(
-                    400,
-                    "invalid_redirect_uri",
-                    format!("Redirect URI is not a Google connected-apps callback: {uri}"),
-                )
-                .with_history(format!("invalid_redirect_uri {}", history_uri(uri))));
+        // A registration body may carry several redirect URIs; collect every
+        // blocked one so the owner can approve them all in a single pass.
+        let client_name: String = body
+            .get("client_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        let blocked: Vec<&String> = redirect_uris
+            .iter()
+            .filter(|uri| !redirect_uri_allowed_with(uri, origins))
+            .collect();
+        if !blocked.is_empty() {
+            for uri in &blocked {
+                self.record_rejected_redirect(uri, &client_name);
             }
+            let first = blocked[0];
+            return Err(OAuthError::new(
+                400,
+                "invalid_redirect_uri",
+                format!(
+                    "Redirect URI is not an allowed client callback (Gemini / ChatGPT / Grok): {first}"
+                ),
+            )
+            .with_history(format!(
+                "invalid_redirect_uri {} blocked={}",
+                history_uri(first),
+                blocked.len()
+            )));
         }
         let auth_method = body
             .get("token_endpoint_auth_method")
@@ -536,17 +653,10 @@ impl OAuthStore {
         } else {
             Some(random_token("ah-secret-"))
         };
-        let name: String = body
-            .get("client_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .chars()
-            .take(120)
-            .collect();
         let (client_id, now) = self.insert_client(
             redirect_uris.clone(),
             &auth_method,
-            name,
+            client_name,
             secret.as_deref(),
             false,
         )?;
@@ -563,6 +673,12 @@ impl OAuthStore {
             out["client_secret_expires_at"] = serde_json::json!(0);
         }
         Ok(out)
+    }
+
+    /// Test/back-compat entry point: no owner-approved extra origins.
+    #[cfg(test)]
+    pub fn register(&self, body: &serde_json::Value) -> Result<serde_json::Value, OAuthError> {
+        self.register_with_origins(body, &[])
     }
 
     /// Insert a client (DCR or manual), enforcing MAX_CLIENTS by
@@ -621,25 +737,30 @@ impl OAuthStore {
     /// when DCR fails: Gemini then asks for a manual Client ID /
     /// Secret and shows a "Copy redirect URI" button — the owner
     /// pastes that URI here and copies the generated pair back.
-    /// The redirect URI passes the same Google/ChatGPT allowlist
-    /// as DCR. The secret is returned exactly once (hash stored).
-    pub fn create_manual_client(
+    /// The redirect URI passes the same built-in allowlist (plus any
+    /// owner-approved origins) as DCR. The secret is returned exactly
+    /// once (hash stored).
+    pub fn create_manual_client_with_origins(
         &self,
         redirect_uri: &str,
+        origins: &[String],
     ) -> Result<serde_json::Value, OAuthError> {
         let redirect_uri = redirect_uri.trim();
-        if !redirect_uri_allowed(redirect_uri) {
+        if !redirect_uri_allowed_with(redirect_uri, origins) {
+            self.record_rejected_redirect(redirect_uri, "manual client");
             return Err(OAuthError::new(
                 400,
                 "invalid_redirect_uri",
-                "Redirect URI is not a Google connected-apps / ChatGPT callback",
+                "Redirect URI is not an allowed client callback (Gemini / ChatGPT / Grok)",
             )
             .with_history(format!(
                 "invalid_redirect_uri manual {}",
                 history_uri(redirect_uri)
             )));
         }
-        let name = if redirect_uri.contains("chatgpt.com") {
+        let name = if redirect_uri.contains("grok.com") {
+            "Grok (thủ công)"
+        } else if redirect_uri.contains("chatgpt.com") {
             "ChatGPT (thủ công)"
         } else {
             "Gemini (thủ công)"
@@ -658,6 +779,66 @@ impl OAuthStore {
             "redirect_uri": redirect_uri,
             "name": name,
         }))
+    }
+
+    /// Test/back-compat entry point: no owner-approved extra origins.
+    #[cfg(test)]
+    pub fn create_manual_client(
+        &self,
+        redirect_uri: &str,
+    ) -> Result<serde_json::Value, OAuthError> {
+        self.create_manual_client_with_origins(redirect_uri, &[])
+    }
+
+    /// Remember a blocked redirect so the owner can approve it in the UI.
+    fn record_rejected_redirect(&self, uri: &str, client_name: &str) {
+        let (host, path) = split_host_path(uri);
+        if host.is_empty() {
+            return;
+        }
+        let now = crate::util::now_unix();
+        let mut list = self.rejected_redirects.lock().unwrap();
+        list.retain(|r| now - r.last_seen < REJECTED_TTL_SECS);
+        if let Some(entry) = list.iter_mut().find(|r| r.host == host && r.path == path) {
+            entry.count = entry.count.saturating_add(1);
+            entry.last_seen = now;
+            if !client_name.is_empty() {
+                entry.client_name = client_name.to_string();
+            }
+            return;
+        }
+        if list.len() >= REJECTED_MAX {
+            list.remove(0);
+        }
+        list.push(RejectedRedirect {
+            host,
+            path,
+            client_name: client_name.to_string(),
+            count: 1,
+            last_seen: now,
+        });
+    }
+
+    /// Blocked redirect attempts for the desktop UI (RAM-only, newest last).
+    pub fn rejected_redirects_snapshot(&self) -> Vec<serde_json::Value> {
+        let now = crate::util::now_unix();
+        let mut list = self.rejected_redirects.lock().unwrap();
+        list.retain(|r| now - r.last_seen < REJECTED_TTL_SECS);
+        list.iter()
+            .map(|r| {
+                serde_json::json!({
+                    "host": r.host,
+                    "path": r.path,
+                    "client_name": r.client_name,
+                    "count": r.count,
+                    "last_seen": r.last_seen,
+                })
+            })
+            .collect()
+    }
+
+    pub fn clear_rejected_redirects(&self) {
+        self.rejected_redirects.lock().unwrap().clear();
     }
 
     fn find_client(&self, client_id: &str) -> Option<Client> {
@@ -688,7 +869,7 @@ impl OAuthStore {
         let client_id = params.get("client_id").cloned().unwrap_or_default();
         let Some(client) = self.find_client(&client_id) else {
             return Err(plain(
-                "Unknown OAuth client. Reconnect the app in Gemini/ChatGPT.",
+                "Unknown OAuth client. Reconnect the app in Gemini/ChatGPT/Grok.",
                 "invalid_client unknown_client".to_string(),
             ));
         };
@@ -772,7 +953,7 @@ impl OAuthStore {
             return Err(OAuthError::new(
                 401,
                 "access_denied",
-                "Pairing request expired or cancelled; reconnect in Gemini/ChatGPT",
+                "Pairing request expired or cancelled; reconnect in Gemini/ChatGPT/Grok",
             )
             .with_history("access_denied pairing_not_found"));
         };
@@ -781,7 +962,7 @@ impl OAuthStore {
             return Err(OAuthError::new(
                 401,
                 "access_denied",
-                "Pairing code expired; reconnect in Gemini/ChatGPT",
+                "Pairing code expired; reconnect in Gemini/ChatGPT/Grok",
             )
             .with_history("access_denied pairing_expired"));
         }
@@ -806,7 +987,7 @@ impl OAuthStore {
             return Err(OAuthError::new(
                 401,
                 "access_denied",
-                "Too many wrong pairing codes; reconnect in Gemini/ChatGPT",
+                "Too many wrong pairing codes; reconnect in Gemini/ChatGPT/Grok",
             )
             .with_history("access_denied pairing_code_wrong_limit"));
         }
@@ -1284,7 +1465,7 @@ pub fn authorize_page(req: &AuthorizeRequest, pairing_id: &str, error: Option<&s
          <button type=\"submit\" style=\"padding:8px 18px\">Cho phép kết nối</button>\
          </form>\
          <p style=\"color:#666;font-size:13px\">Mã chỉ sống 5 phút và dùng một lần. \
-         Không nhập nếu bạn không vừa thêm connector trong Gemini/ChatGPT.</p>\
+         Không nhập nếu bạn không vừa thêm connector trong Gemini/ChatGPT/Grok.</p>\
          </body></html>",
         client = html_escape(&client_label),
         client_id = html_escape(&req.client_id),
@@ -1381,6 +1562,222 @@ mod tests {
         assert!(!redirect_uri_allowed(
             "http://chatgpt.com/connector_platform_oauth_redirect"
         ));
+        // Grok custom MCP connector: exact exchange path, either slash form.
+        assert!(redirect_uri_allowed(
+            "https://grok.com/connectors-oauth-exchange-code/"
+        ));
+        assert!(redirect_uri_allowed(
+            "https://grok.com/connectors-oauth-exchange-code"
+        ));
+        assert!(!redirect_uri_allowed("https://grok.com/"));
+        assert!(!redirect_uri_allowed(
+            "https://grok.com/connectors-oauth-exchange-code/extra"
+        ));
+        assert!(!redirect_uri_allowed("https://grok.com/other"));
+        assert!(!redirect_uri_allowed(
+            "https://grok.com.evil.example.com/connectors-oauth-exchange-code/"
+        ));
+        assert!(!redirect_uri_allowed(
+            "https://evil.example.com/connectors-oauth-exchange-code/"
+        ));
+        assert!(!redirect_uri_allowed(
+            "http://grok.com/connectors-oauth-exchange-code/"
+        ));
+        assert!(!redirect_uri_allowed(
+            "https://grok.com/connectors-oauth-exchange-code/#frag"
+        ));
+        assert!(!redirect_uri_allowed(
+            "https://grok.com@evil.example.com/connectors-oauth-exchange-code/"
+        ));
+    }
+
+    #[test]
+    fn extra_origin_allowlist_is_strict() {
+        // Nothing is allowed while no origin is configured.
+        assert!(!redirect_uri_allowed_with(
+            "https://connectors.example.com/callback",
+            &[]
+        ));
+        let origins = vec!["connectors.example.com".to_string()];
+        // Host-only entry accepts any path on that exact host.
+        assert!(redirect_uri_allowed_with(
+            "https://connectors.example.com/callback",
+            &origins
+        ));
+        assert!(redirect_uri_allowed_with(
+            "https://connectors.example.com/other/path",
+            &origins
+        ));
+        // …but never a different or look-alike host, scheme or userinfo.
+        assert!(!redirect_uri_allowed_with(
+            "https://evil.example.com/callback",
+            &origins
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "https://connectors.example.com.evil.example.com/callback",
+            &origins
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "https://evil-connectors.example.com/callback",
+            &origins
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "http://connectors.example.com/callback",
+            &origins
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "https://connectors.example.com@evil.example.com/callback",
+            &origins
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "https://connectors.example.com/callback#frag",
+            &origins
+        ));
+        // Path-prefix entry only matches that path or something under it.
+        let scoped = vec!["connectors.example.com/oauth".to_string()];
+        assert!(redirect_uri_allowed_with(
+            "https://connectors.example.com/oauth",
+            &scoped
+        ));
+        assert!(redirect_uri_allowed_with(
+            "https://connectors.example.com/oauth/step2",
+            &scoped
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "https://connectors.example.com/oauth-other",
+            &scoped
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "https://connectors.example.com/",
+            &scoped
+        ));
+        // Loopback dev callbacks: http, exact host:port.
+        let loopback = vec!["localhost:3000".to_string()];
+        assert!(redirect_uri_allowed_with(
+            "http://localhost:3000/callback",
+            &loopback
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "https://localhost:3000/callback",
+            &loopback
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "http://localhost:4000/callback",
+            &loopback
+        ));
+        assert!(!redirect_uri_allowed_with(
+            "http://localhost.evil.example.com:3000/callback",
+            &loopback
+        ));
+        // The built-in allowlist still applies alongside extra origins.
+        assert!(redirect_uri_allowed_with(
+            "https://grok.com/connectors-oauth-exchange-code/",
+            &[]
+        ));
+    }
+
+    #[test]
+    fn grok_registration_and_blocked_attempts() {
+        let (_dir, store) = store();
+        // The exact redirect Grok sent (from the app's own history log).
+        let reg = store
+            .register_with_origins(
+                &serde_json::json!({
+                    "redirect_uris": ["https://grok.com/connectors-oauth-exchange-code/"],
+                    "token_endpoint_auth_method": "none",
+                    "client_name": "Grok",
+                }),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            reg["redirect_uris"],
+            serde_json::json!(["https://grok.com/connectors-oauth-exchange-code/"])
+        );
+        assert!(store.rejected_redirects_snapshot().is_empty());
+
+        // An unknown host is blocked and recorded for owner approval.
+        let err = store
+            .register_with_origins(
+                &serde_json::json!({
+                    "redirect_uris": [
+                        "https://connectors.example.com/callback",
+                        "http://localhost:3000/cb",
+                    ],
+                    "client_name": "Future Client",
+                }),
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(err.error, "invalid_redirect_uri");
+        let blocked = store.rejected_redirects_snapshot();
+        assert_eq!(blocked.len(), 2, "{blocked:?}");
+        assert!(blocked.iter().any(|r| r["host"] == "connectors.example.com"
+            && r["path"] == "/callback"
+            && r["client_name"] == "Future Client"));
+        assert!(blocked
+            .iter()
+            .any(|r| r["host"] == "localhost:3000" && r["path"] == "/cb"));
+
+        // Approving the origins lets the same registration through.
+        let origins = vec![
+            "connectors.example.com".to_string(),
+            "localhost:3000".to_string(),
+        ];
+        store
+            .register_with_origins(
+                &serde_json::json!({
+                    "redirect_uris": [
+                        "https://connectors.example.com/callback",
+                        "http://localhost:3000/cb",
+                    ],
+                    "client_name": "Future Client",
+                }),
+                &origins,
+            )
+            .unwrap();
+
+        // Repeating a blocked attempt bumps its counter instead of duplicating.
+        let _ = store.register_with_origins(
+            &serde_json::json!({"redirect_uris": ["https://connectors.example.com/callback"]}),
+            &[],
+        );
+        let again = store.rejected_redirects_snapshot();
+        let entry = again
+            .iter()
+            .find(|r| r["host"] == "connectors.example.com")
+            .unwrap();
+        assert_eq!(entry["count"], 2, "{entry}");
+        store.clear_rejected_redirects();
+        assert!(store.rejected_redirects_snapshot().is_empty());
+    }
+
+    #[test]
+    fn manual_client_naming_covers_grok() {
+        let (_dir, store) = store();
+        let grok = store
+            .create_manual_client_with_origins(
+                "https://grok.com/connectors-oauth-exchange-code/",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(grok["name"], "Grok (thủ công)");
+        let chatgpt = store
+            .create_manual_client_with_origins(
+                "https://chatgpt.com/connector_platform_oauth_redirect",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(chatgpt["name"], "ChatGPT (thủ công)");
+        // A blocked manual URI is recorded too.
+        let err = store
+            .create_manual_client_with_origins("https://nope.example.com/cb", &[])
+            .unwrap_err();
+        assert_eq!(err.error, "invalid_redirect_uri");
+        assert!(store
+            .rejected_redirects_snapshot()
+            .iter()
+            .any(|r| r["host"] == "nope.example.com"));
     }
 
     #[test]
@@ -1671,7 +2068,7 @@ mod tests {
         // Redirect checked before auth method.
         assert_eq!(
             err.history.as_deref(),
-            Some("invalid_redirect_uri host=evil.example.com path=/r/x")
+            Some("invalid_redirect_uri host=evil.example.com path=/r/x blocked=1")
         );
         let err = store
             .register(&serde_json::json!({

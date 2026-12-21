@@ -221,6 +221,23 @@ fn create_manual_oauth_client(
     state.device.create_manual_oauth_client(&redirect_uri)
 }
 
+/// Owner approval of an OAuth redirect origin seen in a blocked
+/// registration attempt (Connections → AI clients).
+#[tauri::command]
+fn allow_oauth_redirect_origin(state: State<AppState>, origin: String) -> Result<(), String> {
+    state.device.allow_oauth_redirect_origin(&origin)
+}
+
+#[tauri::command]
+fn remove_oauth_redirect_origin(state: State<AppState>, origin: String) -> Result<(), String> {
+    state.device.remove_oauth_redirect_origin(&origin)
+}
+
+#[tauri::command]
+fn clear_oauth_rejected_redirects(state: State<AppState>) {
+    state.device.clear_oauth_rejected_redirects()
+}
+
 #[tauri::command]
 fn resolve_approval(state: State<AppState>, id: String, approve: bool) -> Result<(), String> {
     state.device.resolve_approval(&id, approve)
@@ -357,6 +374,9 @@ fn main() {
             cancel_pairing,
             revoke_oauth_client,
             create_manual_oauth_client,
+            allow_oauth_redirect_origin,
+            remove_oauth_redirect_origin,
+            clear_oauth_rejected_redirects,
             resolve_approval,
             kill_job,
             get_job_output,

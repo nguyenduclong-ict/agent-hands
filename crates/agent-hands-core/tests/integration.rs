@@ -555,6 +555,29 @@ async fn oauth_gemini_flow_and_new_tools() {
         r#"{"redirect_uris":["https://chatgpt.com/other"],"token_endpoint_auth_method":"none"}"#,
     );
     assert!(bad_chatgpt.contains("400"), "{bad_chatgpt}");
+    // Grok custom MCP connector: the exact callback the client sends
+    // registers via DCR, and an unknown path on the same host is still
+    // rejected (owner approval is what widens the allowlist).
+    let grok = http_req(
+        port,
+        "POST",
+        "/register",
+        "Content-Type: application/json\r\n",
+        r#"{"redirect_uris":["https://grok.com/connectors-oauth-exchange-code/"],"token_endpoint_auth_method":"none","client_name":"Grok"}"#,
+    );
+    assert!(grok.contains("201"), "{grok}");
+    assert_eq!(
+        body_json(&grok)["redirect_uris"],
+        serde_json::json!(["https://grok.com/connectors-oauth-exchange-code/"])
+    );
+    let bad_grok = http_req(
+        port,
+        "POST",
+        "/register",
+        "Content-Type: application/json\r\n",
+        r#"{"redirect_uris":["https://grok.com/connectors-oauth-exchange-code/extra"],"token_endpoint_auth_method":"none"}"#,
+    );
+    assert!(bad_grok.contains("400"), "{bad_grok}");
     let err_qs = format!(
         "response_type=token&client_id={chatgpt_id}&redirect_uri={}&state=c1",
         agent_hands_core::oauth::percent_encode(
@@ -720,8 +743,8 @@ async fn oauth_gemini_flow_and_new_tools() {
         .map(|e| e.detail)
         .collect();
     for expected in [
-        "oauth_register_failure: invalid_redirect_uri host=evil.example.com path=/r/x",
-        "oauth_register_failure: invalid_redirect_uri host=chatgpt.com path=/other",
+        "oauth_register_failure: invalid_redirect_uri host=evil.example.com path=/r/x blocked=1",
+        "oauth_register_failure: invalid_redirect_uri host=chatgpt.com path=/other blocked=1",
         "oauth_authorize_failure: access_denied pairing_code_wrong",
         "oauth_authorize_failure: unsupported_response_type",
         "oauth_token_failure: invalid_grant refresh_reuse_family_revoked",

@@ -151,6 +151,14 @@ pub struct Config {
     pub permission_mode: PermissionMode,
     #[serde(default = "default_roots")]
     pub allowed_roots: Vec<String>,
+    /// Owner-approved OAuth redirect origins, beyond the built-in
+    /// Gemini / ChatGPT / Grok allowlist. Each entry is `host`,
+    /// `host/path-prefix`, or a loopback `localhost:PORT` /
+    /// `127.0.0.1:PORT` / `[::1]:PORT` (with optional path). Adding one
+    /// only widens where an authorization code may be delivered; the
+    /// 6-digit pairing approval is still required for every client.
+    #[serde(default)]
+    pub oauth_extra_redirect_origins: Vec<String>,
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
     #[serde(default)]
@@ -214,6 +222,103 @@ fn same_root(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// A parsed owner-approved OAuth redirect origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedirectOrigin {
+    /// `host` or `host/path-prefix`, matched over https.
+    Https {
+        host: String,
+        path: Option<String>,
+    },
+    /// `localhost:PORT`, `127.0.0.1:PORT` or `[::1]:PORT` (optional path),
+    /// matched over http. Loopback codes cannot leave the machine.
+    Loopback {
+        authority: String,
+        path: Option<String>,
+    },
+}
+
+const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
+/// Parse and normalize one owner-approved redirect origin. Single source
+/// of truth shared by config validation and OAuth matching.
+pub fn parse_redirect_origin(origin: &str) -> Result<RedirectOrigin, String> {
+    let origin = origin.trim();
+    if origin.is_empty() {
+        return Err("Redirect origin must not be empty".into());
+    }
+    if origin.contains(['*', '@', '?', '#']) || origin.contains("://") {
+        return Err(format!(
+            "Redirect origin must be a bare host with no scheme, wildcard, userinfo, query or fragment: {origin}"
+        ));
+    }
+    let (authority, raw_path) = match origin.split_once('/') {
+        Some((a, p)) => (a, Some(format!("/{p}"))),
+        None => (origin, None),
+    };
+    if authority.is_empty() {
+        return Err(format!("Redirect origin has no host: {origin}"));
+    }
+    // Normalize: drop trailing separators; "/" alone means "any path".
+    let path = raw_path
+        .map(|p| p.trim_end_matches('/').to_string())
+        .filter(|p| !p.is_empty());
+    if let Some(path) = &path {
+        if !path.starts_with('/') {
+            return Err(format!("Redirect origin path must start with '/': {origin}"));
+        }
+        if !path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '/'))
+        {
+            return Err(format!(
+                "Redirect origin path has unsupported characters: {origin}"
+            ));
+        }
+    }
+    // Loopback entries must carry an explicit port.
+    if let Some(host) = LOOPBACK_HOSTS
+        .iter()
+        .find(|h| authority.starts_with(**h))
+    {
+        let rest = &authority[host.len()..];
+        let Some(port) = rest.strip_prefix(':') else {
+            return Err(format!(
+                "Loopback redirect origin needs an explicit host:port: {origin}"
+            ));
+        };
+        if port.parse::<u16>().is_err() {
+            return Err(format!("Loopback redirect origin port is invalid: {origin}"));
+        }
+        return Ok(RedirectOrigin::Loopback {
+            authority: authority.to_ascii_lowercase(),
+            path,
+        });
+    }
+    if authority.contains(':') {
+        return Err(format!("Redirect origin must not carry a port: {origin}"));
+    }
+    if !authority.contains('.') {
+        return Err(format!(
+            "Redirect origin must be a fully-qualified host: {origin}"
+        ));
+    }
+    if !authority
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    {
+        return Err(format!("Redirect origin host is invalid: {origin}"));
+    }
+    Ok(RedirectOrigin::Https {
+        host: authority.to_ascii_lowercase(),
+        path,
+    })
+}
+
+pub fn validate_redirect_origin(origin: &str) -> Result<(), String> {
+    parse_redirect_origin(origin).map(|_| ())
+}
+
 fn default_roots() -> Vec<String> {
     let mut roots = vec![default_workspace().to_string_lossy().into_owned()];
     if let Some(dir) = agents_home_dir() {
@@ -234,6 +339,7 @@ impl Default for Config {
             bind_address: default_bind(),
             permission_mode: PermissionMode::Normal,
             allowed_roots: default_roots(),
+            oauth_extra_redirect_origins: Vec::new(),
             approval_timeout_secs: default_approval_timeout(),
             projects: Vec::new(),
             default_project_id: None,
@@ -304,6 +410,9 @@ impl Config {
                 return Err(format!("Duplicate or empty project id: {}", project.id));
             }
             crate::guard::validate_root(&project.path)?;
+        }
+        for origin in &self.oauth_extra_redirect_origins {
+            validate_redirect_origin(origin)?;
         }
         Ok(())
     }
@@ -436,6 +545,77 @@ mod tests {
         let saved = serde_json::to_string(&cfg).unwrap();
         assert!(saved.contains(r#""device_name":"gpu-vm-1""#), "{saved}");
         assert!(!saved.contains("agent_name"), "{saved}");
+    }
+
+    #[test]
+    fn redirect_origins_validate_and_round_trip() {
+        // Default is empty and old configs load unchanged.
+        assert!(Config::default().oauth_extra_redirect_origins.is_empty());
+        let cfg: Config = serde_json::from_str(r#"{"device_name":"d1"}"#).unwrap();
+        assert!(cfg.oauth_extra_redirect_origins.is_empty());
+
+        // Accepted forms, normalized to lowercase host / no trailing slash.
+        assert_eq!(
+            parse_redirect_origin("Connectors.Example.COM/OAuth/").unwrap(),
+            RedirectOrigin::Https {
+                host: "connectors.example.com".into(),
+                path: Some("/OAuth".into()),
+            }
+        );
+        assert_eq!(
+            parse_redirect_origin("connectors.example.com").unwrap(),
+            RedirectOrigin::Https {
+                host: "connectors.example.com".into(),
+                path: None,
+            }
+        );
+        assert_eq!(
+            parse_redirect_origin("localhost:3000/cb").unwrap(),
+            RedirectOrigin::Loopback {
+                authority: "localhost:3000".into(),
+                path: Some("/cb".into()),
+            }
+        );
+        assert!(validate_redirect_origin("127.0.0.1:8080").is_ok());
+        assert!(validate_redirect_origin("[::1]:8080").is_ok());
+
+        // Rejected: scheme, wildcard, userinfo, query, fragment, bare host,
+        // port on a public host, missing loopback port, odd path characters.
+        for bad in [
+            "",
+            "https://connectors.example.com",
+            "*.example.com",
+            "user@connectors.example.com",
+            "connectors.example.com?x=1",
+            "connectors.example.com#frag",
+            "localhost",
+            "localhost:notaport",
+            "connectors.example.com:8443",
+            "connectors.example.com/pa th",
+        ] {
+            assert!(
+                validate_redirect_origin(bad).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+
+        // Config validation enforces the same rules.
+        let mut cfg = Config::default();
+        cfg.oauth_extra_redirect_origins = vec!["connectors.example.com/oauth".into()];
+        assert!(cfg.validate().is_ok());
+        cfg.oauth_extra_redirect_origins = vec!["*".into()];
+        assert!(cfg.validate().is_err());
+
+        // Round-trip through save/load.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = Config::default();
+        cfg.oauth_extra_redirect_origins = vec!["connectors.example.com".into()];
+        cfg.save(&path).unwrap();
+        assert_eq!(
+            Config::load(&path).oauth_extra_redirect_origins,
+            vec!["connectors.example.com".to_string()]
+        );
     }
 
     #[test]

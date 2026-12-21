@@ -531,6 +531,34 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 
 .panel-meta { display: flex; align-items: center; gap: 8px; flex: none; }
 
+/* Owner-approved OAuth redirect origins (Connections → AI clients). */
+.origin-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.origin-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.origin-chip.builtin { color: var(--muted); }
+.origin-chip.builtin svg { color: var(--success); }
+.origin-remove {
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  color: var(--subtle);
+  background: transparent;
+  border: 0;
+}
+.origin-remove:hover:not(:disabled) { color: var(--danger); }
+.origin-add { margin-top: 12px; }
+
 /* "Live" indicator for panels that poll the snapshot (pending pairings). */
 .live-tag {
   display: inline-flex;

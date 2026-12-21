@@ -92,6 +92,18 @@ export async function createManualOAuthClient(redirectUri: string): Promise<unkn
   return invoke<unknown>("create_manual_oauth_client", { redirectUri });
 }
 
+export async function allowOAuthRedirectOrigin(origin: string): Promise<void> {
+  return invoke<void>("allow_oauth_redirect_origin", { origin });
+}
+
+export async function removeOAuthRedirectOrigin(origin: string): Promise<void> {
+  return invoke<void>("remove_oauth_redirect_origin", { origin });
+}
+
+export async function clearOAuthRejectedRedirects(): Promise<void> {
+  return invoke<void>("clear_oauth_rejected_redirects");
+}
+
 export async function savePermissions(
   mode: PermissionMode,
   allowedRoots: string[],

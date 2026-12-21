@@ -69,7 +69,7 @@ export interface StateSnapshot {
   allowed_roots?: string[];
   projects?: ProjectRecord[];
   default_project_id?: string | null;
-  oauth?: Record<string, unknown>;
+  oauth?: OAuthSnapshot;
   global_mcp_servers?: unknown[];
   approval_timeout_secs?: number;
   has_token?: boolean;
@@ -121,6 +121,24 @@ export interface McpProbeResult {
   }>;
   warnings?: McpDiagnosticWarning[];
   health_probe: string;
+}
+
+/** A redirect URI blocked by the OAuth allowlist, awaiting owner approval. */
+export interface RejectedRedirect {
+  host: string;
+  path?: string;
+  client_name?: string;
+  count?: number;
+  last_seen?: number;
+}
+
+export interface OAuthSnapshot {
+  mcp_url?: string;
+  pending_pairings?: Record<string, unknown>[];
+  clients?: Record<string, unknown>[];
+  rejected_redirects?: RejectedRedirect[];
+  allowed_redirect_origins?: string[];
+  [key: string]: unknown;
 }
 
 export interface DailyToolMetric {

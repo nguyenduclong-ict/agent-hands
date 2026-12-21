@@ -214,7 +214,7 @@ Help the owner connect, inspect and revoke AI clients.
 ### Sections
 1. MCP endpoint and transport.
 2. Connection methods:
-   - OAuth 2.1 (recommended for supported Gemini web / ChatGPT clients).
+   - OAuth 2.1 (recommended for supported Gemini web / ChatGPT / Grok clients).
    - Bearer API key (manual MCP clients).
 3. Pending OAuth pairing requests:
    - Client name.
