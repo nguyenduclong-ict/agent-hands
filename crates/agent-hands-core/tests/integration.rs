@@ -1,4 +1,4 @@
-use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode};
+use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode, TunnelProtocol};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -63,6 +63,7 @@ async fn health_tools_list_and_call() {
             port,
             String::new(),
             TunnelMode::BehindSharedTunnel,
+            TunnelProtocol::Http2,
             "127.0.0.1".into(),
         )
         .await
@@ -238,6 +239,7 @@ async fn file_endpoint_range_auth_and_rotate() {
             port,
             String::new(),
             TunnelMode::BehindSharedTunnel,
+            TunnelProtocol::Http2,
             "127.0.0.1".into(),
         )
         .await
@@ -387,6 +389,7 @@ async fn oauth_gemini_flow_and_new_tools() {
             port,
             String::new(),
             TunnelMode::BehindSharedTunnel,
+            TunnelProtocol::Http2,
             "127.0.0.1".into(),
         )
         .await

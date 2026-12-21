@@ -209,6 +209,7 @@ impl DeviceAgent {
         port: u16,
         hostname: String,
         tunnel_mode: TunnelMode,
+        tunnel_protocol: crate::config::TunnelProtocol,
         bind_address: String,
     ) -> Result<(), String> {
         let old = self.config();
@@ -218,6 +219,7 @@ impl DeviceAgent {
             cfg.port = port;
             cfg.hostname = hostname.trim().to_string();
             cfg.tunnel_mode = tunnel_mode;
+            cfg.tunnel_protocol = tunnel_protocol;
             cfg.bind_address = bind_address.trim().to_string();
             cfg.validate()?;
             cfg.save(&self.data_dir.join("config.json"))
@@ -435,7 +437,8 @@ impl DeviceAgent {
             return;
         }
         if let Some(binary) = self.cloudflared.locate_trusted() {
-            self.tunnel.start(token, binary);
+            self.tunnel
+                .start(token, binary, self.config().tunnel_protocol);
             return;
         }
         // No runnable cloudflared: auto-download the pinned,
@@ -2211,6 +2214,7 @@ impl DeviceAgent {
             "hostname": cfg.hostname,
             "tunnel_mode": cfg.tunnel_mode.as_str(),
             "tunnel_enabled": cfg.tunnel_enabled,
+            "tunnel_protocol": cfg.tunnel_protocol.as_str(),
             "bind_address": cfg.bind_address,
             "bind_beyond_localhost": cfg.bind_address != "127.0.0.1",
             "lan_ips": crate::diagnostics::lan_ips(),

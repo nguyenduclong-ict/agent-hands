@@ -22,7 +22,7 @@ pub mod tunnel;
 pub mod uploads;
 pub mod util;
 
-pub use config::{Config, PermissionMode, Project, TunnelMode};
+pub use config::{Config, PermissionMode, Project, TunnelMode, TunnelProtocol};
 pub use device::{DeviceAgent, VERSION};
 /// Pre-rename name, kept as a compatibility alias.
 pub type Agent = DeviceAgent;

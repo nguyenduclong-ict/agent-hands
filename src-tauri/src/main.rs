@@ -1,7 +1,7 @@
 // Prevents additional console window on Windows in release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode};
+use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode, TunnelProtocol};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -26,6 +26,7 @@ async fn save_connection(
     port: u16,
     hostname: String,
     tunnel_mode: String,
+    tunnel_protocol: String,
     bind_address: String,
 ) -> Result<(), String> {
     let mode = if tunnel_mode == "behind-shared-tunnel" {
@@ -33,9 +34,11 @@ async fn save_connection(
     } else {
         TunnelMode::Gateway
     };
+    let protocol = TunnelProtocol::parse(&tunnel_protocol)
+        .ok_or_else(|| format!("Giao thức tunnel không hợp lệ: {tunnel_protocol}"))?;
     state
         .device
-        .save_connection(device_name, port, hostname, mode, bind_address)
+        .save_connection(device_name, port, hostname, mode, protocol, bind_address)
         .await
 }
 

@@ -202,6 +202,13 @@
       <option value="gateway">Gateway — chạy cloudflared trên máy này</option>
       <option value="behind-shared-tunnel">Behind shared tunnel — dùng tunnel của máy gateway</option>
     </select>
+    <label>Giao thức tunnel (cloudflared)</label>
+    <select id="c-tunnel-protocol">
+      <option value="http2">HTTP/2 — ổn định hơn trong VM / mạng chặn UDP (mặc định)</option>
+      <option value="quic">QUIC — nhanh hơn khi UDP thông suốt</option>
+      <option value="auto">Auto — để cloudflared tự chọn</option>
+    </select>
+    <div class="muted small">QUIC chạy trên UDP; nếu tunnel hay treo/timeout trong VM hoặc mạng chặn UDP, chọn HTTP/2. Lưu xong tunnel tự restart với giao thức mới.</div>
     <label>Bind address</label>
     <div class="row">
       <input type="text" id="c-bind" class="grow mono" placeholder="127.0.0.1">
@@ -437,7 +444,7 @@ let revealedFileKey = null;
 
 const mockState = {
   version:"0.5.1", device_name:"agent-hands-1", port:8765, hostname:"device1.example.com",
-  tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
+  tunnel_mode:"gateway", tunnel_enabled:true, tunnel_protocol:"http2", bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
   allowed_roots:["C:\\Users\\ADMIN\\agent-hands-workspace","C:\\Users\\Administrator\\Desktop\\Code"],
   projects:[
     {id:"video-tools",name:"video-tools",path:"C:\\Users\\Administrator\\Desktop\\Code\\video-tools",registered:true,trusted:true,exists:true,git_branch:"master",has_agents_md:false,has_mcp_config:true,mcp_servers:["playwright"],added_at:"2026-12-20 04:00:00 UTC",last_opened_at:null},
@@ -453,7 +460,7 @@ const mockState = {
     {title:"QA khung hình",status:"pending",note:""}],findings:["Flicker 0 spike ở chunk 1-7"]}}],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", file_key_masked:"••••••••f9e8", history_total:5, paused:false,
   server_status:"listening on 127.0.0.1:8765",
-  tunnel:{state:"running",detail:"cloudflared running",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
+  tunnel:{state:"running",detail:"cloudflared running (protocol http2)",protocol:"http2",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
   uptime_secs:3725, last_call_time:"2026-12-19 12:41:03 UTC", running_jobs:1,
   history:[
     {id:"1",time:"2026-12-19 12:41:03 UTC",tool:"run_task",args:{command:"npm run render:full",cwd:"D:\\projects\\seventh-chair"},duration_ms:42,status:"ok",detail:"",output:"{\n  \"job_id\": \"job-1\",\n  \"status\": \"running\",\n  \"pid\": 4212\n}"},
@@ -558,6 +565,7 @@ async function call(cmd, args){
       {step:"Public https://device1.example.com/mcp tools/list",ok:true,detail:"Reachable through tunnel, auth OK"}]};
     if(cmd==="stop_tunnel"){mockState.tunnel_enabled=false;mockState.tunnel={state:"stopped",detail:"Tunnel đang tắt — bấm Start tunnel để bật lại.",restarts:0,log_tail:[]};return null;}
     if(cmd==="start_tunnel"){mockState.tunnel_enabled=true;mockState.tunnel={state:"running",detail:"cloudflared running",restarts:0,log_tail:[]};return null;}
+    if(cmd==="save_connection"){mockState.tunnel_mode=args.tunnelMode;mockState.tunnel_protocol=args.tunnelProtocol;mockState.tunnel.protocol=args.tunnelProtocol;mockState.tunnel.detail="cloudflared running (protocol "+args.tunnelProtocol+")";return null;}
     if(cmd==="save_permissions"){mockState.permission_mode=args.mode;return null;}
     if(cmd==="add_project"){
       const name=(args.name||args.path.split(/[\\/]/).filter(Boolean).pop()||"project");
@@ -800,6 +808,7 @@ function render(){
   if(document.activeElement.id!=="c-port") document.getElementById("c-port").value=s.port;
   if(document.activeElement.id!=="c-hostname") document.getElementById("c-hostname").value=s.hostname;
   if(document.activeElement.id!=="c-tunnel-mode") document.getElementById("c-tunnel-mode").value=s.tunnel_mode;
+  if(document.activeElement.id!=="c-tunnel-protocol") document.getElementById("c-tunnel-protocol").value=s.tunnel_protocol||"http2";
   if(document.activeElement.id!=="c-bind") document.getElementById("c-bind").value=s.bind_address;
   document.getElementById("c-ingress").value=s.ingress_line||"";
   document.getElementById("c-lan-ips").innerHTML=(s.lan_ips&&s.lan_ips.length)
@@ -1165,6 +1174,7 @@ document.getElementById("btn-save-connection").onclick=async()=>{
       port:parseInt(document.getElementById("c-port").value,10),
       hostname:document.getElementById("c-hostname").value,
       tunnelMode:document.getElementById("c-tunnel-mode").value,
+      tunnelProtocol:document.getElementById("c-tunnel-protocol").value,
       bindAddress:document.getElementById("c-bind").value});
     toast("Đã lưu cài đặt kết nối");refresh();
   }catch(e){toast("Lỗi: "+e);}
