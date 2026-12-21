@@ -1,0 +1,759 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-hands · UI design review</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#171717;--sidebar:#141414;--surface:#202020;--surface-2:#262626;--surface-3:#2d2d2d;
+  --border:#383838;--text:#e5e5e5;--muted:#a3a3a3;--subtle:#737373;--accent:#8ba4bd;
+  --accent-bg:rgba(139,164,189,.12);--success:#79a88b;--success-bg:rgba(121,168,139,.12);
+  --warning:#d2ad70;--warning-bg:rgba(210,173,112,.12);--danger:#cf8585;--danger-bg:rgba(207,133,133,.12);
+  --info:#8faabd;--shadow:0 14px 38px rgba(0,0,0,.22);--radius:9px;--sidebar-w:224px;
+}
+[data-theme="light"]{
+  color-scheme:light;--bg:#f4f6fa;--sidebar:#fff;--surface:#fff;--surface-2:#f7f9fc;--surface-3:#eef2f8;
+  --border:#e2e2e2;--text:#202020;--muted:#5f5f5f;--subtle:#777;--accent:#52697d;
+  --accent-bg:rgba(82,105,125,.09);--success:#397a58;--success-bg:rgba(57,122,88,.09);
+  --warning:#936c2e;--warning-bg:rgba(147,108,46,.09);--danger:#a94e4e;--danger-bg:rgba(169,78,78,.09);
+  --info:#526f82;--shadow:0 14px 38px rgba(25,25,25,.12);
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:-.01em}
+button,input,select{font:inherit}button{cursor:pointer}
+svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.icon{display:inline-flex;align-items:center;justify-content:center}
+.app{min-height:100vh;display:flex}
+.sidebar{width:var(--sidebar-w);background:var(--sidebar);border-right:1px solid var(--border);position:fixed;inset:0 auto 0 0;z-index:20;display:flex;flex-direction:column;padding:18px 12px 14px;transition:width .2s ease}
+.brand{height:42px;display:flex;align-items:center;gap:11px;padding:0 9px 15px;margin-bottom:17px;border-bottom:1px solid var(--border)}
+.brand-mark{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;background:#303030;color:#e5e5e5;box-shadow:none}
+.brand-mark svg{width:18px;height:18px}
+.brand-name{font-size:15px;font-weight:700;letter-spacing:-.035em;white-space:nowrap}
+.brand-version{font-size:10px;color:var(--subtle);margin-left:auto}
+.nav-label{font-size:10px;color:var(--subtle);font-weight:700;letter-spacing:.1em;padding:12px 11px 7px}
+.nav{display:flex;flex-direction:column;gap:3px}
+.nav-item{width:100%;display:flex;align-items:center;gap:11px;border:0;background:transparent;color:var(--muted);padding:9px 11px;border-radius:8px;text-align:left;font-size:13px;font-weight:550;transition:.15s}
+.nav-item:hover{background:var(--surface-2);color:var(--text)}
+.nav-item.active{background:var(--accent-bg);color:var(--accent);font-weight:650}
+.nav-item.active:before{content:"";position:absolute;left:0;width:3px;height:24px;border-radius:0 4px 4px 0;background:var(--accent)}
+.nav-item .nav-count{margin-left:auto;font-size:10px;color:var(--warning);background:var(--warning-bg);padding:1px 6px;border-radius:20px}
+.sidebar-spacer{flex:1}
+.device-mini{margin:12px 3px 8px;padding:11px 10px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2);display:flex;align-items:center;gap:9px}
+.device-avatar{width:30px;height:30px;border-radius:8px;background:var(--surface-3);display:grid;place-items:center;color:var(--accent)}
+.device-name{font-size:12px;font-weight:650}
+.device-meta{font-size:10px;color:var(--subtle)}
+.sidebar-footer{display:flex;gap:5px}
+.sidebar-footer button{flex:1;border:0;background:transparent;color:var(--subtle);border-radius:7px;padding:8px;display:flex;gap:8px;align-items:center;justify-content:center;font-size:12px}
+.sidebar-footer button:hover{background:var(--surface-2);color:var(--text)}
+.main-shell{margin-left:var(--sidebar-w);width:calc(100% - var(--sidebar-w));min-width:0;transition:margin-left .2s ease,width .2s ease}
+.topbar{height:64px;border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 28px;gap:16px;background:color-mix(in srgb,var(--bg) 90%,transparent);position:sticky;top:0;z-index:10;backdrop-filter:blur(14px)}
+.icon-btn{height:34px;width:34px;border:1px solid transparent;background:transparent;color:var(--muted);border-radius:8px;display:grid;place-items:center}
+.icon-btn:hover{border-color:var(--border);background:var(--surface-2);color:var(--text)}
+.breadcrumb{font-size:12px;color:var(--subtle);display:flex;align-items:center;gap:8px}
+.breadcrumb strong{color:var(--text);font-weight:650}
+.top-spacer{flex:1}
+.host-status{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--muted);padding:6px 10px;background:var(--surface-2);border:1px solid var(--border);border-radius:99px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--success);box-shadow:0 0 0 3px var(--success-bg)}
+.top-action{height:34px;padding:0 11px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--muted);display:flex;align-items:center;gap:8px;font-size:12px}
+.top-action:hover{color:var(--text);background:var(--surface-2)}
+.content{max-width:1540px;padding:30px 32px 52px;margin:0 auto}
+.demo-note{display:flex;align-items:center;gap:8px;color:var(--subtle);font-size:11px;margin:-12px 0 22px}
+.demo-note .tag{color:var(--warning);background:var(--warning-bg);border:1px solid color-mix(in srgb,var(--warning) 25%,transparent);padding:2px 7px;border-radius:5px;font-size:10px;font-weight:700;letter-spacing:.04em}
+.page{display:none}.page.active{display:block}
+.page-head{display:flex;align-items:flex-start;gap:20px;margin-bottom:24px}
+.page-head h1{font-size:25px;line-height:1.2;letter-spacing:-.04em;margin:0 0 6px;font-weight:700}
+.page-head p{margin:0;color:var(--muted);font-size:13px}
+.page-actions{margin-left:auto;display:flex;gap:9px;align-items:center}
+.btn{height:36px;display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid var(--border);border-radius:8px;padding:0 12px;background:var(--surface-2);color:var(--text);font-size:12px;font-weight:600;white-space:nowrap}
+.btn:hover{background:var(--surface-3)}
+.btn.primary{background:var(--accent);color:#081326;border-color:var(--accent)}
+.btn.primary:hover{filter:brightness(1.07)}
+.btn.ghost{background:transparent;color:var(--muted)}
+.btn.danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 40%,var(--border));background:var(--danger-bg)}
+.btn.small{height:29px;padding:0 9px;font-size:11px}
+.grid{display:grid;gap:14px}
+.metrics{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);min-width:0}
+.panel-pad{padding:17px}
+.metric{padding:16px 17px;position:relative;overflow:hidden}
+.metric-top{display:flex;align-items:center;justify-content:space-between;color:var(--muted);font-size:11px;font-weight:600}
+.metric-icon{height:29px;width:29px;border-radius:8px;display:grid;place-items:center;background:var(--surface-2);color:var(--accent)}
+.metric-value{font-size:21px;font-weight:700;letter-spacing:-.04em;margin-top:13px}
+.metric-sub{font-size:11px;color:var(--subtle);margin-top:3px}
+.metric-sub .good{color:var(--success)}
+.two-col{grid-template-columns:minmax(0,1.4fr) minmax(300px,.9fr);align-items:start}
+.panel-head{padding:15px 17px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:12px}
+.panel-title{font-size:13px;font-weight:700}
+.panel-hint{font-size:11px;color:var(--subtle);margin-top:2px}
+.panel-head .panel-tools{margin-left:auto;display:flex;gap:7px}
+.attention{padding:15px 16px;background:var(--warning-bg);border:1px solid color-mix(in srgb,var(--warning) 30%,var(--border));border-radius:10px;display:flex;gap:12px;align-items:flex-start;margin-bottom:15px}
+.attention-icon{color:var(--warning);margin-top:2px}
+.attention strong{font-size:12px}
+.attention p{font-size:11px;color:var(--muted);margin:3px 0 0}
+.attention .btn{margin-left:auto;flex:none}
+.status{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:650}
+.status:before{content:"";height:7px;width:7px;border-radius:50%;background:currentColor}
+.status.success{color:var(--success)}.status.warning{color:var(--warning)}.status.danger{color:var(--danger)}.status.info{color:var(--info)}.status.neutral{color:var(--subtle)}
+.activity-list{padding:2px 16px}
+.activity-row{display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid var(--border)}
+.activity-row:last-child{border-bottom:0}
+.activity-mark{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:var(--surface-2);color:var(--muted)}
+.activity-text{min-width:0;flex:1}
+.activity-text strong{font-size:11px;display:block}
+.activity-text span{font-size:10px;color:var(--subtle)}
+.time{font-size:10px;color:var(--subtle);white-space:nowrap}
+.table-wrap{overflow:auto}
+table{width:100%;border-collapse:collapse;white-space:nowrap}
+th{text-align:left;padding:10px 13px;color:var(--subtle);font-size:10px;letter-spacing:.04em;text-transform:uppercase;font-weight:700;border-bottom:1px solid var(--border)}
+td{padding:12px 13px;border-bottom:1px solid var(--border);font-size:11px;color:var(--muted)}
+tr:last-child td{border-bottom:0}
+tbody tr{cursor:pointer}tbody tr:hover{background:var(--surface-2)}
+tbody tr.selected{background:var(--accent-bg)}
+code,.mono{font-family:"Cascadia Code",Consolas,monospace;font-size:11px;color:var(--text)}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 7px;border-radius:6px;font-size:10px;font-weight:650}
+.pill.green{background:var(--success-bg);color:var(--success)}.pill.yellow{background:var(--warning-bg);color:var(--warning)}.pill.red{background:var(--danger-bg);color:var(--danger)}.pill.blue{background:var(--accent-bg);color:var(--accent)}.pill.gray{background:var(--surface-3);color:var(--muted)}
+.section-title{font-size:13px;font-weight:700;margin:0 0 12px}
+.section-row{display:flex;align-items:center;justify-content:space-between;margin:22px 0 11px}
+.section-row:first-child{margin-top:0}
+.text-link{border:0;background:none;color:var(--accent);font-size:11px;font-weight:600;padding:3px}
+.text-link:hover{text-decoration:underline}
+.muted{color:var(--muted)}.subtle{color:var(--subtle)}
+.kv{display:grid;grid-template-columns:150px minmax(0,1fr);gap:10px;padding:10px 0;border-bottom:1px solid var(--border);font-size:11px}
+.kv:last-child{border-bottom:0}.kv .k{color:var(--subtle)}.kv .v{color:var(--text);min-width:0;word-break:break-word}
+.field{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}
+.field label{font-size:11px;color:var(--muted);font-weight:650}
+.input,.select{height:36px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);padding:0 10px;outline:none;width:100%;font-size:12px}
+.input:focus,.select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-bg)}
+.input[readonly]{color:var(--muted)}
+.inline-field{display:flex;gap:8px;align-items:center}
+.inline-field .input{flex:1;min-width:0}
+.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 14px}
+.notice{padding:11px 13px;border:1px solid color-mix(in srgb,var(--info) 28%,var(--border));background:var(--accent-bg);border-radius:9px;color:var(--muted);font-size:11px;display:flex;align-items:flex-start;gap:9px;margin-bottom:16px}
+.notice.warn{border-color:color-mix(in srgb,var(--warning) 30%,var(--border));background:var(--warning-bg)}
+.subnav{display:flex;gap:5px;border-bottom:1px solid var(--border);margin:-4px 0 18px}
+.subnav button{border:0;background:none;color:var(--muted);font-size:12px;padding:10px 12px;border-bottom:2px solid transparent}
+.subnav button.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:650}
+.subview{display:none}.subview.active{display:block}
+.card-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.client-card{padding:14px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2)}
+.client-logo{height:32px;width:32px;border-radius:9px;background:var(--surface-3);display:grid;place-items:center;color:var(--accent);margin-bottom:12px}
+.client-card strong{font-size:12px}.client-card p{font-size:10px;color:var(--subtle);margin:4px 0 12px;min-height:30px}
+.split{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(290px,.85fr);gap:14px;align-items:start}
+.project-row{display:flex;align-items:center;gap:12px;padding:13px 15px;border-bottom:1px solid var(--border);cursor:pointer}
+.project-row:hover,.project-row.selected{background:var(--surface-2)}
+.project-row:last-child{border-bottom:0}
+.project-icon{width:34px;height:34px;border:1px solid var(--border);background:var(--surface-2);border-radius:9px;display:grid;place-items:center;color:var(--accent)}
+.project-info{flex:1;min-width:0}.project-info strong{font-size:12px}.project-info p{margin:2px 0 0;color:var(--subtle);font-size:10px;overflow:hidden;text-overflow:ellipsis}
+.drawer{border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);overflow:hidden}
+.drawer-head{padding:15px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px}
+.drawer-body{padding:16px}
+.drawer-title{font-size:13px;font-weight:700}
+.drawer-actions{display:flex;gap:8px;margin-top:16px;flex-wrap:wrap}
+.codebox{background:var(--bg);border:1px solid var(--border);border-radius:9px;padding:13px;color:var(--muted);font:11px/1.7 "Cascadia Code",Consolas,monospace;overflow:auto;white-space:pre}
+.logbox{background:var(--bg);border:1px solid var(--border);border-radius:9px;padding:13px;color:var(--muted);font:11px/1.8 "Cascadia Code",Consolas,monospace;max-height:225px;overflow:auto}
+#page-tasks tbody tr[data-task]{cursor:pointer}
+#page-tasks tbody tr[data-task]:hover{background:var(--surface-2)}
+[data-theme="light"] .logbox{background:#172132;color:#dce7f5}
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:13px;flex-wrap:wrap}
+.toolbar .input{max-width:320px}
+.toolbar .select{width:auto;min-width:130px}
+.approval{padding:15px;border-radius:10px;border:1px solid color-mix(in srgb,var(--warning) 33%,var(--border));background:var(--warning-bg);margin-bottom:10px}
+.approval-top{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.approval-top strong{font-size:12px}
+.approval p{font-size:11px;color:var(--muted);margin:6px 0}
+.approval-actions{display:flex;gap:8px;margin-top:12px}
+.progress{height:6px;border-radius:10px;background:var(--surface-3);overflow:hidden}
+.progress span{display:block;height:100%;background:var(--accent);border-radius:10px}
+.empty{padding:34px 20px;text-align:center;color:var(--subtle);font-size:12px}
+.empty .empty-icon{width:42px;height:42px;margin:0 auto 10px;display:grid;place-items:center;border-radius:12px;background:var(--surface-2);color:var(--muted)}
+.footer-note{color:var(--subtle);font-size:10px;margin-top:12px}
+.switch{width:35px;height:20px;border-radius:20px;background:var(--surface-3);border:1px solid var(--border);position:relative;display:inline-flex;align-items:center;padding:2px;cursor:pointer}
+.switch:after{content:"";width:14px;height:14px;border-radius:50%;background:var(--muted);transition:.16s}
+.switch.on{background:var(--accent-bg);border-color:var(--accent)}.switch.on:after{transform:translateX(14px);background:var(--accent)}
+.overlay{position:fixed;inset:0;background:rgba(2,8,18,.6);z-index:50;display:none;align-items:center;justify-content:center;padding:20px}
+.overlay.open{display:flex}
+.modal{width:min(100%,490px);background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);padding:20px}
+.modal h3{margin:0 0 8px;font-size:16px}.modal p{font-size:12px;color:var(--muted);margin:0 0 17px}
+.modal-actions{display:flex;justify-content:flex-end;gap:8px}
+.command-modal{width:min(100%,560px);align-self:flex-start;margin-top:12vh;padding:8px}
+.command-modal input{height:46px;background:transparent;border:0;border-bottom:1px solid var(--border);color:var(--text);width:100%;outline:0;padding:0 12px}
+.command-results{padding:7px}
+.command-results button{display:flex;width:100%;justify-content:space-between;align-items:center;padding:10px;border:0;background:none;color:var(--muted);border-radius:7px;text-align:left;font-size:12px}
+.command-results button:hover{background:var(--surface-2);color:var(--text)}
+.right-drawer{position:fixed;z-index:45;right:0;top:0;bottom:0;width:min(420px,92vw);background:var(--surface);border-left:1px solid var(--border);box-shadow:var(--shadow);padding:22px;transform:translateX(105%);transition:transform .2s ease;overflow:auto}
+.right-drawer.open{transform:translateX(0)}
+.toast{position:fixed;right:24px;bottom:22px;padding:11px 15px;background:var(--surface-3);border:1px solid var(--border);border-radius:9px;box-shadow:var(--shadow);font-size:12px;z-index:80;opacity:0;transform:translateY(8px);pointer-events:none;transition:.2s}
+.toast.show{opacity:1;transform:none}
+.sidebar-collapsed .sidebar{width:68px}
+.sidebar-collapsed .main-shell{margin-left:68px;width:calc(100% - 68px)}
+.sidebar-collapsed .brand-name,.sidebar-collapsed .brand-version,.sidebar-collapsed .nav-label,.sidebar-collapsed .nav-item span:not(.nav-count),.sidebar-collapsed .device-meta,.sidebar-collapsed .device-name,.sidebar-collapsed .sidebar-footer span{display:none}
+.sidebar-collapsed .brand{justify-content:center;padding-left:0;padding-right:0}.sidebar-collapsed .nav-item{justify-content:center;padding:10px}.sidebar-collapsed .nav-item .nav-count{display:none}.sidebar-collapsed .device-mini{justify-content:center;padding:8px 0}.sidebar-collapsed .sidebar-footer button{padding:8px 0}
+@media(max-width:1180px){:root{--sidebar-w:208px}.content{padding:26px 22px 42px}.topbar{padding:0 22px}.metrics{gap:10px}.metric{padding:13px}.two-col{grid-template-columns:minmax(0,1.2fr) minmax(270px,.9fr)}}
+@media(max-width:980px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.two-col,.split{grid-template-columns:1fr}.card-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.host-status{display:none}}
+@media(max-width:760px){:root{--sidebar-w:68px}.sidebar{width:68px}.brand{justify-content:center;padding-left:0;padding-right:0}.brand-name,.brand-version,.nav-label,.nav-item span:not(.nav-count),.device-meta,.device-name,.sidebar-footer span{display:none}.nav-item{justify-content:center;padding:10px}.device-mini{justify-content:center;padding:8px 0}.main-shell{margin-left:68px;width:calc(100% - 68px)}.content{padding:22px 15px 36px}.topbar{padding:0 14px}.page-head{flex-wrap:wrap}.page-actions{margin-left:0;width:100%}.form-grid{grid-template-columns:1fr}.card-grid{grid-template-columns:1fr}.kv{grid-template-columns:110px minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+<symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+<symbol id="i-network" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-2h12v2M18 14v2"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H10l2 2h7.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></symbol>
+<symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 20 6v5c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6z"/><path d="m9 12 2 2 4-4"/></symbol>
+<symbol id="i-stethoscope" viewBox="0 0 24 24"><path d="M6 3v5a4 4 0 0 0 8 0V3M4 3h4M12 3h4M10 12v2a4 4 0 0 0 8 0v-1"/><circle cx="18" cy="10" r="2"/><path d="M18 17v2"/></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1 1.2 1-1.4 2.4-1.5-.5a8 8 0 0 1-1.5.9l-.3 1.6h-2.8l-.3-1.6a8 8 0 0 1-1.5-.9l-1.5.5-1.4-2.4 1.2-1a8 8 0 0 1 0-1.8l-1.2-1 1.4-2.4 1.5.5a8 8 0 0 1 1.5-.9l.3-1.6h2.8l.3 1.6a8 8 0 0 1 1.5.9l1.5-.5 1.4 2.4-1.2 1a8 8 0 0 1 0 1.8z"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></symbol>
+<symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+<symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01M11 7h6M11 17h6"/></symbol>
+<symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18H6a4 4 0 1 1 1-7.9A6 6 0 0 1 18.5 9 4.5 4.5 0 1 1 18 18h-2"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2.8 19h18.4z"/><path d="M12 9v4M12 16h.01"/></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 15.5A8.5 8.5 0 0 1 8.5 4 8.5 8.5 0 1 0 20 15.5z"/></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+<symbol id="i-bolt" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 10-13h-7z"/></symbol>
+</svg>
+<div class="app" id="app">
+<aside class="sidebar" id="sidebar">
+  <div class="brand">
+    <div class="brand-mark"><svg><use href="#i-network"/></svg></div>
+    <div class="brand-name">agent-hands</div>
+    <div class="brand-version">v0.6 concept</div>
+  </div>
+  <div class="nav-label">WORKSPACE</div>
+  <nav class="nav">
+    <button class="nav-item active" data-page="overview"><svg><use href="#i-grid"/></svg><span>Dashboard</span></button>
+    <button class="nav-item" data-page="connectivity"><svg><use href="#i-network"/></svg><span>Connections</span></button>
+    <button class="nav-item" data-page="projects"><svg><use href="#i-folder"/></svg><span>Projects</span></button>
+    <button class="nav-item" data-page="tasks"><svg><use href="#i-terminal"/></svg><span>Tasks</span><span class="nav-count">2</span></button>
+    <button class="nav-item" data-page="history"><svg><use href="#i-clock"/></svg><span>Tool History</span></button>
+    <button class="nav-item" data-page="settings"><svg><use href="#i-settings"/></svg><span>Settings</span></button>
+  </nav>
+  <div class="sidebar-spacer"></div>
+  <div class="device-mini">
+    <div class="device-avatar"><svg><use href="#i-server"/></svg></div>
+    <div><div class="device-name">GPU-VM-01</div><div class="device-meta">Windows · Local agent</div></div>
+  </div>
+  <div class="sidebar-footer">
+    <button id="open-prefs"><svg><use href="#i-settings"/></svg><span>Settings</span></button>
+    <button id="collapse-sidebar" title="Collapse sidebar"><svg><use href="#i-chevron"/></svg><span>Collapse</span></button>
+  </div>
+</aside>
+<div class="main-shell">
+  <header class="topbar">
+    <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar"><svg><use href="#i-grid"/></svg></button>
+    <div class="breadcrumb"><span>agent-hands</span><svg style="width:13px;height:13px"><use href="#i-chevron"/></svg><strong id="breadcrumb-current">Overview</strong></div>
+    <div class="top-spacer"></div>
+    <div class="host-status"><span class="dot"></span> Device online</div>
+    <button class="top-action" id="open-search"><svg><use href="#i-search"/></svg><span>Search</span><span class="subtle">⌘ K</span></button>
+    <button class="icon-btn" id="toggle-theme" title="Toggle theme"><svg id="theme-icon"><use href="#i-sun"/></svg></button>
+    <button class="icon-btn" id="open-prefs-top" title="Settings"><svg><use href="#i-settings"/></svg></button>
+  </header>
+  <main class="content">
+    <div class="demo-note"><span class="tag">DESIGN PREVIEW</span><span>Illustrative data only · no connection to the running agent</span></div>
+
+    <!-- OVERVIEW -->
+    <section class="page active" id="page-overview">
+      <div class="page-head"><div><h1>Dashboard</h1><p>Monitor activity, check system health and handle urgent actions.</p></div><div class="page-actions">
+        <button class="btn" data-action="toggle-pause" id="pause-button"><svg><use href="#i-shield"/></svg> Pause MCP</button>
+        <button class="btn" data-action="toggle-tunnel" id="tunnel-button"><svg><use href="#i-cloud"/></svg> Stop tunnel</button>
+        <button class="btn primary" data-action="toast" data-message="Connection test passed in this visual prototype"><svg><use href="#i-bolt"/></svg> Test connection</button>
+        <button class="btn ghost" data-action="toast" data-message="Preview refreshed"><svg><use href="#i-clock"/></svg> Refresh</button>
+      </div></div>
+      <div class="grid metrics">
+        <div class="panel metric"><div class="metric-top">TOOL CALLS · 7 DAYS <span class="metric-icon"><svg><use href="#i-activity"/></svg></span></div><div class="metric-value">1,284</div><div class="metric-sub">Across 9 tools · sample data</div></div>
+        <div class="panel metric"><div class="metric-top">TASKS · 7 DAYS <span class="metric-icon"><svg><use href="#i-terminal"/></svg></span></div><div class="metric-value">24</div><div class="metric-sub">2 running · 20 completed</div></div>
+        <div class="panel metric"><div class="metric-top">SUCCESS RATE <span class="metric-icon"><svg><use href="#i-check"/></svg></span></div><div class="metric-value">97.6%</div><div class="metric-sub">Based on recorded tool calls</div></div>
+        <div class="panel metric"><div class="metric-top">ERRORS <span class="metric-icon"><svg><use href="#i-alert"/></svg></span></div><div class="metric-value">31</div><div class="metric-sub">2.4% of calls · sample data</div></div>
+      </div>
+      <div class="grid two-col" style="margin-bottom:16px">
+        <div class="panel panel-pad">
+          <div class="section-row" style="margin-top:0"><div><div class="panel-title">Tool call frequency</div><div class="panel-hint">Calls per day · last 7 days · illustrative data</div></div><span class="pill gray">7 days</span></div>
+          <svg viewBox="0 0 620 150" role="img" aria-label="Illustrative line chart showing tool call frequency" style="width:100%;height:150px;overflow:visible">
+            <path d="M12 24H608M12 62H608M12 100H608M12 138H608" stroke="var(--border)" stroke-dasharray="3 5"/>
+            <polyline points="16,102 112,84 208,95 304,48 400,67 496,28 592,43" stroke="var(--accent)" stroke-width="2.5" fill="none"/>
+            <path d="M16 102L112 84L208 95L304 48L400 67L496 28L592 43L592 138L16 138Z" fill="var(--accent)" opacity=".08"/>
+            <g fill="var(--muted)" font-size="10"><text x="16" y="149">Mon</text><text x="112" y="149">Tue</text><text x="208" y="149">Wed</text><text x="304" y="149">Thu</text><text x="400" y="149">Fri</text><text x="496" y="149">Sat</text><text x="592" y="149" text-anchor="end">Sun</text></g>
+          </svg>
+        </div>
+        <div class="panel panel-pad">
+          <div class="section-row" style="margin-top:0"><div><div class="panel-title">Task outcomes</div><div class="panel-hint">Completed, running and failed · sample data</div></div></div>
+          <div class="kv"><span class="k">Completed</span><span class="v">20 <span class="subtle">· 83%</span></span></div><div class="progress"><span style="width:83%"></span></div>
+          <div class="kv"><span class="k">Running</span><span class="v">2 <span class="subtle">· 8%</span></span></div><div class="progress"><span style="width:8%"></span></div>
+          <div class="kv"><span class="k">Failed</span><span class="v">2 <span class="subtle">· 8%</span></span></div><div class="progress"><span style="width:8%"></span></div>
+          <div class="section-row"><div><div class="panel-title">Tool error rate</div><div class="panel-hint">Error / denied / timeout · daily rate · illustrative data</div></div><span class="pill gray">2.4%</span></div>
+          <svg viewBox="0 0 300 74" role="img" aria-label="Illustrative tool error-rate trend" style="width:100%;height:74px">
+            <path d="M4 14H296M4 36H296M4 58H296" stroke="var(--border)" stroke-dasharray="3 5"/>
+            <polyline points="5,28 53,46 101,40 149,18 197,32 245,52 295,42" stroke="var(--warning)" stroke-width="2" fill="none"/>
+          </svg>
+          <div class="footer-note">Global permission mode: Normal · MCP server: Online · Tunnel: Connected</div>
+        </div>
+      </div>
+      <div class="attention">
+        <div class="attention-icon"><svg><use href="#i-alert"/></svg></div>
+        <div><strong>1 command is waiting for approval</strong><p>run_command · Install FFmpeg · Requested by oauth:gemini-web · Expires in 01:42</p></div>
+        <button class="btn small" data-goto="settings" data-sub="permissions">Review request <svg><use href="#i-chevron"/></svg></button>
+      </div>
+      <div class="grid two-col">
+        <div class="grid" style="gap:14px">
+          <div class="panel">
+            <div class="panel-head"><div><div class="panel-title">Agent activity</div><div class="panel-hint">Plans reported by connected clients</div></div><button class="text-link" data-goto="tasks">View tasks</button></div>
+            <div class="panel-pad">
+              <div style="display:flex;align-items:center;gap:10px;margin-bottom:13px"><div class="metric-icon" style="color:var(--accent)"><svg><use href="#i-bolt"/></svg></div><div style="flex:1"><strong style="font-size:12px">Render episode · video-tools</strong><div class="panel-hint">oauth:gemini-web · Active plan</div></div><span class="pill blue">In progress</span></div>
+              <div class="progress"><span style="width:64%"></span></div>
+              <div class="flex" style="display:flex;justify-content:space-between;margin-top:7px;font-size:10px;color:var(--subtle)"><span>4 of 6 steps completed</span><span>Last update 18s ago</span></div>
+              <div class="activity-list" style="padding:0;margin-top:8px">
+                <div class="activity-row"><div class="activity-mark"><svg><use href="#i-check"/></svg></div><div class="activity-text"><strong>Read storyboard and asset manifest</strong><span>Completed · 2 minutes ago</span></div><span class="pill green">Done</span></div>
+                <div class="activity-row"><div class="activity-mark"><svg><use href="#i-terminal"/></svg></div><div class="activity-text"><strong>Render sequence chunks</strong><span>GPU worker · 8 of 12 chunks</span></div><span class="pill blue">Running</span></div>
+                <div class="activity-row"><div class="activity-mark"><svg><use href="#i-clock"/></svg></div><div class="activity-text"><strong>Run visual QA</strong><span>Waiting for render completion</span></div><span class="pill gray">Queued</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><div><div class="panel-title">Recent tool activity</div><div class="panel-hint">Latest operations recorded by the MCP server</div></div><button class="text-link" data-goto="history">View history</button></div>
+            <div class="table-wrap"><table><thead><tr><th>Tool</th><th>Client</th><th>Result</th><th>Time</th></tr></thead><tbody>
+              <tr data-goto="history"><td><span class="mono">run_task</span></td><td>Gemini Web</td><td><span class="pill green">Success</span></td><td>12:41:03</td></tr>
+              <tr data-goto="history"><td><span class="mono">read_file</span></td><td>ChatGPT</td><td><span class="pill green">Success</span></td><td>12:39:51</td></tr>
+              <tr data-goto="history"><td><span class="mono">run_command</span></td><td>Gemini Web</td><td><span class="pill yellow">Approval</span></td><td>12:38:18</td></tr>
+            </tbody></table></div>
+          </div>
+        </div>
+        <div class="grid" style="gap:14px">
+          <div class="panel">
+            <div class="panel-head"><div><div class="panel-title">System health</div><div class="panel-hint">Host snapshot · illustrative sample</div></div><button class="text-link" data-goto="settings" data-sub="diagnostics">Details</button></div>
+            <div class="panel-pad">
+              <div class="kv"><span class="k">CPU</span><span class="v">32% <span class="subtle">· 12 cores</span></span></div>
+              <div class="kv"><span class="k">Memory</span><span class="v">18.4 / 32 GB</span></div>
+              <div class="kv"><span class="k">GPU</span><span class="v">NVIDIA RTX 4060</span></div>
+              <div class="kv"><span class="k">Disk free</span><span class="v">402 GB</span></div>
+              <div class="kv"><span class="k">Uptime</span><span class="v">3d 04h 18m</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CONNECTIVITY -->
+    <section class="page" id="page-connectivity">
+      <div class="page-head"><div><h1>Connections</h1><p>Configure network access, tunnels and AI client authentication.</p></div></div>
+      <div class="subnav" data-tabs="connectivity">
+        <button class="active" data-subview="network">Network & Tunnel</button>
+        <button data-subview="clients">AI Clients</button>
+      </div>
+      <div class="subview active" data-view="network">
+        <div class="notice"><svg><use href="#i-info"/></svg><span><strong>Gateway mode</strong> runs cloudflared on this device. Devices behind a shared tunnel must bind to a reachable LAN address and must not reuse the gateway tunnel token.</span></div>
+        <div class="grid two-col">
+          <div class="panel panel-pad">
+            <div class="section-row" style="margin-top:0"><div><div class="panel-title">Device & listener</div><div class="panel-hint">Local MCP server configuration</div></div><span class="pill green">Listening</span></div>
+            <div class="form-grid">
+              <div class="field"><label>Device name</label><input class="input" value="GPU-VM-01"></div>
+              <div class="field"><label>Local port</label><input class="input" value="8765"></div>
+              <div class="field"><label>Public hostname</label><input class="input" value="device.example.com"></div>
+              <div class="field"><label>Bind address</label><input class="input mono" value="127.0.0.1"></div>
+              <div class="field"><label>Deployment mode</label><select class="select"><option>Gateway — run cloudflared here</option><option>Behind shared tunnel</option></select></div>
+              <div class="field"><label>Tunnel protocol</label><select class="select"><option>HTTP/2 · Recommended for restricted networks</option><option>QUIC</option><option>Auto</option></select></div>
+            </div>
+            <div class="field"><label>Cloudflare ingress preview</label><div class="inline-field"><input class="input mono" readonly value="device.example.com → http://localhost:8765"><button class="btn" data-action="copy">Copy</button></div></div>
+            <div class="drawer-actions"><button class="btn primary" data-action="toast" data-message="Connection settings saved in preview">Save changes</button><button class="btn" data-action="toast" data-message="Connection test completed in preview">Test connection</button></div>
+          </div>
+          <div class="grid" style="gap:14px">
+            <div class="panel panel-pad">
+              <div class="section-row" style="margin-top:0"><div><div class="panel-title">Tunnel runtime</div><div class="panel-hint">cloudflared supervisor</div></div><span class="status success">Healthy</span></div>
+              <div class="kv"><span class="k">Version</span><span class="v">2026.12.2</span></div>
+              <div class="kv"><span class="k">Process</span><span class="v">cloudflared.exe · PID 9312</span></div>
+              <div class="kv"><span class="k">Restarts</span><span class="v">0</span></div>
+              <div class="kv"><span class="k">Last connection</span><span class="v">Singapore · sin01</span></div>
+              <div class="drawer-actions"><button class="btn" data-action="toggle-tunnel" id="tunnel-button-2">Stop tunnel</button><button class="btn" data-action="toast" data-message="Cloudflared update queued in preview">Update binary</button></div>
+            </div>
+            <div class="panel panel-pad">
+              <div class="section-row" style="margin-top:0"><div><div class="panel-title">Cloudflare token</div><div class="panel-hint">Stored securely on this device</div></div><span class="pill green">Configured</span></div>
+              <div class="inline-field"><input class="input mono" value="••••••••••••••••••••••••" readonly><button class="btn" data-action="toast" data-message="Token reveal is disabled in this design preview">Reveal</button></div>
+              <div class="drawer-actions"><button class="btn" data-action="toast" data-message="Paste a new token in the production form">Replace token</button><button class="btn danger" data-action="confirm" data-title="Delete Cloudflare token?" data-message="The tunnel will stop and this device will no longer be able to authenticate to the configured tunnel.">Delete token</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="subview" data-view="clients">
+        <div class="grid two-col">
+          <div class="grid" style="gap:14px">
+            <div class="panel panel-pad">
+              <div class="section-row" style="margin-top:0"><div><div class="panel-title">MCP endpoint</div><div class="panel-hint">Streamable HTTP · JSON-RPC 2.0</div></div><span class="pill green">Reachable</span></div>
+              <div class="field"><label>Endpoint URL</label><div class="inline-field"><input class="input mono" readonly value="https://device.example.com/mcp"><button class="btn" data-action="copy">Copy</button></div></div>
+              <div class="kv"><span class="k">OAuth</span><span class="v">Dynamic Client Registration · PKCE S256</span></div>
+              <div class="kv"><span class="k">Bearer auth</span><span class="v">Authorization: Bearer [masked]</span></div>
+              <div class="drawer-actions"><button class="btn primary" data-action="toast" data-message="MCP URL copied in preview"><svg><use href="#i-copy"/></svg> Copy endpoint</button><button class="btn" data-action="toast" data-message="Sample JSON copied in preview">Copy client JSON</button></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head"><div><div class="panel-title">Connected OAuth clients</div><div class="panel-hint">Revoke individual OAuth clients</div></div><span class="pill green">2 connected</span></div>
+              <div class="project-row"><div class="project-icon">G</div><div class="project-info"><strong>Gemini Web</strong><p class="mono">oauth · gemini-client-01 · Last used 2 min ago</p></div><span class="pill green">Active</span><button class="btn small danger" data-action="confirm" data-title="Revoke Gemini Web?" data-message="Its OAuth tokens will stop working immediately.">Revoke</button></div>
+              <div class="project-row"><div class="project-icon">C</div><div class="project-info"><strong>ChatGPT</strong><p class="mono">oauth · chatgpt-client-02 · Last used 1 hour ago</p></div><span class="pill green">Active</span><button class="btn small danger" data-action="confirm" data-title="Revoke ChatGPT?" data-message="Its OAuth tokens will stop working immediately.">Revoke</button></div>
+            </div>
+            <div class="panel panel-pad">
+              <div class="section-row" style="margin-top:0"><div><div class="panel-title">Shared Bearer API key</div><div class="panel-hint">Used by manual MCP clients · currently one shared key</div></div><span class="pill yellow">Shared credential</span></div>
+              <div class="inline-field"><input class="input mono" readonly value="••••••••••••••••••••••••a1b2"><button class="btn" data-action="toast" data-message="Key reveal is disabled in this design preview">Reveal</button><button class="btn" data-action="copy">Copy</button></div>
+              <div class="drawer-actions"><button class="btn danger" data-action="confirm" data-title="Regenerate shared API key?" data-message="Every manual Bearer client using the current key will lose access until its configuration is updated.">Regenerate key</button></div>
+            </div>
+          </div>
+          <div class="grid" style="gap:14px">
+            <div class="panel panel-pad">
+              <div class="section-row" style="margin-top:0"><div><div class="panel-title">Pending OAuth pairing</div><div class="panel-hint">One-time code · expires in 04:18</div></div><span class="pill yellow">Waiting</span></div>
+              <div style="font-size:27px;letter-spacing:.18em;font-weight:750;text-align:center;padding:17px 0;color:var(--text)">482 913</div>
+              <p class="muted" style="font-size:11px;text-align:center;margin:0 0 14px">Enter this code on the client authorization page.</p>
+              <button class="btn danger" style="width:100%" data-action="confirm" data-title="Cancel pairing request?" data-message="This one-time code will no longer be accepted.">Cancel request</button>
+            </div>
+            <div class="panel panel-pad">
+              <div class="section-row" style="margin-top:0"><div><div class="panel-title">MCP tool catalog</div><div class="panel-hint">28 built-in tools · grouped reference</div></div><span class="pill blue">28 tools</span></div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px"><span class="pill gray mono">system_status</span><span class="pill gray mono">run_command</span><span class="pill gray mono">read_file</span><span class="pill gray mono">write_file</span><span class="pill gray mono">manage_task</span><span class="pill gray mono">batch_call</span></div>
+              <div class="footer-note">Default project is managed in Projects. Client-specific defaults are not currently supported.</div>
+            </div>
+            <div class="panel panel-pad">
+              <div class="section-row" style="margin-top:0"><div><div class="panel-title">Advanced OAuth recovery</div><div class="panel-hint">Only use when automatic registration fails</div></div></div>
+              <button class="btn" data-action="toast" data-message="Manual OAuth client form would expand here">Open manual client setup</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PROJECTS -->
+    <section class="page" id="page-projects">
+      <div class="page-head"><div><h1>Projects</h1><p>Control workspace access, default context and project-level MCP trust.</p></div><div class="page-actions"><button class="btn primary" data-action="toast" data-message="Add project dialog opened in preview"><svg><use href="#i-plus"/></svg> Add project</button></div></div>
+      <div class="panel panel-pad" style="margin-bottom:14px">
+        <div class="form-grid" style="align-items:end">
+          <div><div class="panel-title" style="margin-bottom:4px">Default project</div><div class="panel-hint">Applied when an AI client omits cwd.</div></div>
+          <div><select class="select"><option>video-tools</option><option>agent-hands</option></select></div>
+        </div>
+      </div>
+      <div class="split">
+        <div class="panel">
+          <div class="panel-head"><div><div class="panel-title">Project workspaces</div><div class="panel-hint">2 registered · 1 discovered</div></div><div class="panel-tools"><button class="btn small" data-action="toast" data-message="Project list refreshed in preview">Refresh</button></div></div>
+          <div class="project-row selected" data-project="video-tools"><div class="project-icon"><svg><use href="#i-folder"/></svg></div><div class="project-info"><strong>video-tools</strong><p>C:\Users\ADMIN\Desktop\Code\video-tools</p><div style="display:flex;gap:6px;margin-top:6px"><span class="pill green">Registered</span><span class="pill blue">Trusted</span><span class="pill gray">playwright</span></div></div><span class="subtle" style="font-size:10px">main</span></div>
+          <div class="project-row" data-project="agent-hands"><div class="project-icon"><svg><use href="#i-folder"/></svg></div><div class="project-info"><strong>agent-hands</strong><p>C:\Users\ADMIN\Desktop\Code\agent-hands</p><div style="display:flex;gap:6px;margin-top:6px"><span class="pill green">Registered</span><span class="pill yellow">Not trusted</span><span class="pill gray">AGENTS.md</span></div></div><span class="subtle" style="font-size:10px">main</span></div>
+          <div class="project-row" data-project="cartoonkit"><div class="project-icon"><svg><use href="#i-folder"/></svg></div><div class="project-info"><strong>cartoonkit-lite</strong><p>C:\Users\ADMIN\Desktop\Code\cartoonkit-lite</p><div style="display:flex;gap:6px;margin-top:6px"><span class="pill gray">Discovered</span></div></div><span class="subtle" style="font-size:10px">main</span></div>
+          <div class="footer-note" style="padding:12px 15px">Discovered folders are visible for review but are not registered or trusted.</div>
+        </div>
+        <aside class="drawer" id="project-detail">
+          <div class="drawer-head"><div class="project-icon"><svg><use href="#i-folder"/></svg></div><div style="flex:1"><div class="drawer-title" id="project-title">video-tools</div><div class="panel-hint">Selected project</div></div><button class="icon-btn" data-action="toast" data-message="Project detail remains open"><svg><use href="#i-chevron"/></svg></button></div>
+          <div class="drawer-body">
+            <div class="kv"><span class="k">Path</span><span class="v mono" id="project-path">C:\Users\ADMIN\Desktop\Code\video-tools</span></div>
+            <div class="kv"><span class="k">Git branch</span><span class="v" id="project-branch">main</span></div>
+            <div class="kv"><span class="k">Instruction file</span><span class="v" id="project-agents">AGENTS.md · present</span></div>
+            <div class="kv"><span class="k">MCP config</span><span class="v" id="project-mcp">.agents/mcp.json · present</span></div>
+            <div class="section-row"><div class="panel-title">Declared MCP servers</div><span class="pill blue" id="project-server-count">1 configured</span></div>
+            <div class="client-card"><div style="display:flex;align-items:center;justify-content:space-between"><strong id="project-server">playwright</strong><span class="pill gray">Declared</span></div><p>Server name is read from project config. Runtime health is not available in this preview.</p><div class="footer-note" id="project-scope">Project scope · requires trust to run</div></div>
+            <div class="section-row"><div class="panel-title">Permissions</div><span class="pill gray">Project override</span></div>
+            <div class="field"><label>Permission override</label><select class="select" id="project-permission"><option value="inherit">Inherit global</option><option value="readonly">Read-only</option><option value="normal">Normal</option><option value="full" disabled>Full · above global ceiling</option></select></div>
+            <div class="kv"><span class="k">Global ceiling</span><span class="v" id="project-global-ceiling">Normal</span></div>
+            <div class="kv"><span class="k">Effective permission</span><span class="v" id="project-effective">Normal · inherited</span></div>
+            <p class="footer-note">A project override can narrow access, never raise it above the global permission ceiling. Enforcement happens in the backend.</p>
+            <div class="section-row"><div class="panel-title">Trust & access</div><span class="pill green" id="project-trust-label">Trusted</span></div>
+            <p class="muted" style="font-size:11px;margin:0 0 12px">Trust permits this project's MCP configuration to run. It does not change the underlying allowed-root boundary.</p>
+            <div class="drawer-actions"><button class="btn" id="trust-project" data-action="trust-project">Revoke trust</button><button class="btn danger" data-action="confirm" data-title="Remove project?" data-message="The folder will not be deleted, but agent-hands will remove this project registration and its access grant.">Remove project</button></div>
+          </div>
+        </aside>
+      </div>
+      <div class="section-row"><div><div class="section-title">Global MCP servers</div><div class="panel-hint">Declared in ~/.agents/mcp.json and shared across projects.</div></div></div>
+      <div class="panel panel-pad"><div class="kv"><span class="k">playwright</span><span class="v">stdio · global scope</span></div><div class="kv"><span class="k">Database tools</span><span class="v">Not configured</span></div></div>
+    </section>
+
+    <!-- TASKS -->
+    <section class="page" id="page-tasks">
+      <div class="page-head"><div><h1>Tasks</h1><p>Inspect background processes, their status and output.</p></div></div>
+
+        <div class="toolbar"><input class="input" placeholder="Search command, task ID or working directory"><select class="select"><option>All statuses</option><option>Running</option><option>Completed</option><option>Failed</option></select><button class="btn" data-action="toast" data-message="Task list refreshed">Refresh</button></div>
+        <div class="split">
+          <div class="panel"><div class="panel-head"><div><div class="panel-title">Background tasks</div><div class="panel-hint">Running tasks are pinned to the top</div></div></div>
+            <div class="table-wrap"><table><thead><tr><th>Task</th><th>Status</th><th>Duration</th></tr></thead><tbody>
+              <tr class="selected" data-task="render"><td><strong>npm run render:full</strong><div class="subtle">video-tools · task-01</div></td><td><span class="pill blue">Running</span></td><td>04:21</td></tr>
+              <tr data-task="encode"><td><strong>ffmpeg -i final.mov</strong><div class="subtle">video-tools · task-02</div></td><td><span class="pill blue">Running</span></td><td>00:58</td></tr>
+              <tr data-task="qa"><td><strong>node visual-qa.js</strong><div class="subtle">agent-hands · task-03</div></td><td><span class="pill green">Completed</span></td><td>00:12</td></tr>
+            </tbody></table></div>
+          </div>
+          <div class="drawer"><div class="drawer-head"><div style="flex:1"><div class="drawer-title" id="task-title">npm run render:full</div><div class="panel-hint" id="task-id">task-01 · Running</div></div><button class="btn small danger" id="kill-task-button" data-action="confirm" data-title="Kill running task?" data-message="The process tree for this task will be terminated.">Kill task</button></div>
+            <div class="drawer-body"><div class="kv"><span class="k">Working directory</span><span class="v mono" id="task-cwd">C:\Users\ADMIN\Desktop\Code\video-tools</span></div><div class="kv"><span class="k">Started</span><span class="v" id="task-started">12:41:03</span></div><div class="kv"><span class="k">Exit code</span><span class="v" id="task-exit-code">—</span></div><div class="section-row"><div class="panel-title">Live output</div><span class="pill blue">Streaming</span></div>
+              <div class="logbox" id="task-output">[render] loading scene manifest<br>[render] GPU device: RTX 4060<br>[render] chunk 08 / 12 completed<br>[render] chunk 09 / 12 running<br>[render] progress 64%</div>
+            </div>
+          </div>
+        </div>
+    </section>
+
+    <!-- TOOL HISTORY -->
+    <section class="page" id="page-history">
+      <div class="page-head"><div><h1>Tool History</h1><p>Search recorded tool calls and inspect their redacted arguments, results and errors.</p></div></div>
+
+        <div class="toolbar"><input class="input" id="history-search" placeholder="Search tool, arguments, path or output"><select class="select"><option>All statuses</option><option>Success</option><option>Error</option><option>Denied</option><option>Approval timeout</option></select><select class="select"><option>All clients</option><option>Gemini Web</option><option>ChatGPT</option><option>Bearer API key</option></select><button class="btn" data-action="toast" data-message="History refreshed">Refresh</button></div>
+        <div class="panel"><div class="table-wrap"><table id="history-table"><thead><tr><th>Time</th><th>Tool</th><th>Principal</th><th>Summary</th><th>Status</th><th>Duration</th></tr></thead><tbody>
+          <tr><td>12:41:03</td><td class="mono">run_task</td><td>Gemini Web</td><td>npm run render:full</td><td><span class="pill green">Success</span></td><td>42 ms</td></tr>
+          <tr><td>12:40:31</td><td class="mono">system_status</td><td>ChatGPT</td><td>Read host status</td><td><span class="pill green">Success</span></td><td>118 ms</td></tr>
+          <tr><td>12:39:55</td><td class="mono">get_file_link</td><td>Gemini Web</td><td>render/final.mp4</td><td><span class="pill green">Success</span></td><td>9 ms</td></tr>
+          <tr><td>12:38:10</td><td class="mono">run_command</td><td>Gemini Web</td><td>winget install FFmpeg</td><td><span class="pill yellow">Approval timeout</span></td><td>120 s</td></tr>
+          <tr><td>12:37:02</td><td class="mono">auth</td><td>Bearer API key</td><td>Invalid or missing key</td><td><span class="pill red">Auth failure</span></td><td>0 ms</td></tr>
+        </tbody></table></div><div style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between"><span class="panel-hint">Showing 5 of 137 records · sample data</span><div style="display:flex;gap:6px"><button class="btn small">Previous</button><button class="btn small">Next</button><button class="btn small" data-action="toast" data-message="History export requires backend support">Export</button></div></div></div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="page" id="page-settings">
+      <div class="page-head"><div><h1>Settings</h1><p>Manage application preferences, global security policy and diagnostics.</p></div></div>
+      <div class="subnav" data-tabs="settings">
+        <button class="active" data-subview="general">General</button>
+        <button data-subview="permissions">Global Permissions</button>
+        <button data-subview="diagnostics">Diagnostics</button>
+      </div>
+      <div class="subview active" data-view="general">
+        <div class="grid two-col">
+          <div class="panel panel-pad">
+            <div class="section-row" style="margin-top:0"><div><div class="panel-title">Appearance</div><div class="panel-hint">Choose your preferred theme</div></div></div>
+            <div class="field"><label>Theme</label><select class="select" id="theme-select"><option value="dark">Dark</option><option value="light">Light</option><option value="system">System default</option></select></div>
+          </div>
+          <div class="panel panel-pad">
+            <div class="section-row" style="margin-top:0"><div><div class="panel-title">Startup</div><div class="panel-hint">Desktop app behavior</div></div></div>
+            <div class="kv"><span class="k">Launch at sign-in</span><span class="v"><button class="switch on" id="autostart-switch" aria-label="Toggle autostart"></button></span></div>
+            <div class="kv"><span class="k">Close to tray</span><span class="v"><span class="pill gray">Not exposed in current UI API</span></span></div>
+          </div>
+          <div class="panel panel-pad">
+            <div class="section-row" style="margin-top:0"><div class="panel-title">About</div></div>
+            <div class="kv"><span class="k">Application</span><span class="v">agent-hands</span></div>
+            <div class="kv"><span class="k">Prototype target</span><span class="v">v0.6 concept</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="subview" data-view="permissions">
+        <div class="section-row" style="margin-top:0"><div><div class="panel-title">Global Permissions</div><div class="panel-hint">System-wide permission ceiling, approvals and file-link access.</div></div></div>
+      <div class="grid two-col">
+        <div class="grid" style="gap:14px">
+          <div class="panel panel-pad">
+            <div class="section-row" style="margin-top:0"><div><div class="panel-title">Permission mode</div><div class="panel-hint">Enforced by the local MCP server</div></div><span class="pill yellow">Normal mode</span></div>
+            <div class="field"><label>Current mode</label><select class="select" id="permission-mode"><option value="readonly">Read-only</option><option value="normal" selected>Normal — dangerous operations require approval</option><option value="full">Full — expanded execution permissions</option></select></div>
+            <div class="notice warn" style="margin:0"><svg><use href="#i-shield"/></svg><span>Full mode expands execution permissions but does not remove the hard allowed-root and system/credential path protections.</span></div>
+            <div class="drawer-actions"><button class="btn primary" id="save-permission" data-action="save-permission">Save permission mode</button></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><div><div class="panel-title">Pending approvals</div><div class="panel-hint">One canonical queue for owner decisions</div></div><span class="pill yellow">1 waiting</span></div>
+            <div class="panel-pad">
+              <div class="approval">
+                <div class="approval-top"><span class="pill yellow">Needs review</span><strong>run_command</strong><span class="subtle" style="margin-left:auto;font-size:10px">Expires in 01:42</span></div>
+                <div class="mono">winget install Gyan.FFmpeg</div>
+                <p>Reason: software installation · Requested by oauth:gemini-web</p>
+                <div class="approval-actions"><button class="btn primary" data-action="confirm" data-title="Approve this command?" data-message="This command will be executed on the device. Review the command and requesting client before proceeding.">Approve</button><button class="btn danger" data-action="confirm" data-title="Deny this command?" data-message="The waiting command will be rejected and will not execute.">Deny</button></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="grid" style="gap:14px">
+          <div class="panel panel-pad">
+            <div class="section-row" style="margin-top:0"><div><div class="panel-title">Approval policy</div><div class="panel-hint">How long a request may wait</div></div></div>
+            <div class="kv"><span class="k">Current timeout</span><span class="v">120 seconds</span></div>
+            <div class="notice warn" style="margin-top:12px;margin-bottom:0"><svg><use href="#i-alert"/></svg><span>Editing approval timeout requires a backend save command. This prototype displays the current value as read-only.</span></div>
+          </div>
+          <div class="panel panel-pad">
+            <div class="section-row" style="margin-top:0"><div><div class="panel-title">File-link credential</div><div class="panel-hint">Used by the GET /file endpoint</div></div><span class="pill green">Stored securely</span></div>
+            <div class="field"><label>File key</label><div class="inline-field"><input class="input mono" value="••••••••••••••••77aa" readonly><button class="btn" data-action="toast" data-message="Secret reveal is disabled in the visual prototype">Reveal</button><button class="btn" data-action="copy">Copy</button></div></div>
+            <p class="panel-hint">Rotating this key invalidates previously generated file links. It does not change the MCP API key.</p>
+            <div class="drawer-actions"><button class="btn danger" data-action="confirm" data-title="Rotate file-link key?" data-message="All existing file links using the previous key will stop working immediately.">Rotate file key</button></div>
+          </div>
+        </div>
+      </div>
+      </div>
+      <div class="subview" data-view="diagnostics">
+      <div class="page-head"><div><h1>Diagnostics</h1><p>Inspect host capabilities and collect a support report without exposing secrets.</p></div><div class="page-actions"><button class="btn" data-action="toast" data-message="Sanitized diagnostic report copied in preview"><svg><use href="#i-copy"/></svg> Copy report</button></div></div>
+      <div class="grid metrics">
+        <div class="panel metric"><div class="metric-top">CPU <span class="metric-icon"><svg><use href="#i-server"/></svg></span></div><div class="metric-value">32%</div><div class="metric-sub">12 logical cores</div></div>
+        <div class="panel metric"><div class="metric-top">MEMORY <span class="metric-icon"><svg><use href="#i-grid"/></svg></span></div><div class="metric-value">18.4 GB</div><div class="metric-sub">Available of 32 GB</div></div>
+        <div class="panel metric"><div class="metric-top">GPU <span class="metric-icon"><svg><use href="#i-bolt"/></svg></span></div><div class="metric-value">RTX 4060</div><div class="metric-sub">8 GB VRAM · sample data</div></div>
+        <div class="panel metric"><div class="metric-top">DISK FREE <span class="metric-icon"><svg><use href="#i-folder"/></svg></span></div><div class="metric-value">402 GB</div><div class="metric-sub">System volume</div></div>
+      </div>
+      <div class="grid two-col">
+        <div class="panel panel-pad">
+          <div class="section-row" style="margin-top:0"><div><div class="panel-title">Host environment</div><div class="panel-hint">Detected runtime capabilities</div></div><button class="btn small" data-action="toast" data-message="Environment refresh requested in preview">Refresh environment</button></div>
+          <div class="kv"><span class="k">Operating system</span><span class="v">Windows 11 · x86_64</span></div>
+          <div class="kv"><span class="k">Node.js</span><span class="v">Present · v22.x</span></div>
+          <div class="kv"><span class="k">FFmpeg</span><span class="v">Present · nvidia encoder available</span></div>
+          <div class="kv"><span class="k">Environment source</span><span class="v">PowerShell profile</span></div>
+          <div class="kv"><span class="k">Last refreshed</span><span class="v">12:40:05</span></div>
+          <div class="kv"><span class="k">Secret backend</span><span class="v">Windows Credential Manager</span></div>
+          <div class="kv"><span class="k">Data directory</span><span class="v mono">%LOCALAPPDATA%\agent-hands-data</span></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><div><div class="panel-title">Tunnel diagnostics</div><div class="panel-hint">Recent cloudflared supervisor output</div></div><span class="pill green">Ready</span></div>
+          <div class="panel-pad"><div class="kv"><span class="k">Binary</span><span class="v mono">cloudflared.exe</span></div><div class="kv"><span class="k">Pinned version</span><span class="v">2026.12.2</span></div><div class="kv"><span class="k">Last restart</span><span class="v">Never</span></div>
+            <div class="section-row"><div class="panel-title">Log tail</div><button class="text-link" data-action="copy">Copy log</button></div>
+            <div class="logbox">2026-12-21T12:40:01Z INF Registered tunnel connection<br>2026-12-21T12:40:02Z INF Tunnel connection established<br>2026-12-21T12:40:04Z INF Updated routing table<br>2026-12-21T12:40:05Z INF Metrics server started</div>
+          </div>
+        </div>
+      </div>
+      </div>
+    </section>
+  </main>
+</div>
+</div>
+
+<div class="overlay" id="confirm-overlay"><div class="modal"><h3 id="confirm-title">Confirm action</h3><p id="confirm-message">Are you sure?</p><div class="modal-actions"><button class="btn" id="confirm-cancel">Cancel</button><button class="btn danger" id="confirm-ok">Confirm</button></div></div></div>
+<div class="overlay" id="search-overlay"><div class="modal command-modal"><input id="command-search" placeholder="Jump to a page or find a project…"><div class="command-results" id="command-results">
+<button data-goto="overview">Dashboard <span class="subtle">Overview and activity</span></button><button data-goto="connectivity">Connections <span class="subtle">Network and AI clients</span></button><button data-goto="projects">Projects <span class="subtle">Workspace and project access</span></button><button data-goto="tasks">Tasks <span class="subtle">Background processes</span></button><button data-goto="history">Tool History <span class="subtle">Recorded tool calls</span></button><button data-goto="settings">Settings <span class="subtle">Preferences, policy and diagnostics</span></button>
+</div></div></div>
+
+<aside class="right-drawer" id="history-drawer">
+  <div class="section-row" style="margin-top:0"><div><h2 id="history-detail-title" style="margin:0;font-size:18px">Tool call detail</h2><div class="panel-hint" id="history-detail-subtitle">Select a history row</div></div><button class="icon-btn" id="close-history-drawer" aria-label="Close details">×</button></div>
+  <div class="drawer-body">
+    <div class="kv"><span class="k">Tool</span><span class="v mono" id="history-detail-tool"></span></div>
+    <div class="kv"><span class="k">Client</span><span class="v" id="history-detail-client"></span></div>
+    <div class="kv"><span class="k">Time</span><span class="v" id="history-detail-time"></span></div>
+    <div class="kv"><span class="k">Result</span><span class="v" id="history-detail-status"></span></div>
+    <div class="kv"><span class="k">Duration</span><span class="v" id="history-detail-duration"></span></div>
+    <div class="section-row"><div class="panel-title">Arguments / summary</div></div>
+    <div class="codebox" id="history-detail-summary"></div>
+    <div class="footer-note">Illustrative, redacted data. Production detail loads from history_detail(id).</div>
+  </div>
+</aside>
+<div class="toast" id="toast">Preview action</div>
+
+<script>
+(function(){
+  var app=document.getElementById("app");
+  var currentPage="overview";
+  var currentProject="video-tools";
+  var confirmCallback=null;
+  var toastTimer=null;
+  var projectInfo={
+    "video-tools":{name:"video-tools",path:"C:\\Users\\ADMIN\\Desktop\\Code\\video-tools",branch:"main",agents:"AGENTS.md · present",mcp:".agents/mcp.json · present",server:"playwright",trusted:true,registered:true,permissionOverride:"inherit"},
+    "agent-hands":{name:"agent-hands",path:"C:\\Users\\ADMIN\\Desktop\\Code\\agent-hands",branch:"main",agents:"AGENTS.md · present",mcp:".agents/mcp.json · absent",server:"No project MCP servers declared",trusted:false,registered:true,permissionOverride:"inherit"},
+    "cartoonkit":{name:"cartoonkit-lite",path:"C:\\Users\\ADMIN\\Desktop\\Code\\cartoonkit-lite",branch:"main",agents:"AGENTS.md · absent",mcp:".agents/mcp.json · absent",server:"No project MCP servers declared",trusted:false,registered:false,permissionOverride:"inherit"}
+  };
+  function toast(message){
+    var el=document.getElementById("toast");el.textContent=message;el.classList.add("show");
+    clearTimeout(toastTimer);toastTimer=setTimeout(function(){el.classList.remove("show")},2400);
+  }
+  function showPage(name,sub){
+    var page=document.getElementById("page-"+name);if(!page)return;
+    currentPage=name;
+    document.querySelectorAll(".page").forEach(function(p){p.classList.toggle("active",p===page)});
+    document.querySelectorAll(".nav-item").forEach(function(b){b.classList.toggle("active",b.dataset.page===name)});
+    var title={overview:"Dashboard",connectivity:"Connections",projects:"Projects",tasks:"Tasks",history:"Tool History",settings:"Settings"}[name]||name;
+    document.getElementById("breadcrumb-current").textContent=title;
+    if(sub){var subButton=page.querySelector('[data-subview="'+sub+'"]');if(subButton)subButton.click()}
+    document.getElementById("history-drawer").classList.remove("open");
+  }
+  function openConfirm(title,message,callback){
+    document.getElementById("confirm-title").textContent=title||"Confirm action";
+    document.getElementById("confirm-message").textContent=message||"Are you sure?";
+    confirmCallback=callback||function(){toast("Confirmed in preview")};
+    document.getElementById("confirm-overlay").classList.add("open");
+  }
+  function closeConfirm(){document.getElementById("confirm-overlay").classList.remove("open");confirmCallback=null}
+  function openPrefs(){showPage("settings","general")}
+  document.querySelectorAll("[data-page]").forEach(function(b){b.addEventListener("click",function(){showPage(b.dataset.page)})});
+  document.querySelectorAll("[data-goto]").forEach(function(el){el.addEventListener("click",function(){showPage(el.dataset.goto,el.dataset.sub)})});
+  document.querySelectorAll("[data-tabs]").forEach(function(group){
+    group.querySelectorAll("[data-subview]").forEach(function(button){
+      button.addEventListener("click",function(){
+        group.querySelectorAll("[data-subview]").forEach(function(b){b.classList.toggle("active",b===button)});
+        var page=button.closest(".page");
+        page.querySelectorAll(".subview").forEach(function(v){v.classList.toggle("active",v.dataset.view===button.dataset.subview)});
+      });
+    });
+  });
+  document.getElementById("collapse-sidebar").addEventListener("click",function(){app.classList.toggle("sidebar-collapsed")});
+  document.getElementById("toggle-sidebar").addEventListener("click",function(){app.classList.toggle("sidebar-collapsed")});
+  document.getElementById("toggle-theme").addEventListener("click",function(){setTheme(document.documentElement.dataset.theme==="light"?"dark":"light")});
+  function setTheme(theme){document.documentElement.dataset.theme=theme;document.getElementById("theme-select").value=theme;document.getElementById("theme-icon").innerHTML=theme==="light"?'<use href="#i-moon"></use>':'<use href="#i-sun"></use>'}
+  document.getElementById("theme-select").addEventListener("change",function(){setTheme(this.value==="system"?"dark":this.value)});
+  document.getElementById("open-prefs").addEventListener("click",openPrefs);
+  document.getElementById("open-prefs-top").addEventListener("click",openPrefs);
+  document.getElementById("close-history-drawer").addEventListener("click",function(){document.getElementById("history-drawer").classList.remove("open")});
+  document.getElementById("autostart-switch").addEventListener("click",function(){this.classList.toggle("on");toast("Autostart changed in preview only")});
+  document.getElementById("open-search").addEventListener("click",function(){document.getElementById("search-overlay").classList.add("open");document.getElementById("command-search").focus()});
+  document.getElementById("search-overlay").addEventListener("click",function(e){if(e.target===this)this.classList.remove("open")});
+  document.getElementById("command-search").addEventListener("input",function(){
+    var q=this.value.toLowerCase();
+    document.querySelectorAll("#command-results button").forEach(function(b){b.style.display=b.textContent.toLowerCase().includes(q)?"flex":"none"});
+  });
+  document.querySelectorAll("#command-results [data-goto]").forEach(function(b){b.addEventListener("click",function(){showPage(b.dataset.goto);document.getElementById("search-overlay").classList.remove("open")})});
+  document.getElementById("confirm-cancel").addEventListener("click",closeConfirm);
+  document.getElementById("confirm-ok").addEventListener("click",function(){if(confirmCallback)confirmCallback();closeConfirm()});
+  document.getElementById("confirm-overlay").addEventListener("click",function(e){if(e.target===this)closeConfirm()});
+  document.addEventListener("keydown",function(e){if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();document.getElementById("search-overlay").classList.add("open");document.getElementById("command-search").focus()}if(e.key==="Escape"){closeConfirm();document.getElementById("search-overlay").classList.remove("open");document.getElementById("history-drawer").classList.remove("open")}});
+  document.addEventListener("click",function(e){
+    var button=e.target.closest("[data-action]");if(!button)return;
+    var action=button.dataset.action;
+    if(action==="toast")toast(button.dataset.message||"Preview action");
+    if(action==="copy"){var input=button.parentElement.querySelector("input");if(input){input.select();try{document.execCommand("copy")}catch(err){}toast("Copied sample value") }else toast("Copied sample content")}
+    if(action==="confirm")openConfirm(button.dataset.title,button.dataset.message);
+    if(action==="toggle-pause"){var paused=button.textContent.indexOf("Pause")>=0;button.innerHTML=paused?"<svg><use href='#i-shield'></use></svg> Resume MCP":"<svg><use href='#i-shield'></use></svg> Pause MCP";toast(paused?"MCP paused in preview":"MCP resumed in preview")}
+    if(action==="toggle-tunnel"){var stopped=button.textContent.indexOf("Stop")>=0;button.textContent=stopped?"Start tunnel":"Stop tunnel";var other=document.getElementById("tunnel-button-2");if(other)other.textContent=stopped?"Start tunnel":"Stop tunnel";toast(stopped?"Tunnel stopped in preview":"Tunnel started in preview")}
+    if(action==="trust-project"){
+      var p=projectInfo[currentProject];
+      if(!p.registered){openConfirm("Register this project?","The folder will be registered for local agent access. The folder itself will not be modified.",function(){p.registered=true;updateProjectDetail();toast("Project registered in preview")});}
+      else if(!p.trusted){
+        openConfirm("Trust project MCP configuration?","This allows the declared project MCP server configuration to run: "+p.server+". Review its configuration on disk first. Secret environment values are not shown.",function(){p.trusted=true;updateProjectDetail();toast("Project trusted in preview")});
+      } else {p.trusted=false;updateProjectDetail();toast("Project trust revoked in preview")}
+    }
+    if(action==="save-permission"){var mode=document.getElementById("permission-mode").value;if(mode==="full")openConfirm("Enable Full permission mode?","This expands the operations that may run without approval. Hard path restrictions remain active.",function(){toast("Full mode saved in preview")});else toast("Permission mode saved in preview")}
+  });
+  document.querySelectorAll("[data-project]").forEach(function(row){row.addEventListener("click",function(){currentProject=row.dataset.project;document.querySelectorAll("[data-project]").forEach(function(r){r.classList.toggle("selected",r===row)});updateProjectDetail()})});
+  function updateProjectDetail(){
+    var p=projectInfo[currentProject];
+    var hasServers=p.server!=="No project MCP servers declared";
+    document.getElementById("project-title").textContent=p.name;
+    document.getElementById("project-path").textContent=p.path;
+    document.getElementById("project-branch").textContent=p.branch;
+    document.getElementById("project-agents").textContent=p.agents;
+    document.getElementById("project-mcp").textContent=p.mcp;
+    document.getElementById("project-server").textContent=p.server;
+    document.getElementById("project-server-count").textContent=hasServers?"1 configured":"0 configured";
+    document.getElementById("project-trust-label").textContent=!p.registered?"Not registered":(p.trusted?"Trusted":"Not trusted");
+    document.getElementById("project-trust-label").className=!p.registered?"pill gray":(p.trusted?"pill green":"pill yellow");
+    document.getElementById("project-scope").textContent=!p.registered?"Register this discovered folder before managing access.":(hasServers?(p.trusted?"Trusted configuration may run under the current permission policy.":"Project MCP configuration cannot run until this project is trusted."):"No project MCP configuration is declared, so there is nothing to trust.");
+    document.getElementById("trust-project").textContent=!p.registered?"Register project":(p.trusted?"Revoke trust":(hasServers?"Trust project":"No MCP servers to trust"));
+    document.getElementById("trust-project").className=p.trusted?"btn":"btn primary";
+    var permission=document.getElementById("project-permission");
+    var globalMode=document.getElementById("permission-mode").value;
+    if(permission){permission.disabled=!p.registered;permission.value=p.permissionOverride||"inherit";var fullOption=permission.querySelector('option[value="full"]');if(fullOption)fullOption.disabled=globalMode!=="full";}
+    var ranks={readonly:0,normal:1,full:2};var requested=(p.permissionOverride&&p.permissionOverride!=="inherit")?p.permissionOverride:globalMode;
+    var effective=ranks[requested]>ranks[globalMode]?globalMode:requested;
+    var labels={readonly:"Read-only",normal:"Normal",full:"Full"};
+    document.getElementById("project-global-ceiling").textContent=labels[globalMode];
+    var selectOptions=permission.querySelectorAll("option");
+    selectOptions.forEach(function(opt){if(opt.value==="inherit")return;opt.disabled=ranks[opt.value]>ranks[globalMode];});
+    document.getElementById("project-effective").textContent=!p.registered?"Register project to manage permissions":labels[effective]+(p.permissionOverride==="inherit"?" · inherited":(effective!==requested?" · capped by global":" · override"));
+    document.getElementById("trust-project").disabled=p.registered&&!hasServers;
+  }
+  document.getElementById("project-permission").addEventListener("change",function(){projectInfo[currentProject].permissionOverride=this.value;updateProjectDetail();toast("Project permission override changed in preview only")});
+  document.getElementById("permission-mode").addEventListener("change",function(){updateProjectDetail()});
+  var taskSamples={
+    render:{cwd:"C:\\Users\\ADMIN\\Desktop\\Code\\video-tools",started:"12:41:03",exit:"—",output:"[render] loading scene manifest\n[render] GPU device: RTX 4060\n[render] chunk 08 / 12 completed\n[render] chunk 09 / 12 running\n[render] progress 64%",running:true},
+    encode:{cwd:"C:\\Users\\ADMIN\\Desktop\\Code\\video-tools",started:"12:40:18",exit:"—",output:"[ffmpeg] input opened\n[ffmpeg] encoding video stream\n[ffmpeg] frame=1840 fps=58 speed=1.9x",running:true},
+    qa:{cwd:"C:\\Users\\ADMIN\\Desktop\\Code\\agent-hands",started:"12:36:44",exit:"0",output:"[qa] manifest valid\n[qa] all required frames present\n[qa] visual checks passed",running:false}
+  };
+  document.querySelectorAll("#page-tasks tbody tr[data-task]").forEach(function(row){
+    row.addEventListener("click",function(){
+      var taskId=this.dataset.task,sample=taskSamples[taskId];if(!sample)return;
+      document.querySelectorAll("#page-tasks tbody tr[data-task]").forEach(function(other){other.classList.toggle("selected",other===row)});
+      var first=this.querySelector("td strong"),meta=this.querySelector("td .subtle"),status=this.querySelectorAll("td")[1];
+      document.getElementById("task-title").textContent=first?first.textContent:"Task";
+      document.getElementById("task-id").textContent=meta?meta.textContent+" · "+status.textContent:status.textContent;
+      document.getElementById("task-cwd").textContent=sample.cwd;
+      document.getElementById("task-started").textContent=sample.started;
+      document.getElementById("task-exit-code").textContent=sample.exit;
+      document.getElementById("task-output").textContent=sample.output;
+      var kill=document.getElementById("kill-task-button");kill.disabled=!sample.running;kill.style.opacity=sample.running?"1":".45";
+    });
+  });
+  document.getElementById("history-search").addEventListener("input",function(){var q=this.value.toLowerCase();document.querySelectorAll("#history-table tbody tr").forEach(function(row){row.style.display=row.textContent.toLowerCase().includes(q)?"":"none"})});
+  document.querySelectorAll("#history-table tbody tr").forEach(function(row){row.addEventListener("click",function(){var c=this.querySelectorAll("td");if(c.length<6)return;
+    document.getElementById("history-detail-title").textContent=c[1].textContent;document.getElementById("history-detail-subtitle").textContent="Recorded MCP tool call";
+    document.getElementById("history-detail-tool").textContent=c[1].textContent;document.getElementById("history-detail-client").textContent=c[2].textContent;
+    document.getElementById("history-detail-time").textContent=c[0].textContent;document.getElementById("history-detail-status").textContent=c[4].textContent;
+    document.getElementById("history-detail-duration").textContent=c[5].textContent;document.getElementById("history-detail-summary").textContent=c[3].textContent;
+    document.getElementById("history-drawer").classList.add("open");})});
+  document.getElementById("command-search").addEventListener("keydown",function(e){if(e.key==="Escape")document.getElementById("search-overlay").classList.remove("open")});
+  setTheme("dark");
+})();
+</script>
+</body>
+</html>

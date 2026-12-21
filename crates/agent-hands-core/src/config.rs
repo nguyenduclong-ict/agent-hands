@@ -23,6 +23,16 @@ impl PermissionMode {
             PermissionMode::Full => "full",
         }
     }
+
+    /// Return the more restrictive of this mode and the global ceiling.
+    /// ReadOnly < Normal < Full.
+    pub fn capped_by(self, ceiling: Self) -> Self {
+        match (self, ceiling) {
+            (PermissionMode::Full, PermissionMode::ReadOnly | PermissionMode::Normal) => ceiling,
+            (PermissionMode::Normal, PermissionMode::ReadOnly) => PermissionMode::ReadOnly,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +115,10 @@ pub struct Project {
     pub added_at: String,
     #[serde(default)]
     pub last_opened_at: Option<String>,
+    /// Optional project-specific ceiling. None inherits the global mode.
+    /// The effective mode is always capped by Config::permission_mode.
+    #[serde(default)]
+    pub permission_override: Option<PermissionMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +174,9 @@ fn default_bind() -> String {
 fn default_port() -> u16 {
     8765
 }
+pub const MIN_APPROVAL_TIMEOUT_SECS: u64 = 10;
+pub const MAX_APPROVAL_TIMEOUT_SECS: u64 = 900;
+
 fn default_approval_timeout() -> u64 {
     120
 }
@@ -228,6 +245,13 @@ impl Config {
             if !host.contains('.') {
                 return Err("Hostname should be a fully-qualified domain".into());
             }
+        }
+        if !(MIN_APPROVAL_TIMEOUT_SECS..=MAX_APPROVAL_TIMEOUT_SECS)
+            .contains(&self.approval_timeout_secs)
+        {
+            return Err(format!(
+                "Approval timeout must be between {MIN_APPROVAL_TIMEOUT_SECS} and {MAX_APPROVAL_TIMEOUT_SECS} seconds"
+            ));
         }
         if self.allowed_roots.is_empty() {
             return Err("At least one allowed root folder is required".into());
@@ -390,7 +414,10 @@ mod tests {
             assert_eq!(cfg.tunnel_protocol.as_str(), raw);
             assert_eq!(TunnelProtocol::parse(raw), Some(want));
             let saved = serde_json::to_string(&cfg).unwrap();
-            assert!(saved.contains(&format!(r#""tunnel_protocol":"{raw}""#)), "{saved}");
+            assert!(
+                saved.contains(&format!(r#""tunnel_protocol":"{raw}""#)),
+                "{saved}"
+            );
         }
         assert_eq!(TunnelProtocol::parse("udp"), None);
     }

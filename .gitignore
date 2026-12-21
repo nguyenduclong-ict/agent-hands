@@ -11,3 +11,6 @@ cloudflared-darwin-*.tgz
 *.part
 *.part.exe
 node_modules/
+
+# Isolated React/Vite build output during frontend migration
+ui-build/

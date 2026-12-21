@@ -232,6 +232,21 @@ impl DeviceAgent {
         Ok(())
     }
 
+    pub fn set_approval_timeout(&self, timeout_secs: u64) -> Result<(), String> {
+        if !(crate::config::MIN_APPROVAL_TIMEOUT_SECS..=crate::config::MAX_APPROVAL_TIMEOUT_SECS)
+            .contains(&timeout_secs)
+        {
+            return Err(format!(
+                "Approval timeout must be between {} and {} seconds",
+                crate::config::MIN_APPROVAL_TIMEOUT_SECS,
+                crate::config::MAX_APPROVAL_TIMEOUT_SECS
+            ));
+        }
+        let mut cfg = self.config.write().unwrap();
+        cfg.approval_timeout_secs = timeout_secs;
+        self.persist_config(&cfg)
+    }
+
     pub fn save_permissions(
         &self,
         mode: PermissionMode,
@@ -307,6 +322,7 @@ impl DeviceAgent {
             trusted_config_hash: None,
             added_at: crate::util::fmt_ts(crate::util::now_unix()),
             last_opened_at: None,
+            permission_override: None,
         };
         let inside_root = cfg.allowed_roots.iter().any(|root| {
             std::path::Path::new(root)
@@ -319,7 +335,11 @@ impl DeviceAgent {
         }
         cfg.projects.push(project.clone());
         self.persist_config(&cfg)?;
-        Ok(crate::projects::project_value(&project, true))
+        Ok(crate::projects::project_value(
+            &project,
+            true,
+            cfg.permission_mode,
+        ))
     }
 
     pub fn remove_project(&self, id: &str) -> Result<(), String> {
@@ -356,6 +376,19 @@ impl DeviceAgent {
                     .push(default_ws.to_string_lossy().into_owned());
             }
         }
+        self.persist_config(&cfg)
+    }
+
+    pub fn set_project_permission(
+        &self,
+        id: &str,
+        permission_override: Option<PermissionMode>,
+    ) -> Result<(), String> {
+        let mut cfg = self.config.write().unwrap();
+        let Some(project) = cfg.projects.iter_mut().find(|p| p.id == id) else {
+            return Err(format!("Unknown project: {id}"));
+        };
+        project.permission_override = permission_override;
         self.persist_config(&cfg)
     }
 
@@ -866,8 +899,9 @@ impl DeviceAgent {
         verdict: Verdict,
         is_write_or_command: bool,
         preapproved: bool,
+        permission_mode: PermissionMode,
     ) -> Result<(), String> {
-        match self.config().permission_mode {
+        match permission_mode {
             PermissionMode::ReadOnly => {
                 if is_write_or_command {
                     Err("Permission mode is Read-only: writes and commands are blocked".into())
@@ -1026,8 +1060,8 @@ impl DeviceAgent {
         self: &Arc<Self>,
         name: &str,
         args: &serde_json::Value,
-        preapproved: bool,
         ctx_cwd: Option<PathBuf>,
+        permission_mode: PermissionMode,
     ) -> Result<serde_json::Value, String> {
         let rest = name.strip_prefix("mcp__").unwrap_or(name);
         let (server_name, tool_name) = rest
@@ -1053,11 +1087,13 @@ impl DeviceAgent {
         // Downstream annotations are untrusted: proxied tools are
         // treated as write/command for permission purposes. Normal
         // mode approves the first call per server per session.
-        match cfg.permission_mode {
+        match permission_mode {
             PermissionMode::ReadOnly => {
                 return Err("Permission mode is Read-only: MCP proxy tools are blocked".into())
             }
-            PermissionMode::Normal if !preapproved && !self.mcp.is_approved(&server, &base) => {
+            // MCP approval is scoped to the server/session. Never
+            // inherit a batch-wide approval intended for another tool.
+            PermissionMode::Normal if !self.mcp.is_approved(&server, &base) => {
                 self.request_approval(
                     name,
                     &format!(
@@ -1161,6 +1197,18 @@ impl DeviceAgent {
             return Err("agent-hands is PAUSED (kill switch). Resume it in the UI/tray.".into());
         }
         let cfg = self.config();
+        // arguments.cwd outranks the request-level cwd, including calls
+        // made by execute and each individual batch item. Use the resolved
+        // context consistently for both policy and path/tool dispatch.
+        let ctx_cwd = match args
+            .get("cwd")
+            .and_then(|value| value.as_str())
+            .filter(|cwd| !cwd.trim().is_empty())
+        {
+            Some(cwd) => crate::projects::resolve_cwd(&cfg, Some(cwd))?,
+            None => ctx_cwd,
+        };
+        let permission_mode = crate::projects::effective_permission_mode(&cfg, ctx_cwd.as_deref());
         let roots = &cfg.allowed_roots;
         let get_str = |key: &str| -> Result<String, String> {
             args.get(key)
@@ -1170,7 +1218,9 @@ impl DeviceAgent {
         };
 
         if name.starts_with("mcp__") {
-            return self.call_mcp_tool(name, args, preapproved, ctx_cwd).await;
+            return self
+                .call_mcp_tool(name, args, ctx_cwd, permission_mode)
+                .await;
         }
         match name {
             "system_status" => {
@@ -1214,15 +1264,20 @@ impl DeviceAgent {
                         })
                     })
                     .collect();
-                Ok(crate::context::project_context(
+                let context_permission_mode =
+                    crate::projects::effective_permission_mode(&cfg, ctx.as_deref());
+                let mut value = crate::context::project_context(
                     &cwd,
                     project.map(|p| std::path::Path::new(&p.path)),
-                    project.map(|p| crate::projects::project_value(p, true)),
+                    project.map(|p| crate::projects::project_value(p, true, cfg.permission_mode)),
                     server_values,
                     errors,
-                    cfg.permission_mode.as_str(),
+                    context_permission_mode.as_str(),
                     &cfg.device_name,
-                ))
+                );
+                value["global_permission_ceiling"] =
+                    serde_json::json!(cfg.permission_mode.as_str());
+                Ok(value)
             }
             "read_file" => {
                 // Backward compatible: no offset/limit = whole file
@@ -1342,6 +1397,7 @@ impl DeviceAgent {
                     classify_path_write(&path),
                     true,
                     preapproved,
+                    permission_mode,
                 )
                 .await?;
                 let edit_id = crate::editfile::save_snapshot(
@@ -1379,6 +1435,7 @@ impl DeviceAgent {
                     classify_path_write(&path),
                     true,
                     preapproved,
+                    permission_mode,
                 )
                 .await?;
                 crate::editfile::atomic_write(&path, &before)?;
@@ -1502,6 +1559,7 @@ impl DeviceAgent {
                     classify_path_write(&path),
                     true,
                     preapproved,
+                    permission_mode,
                 )
                 .await?;
                 if let Some(parent) = path.parent() {
@@ -1579,6 +1637,7 @@ impl DeviceAgent {
                     verdict,
                     true,
                     preapproved,
+                    permission_mode,
                 )
                 .await?;
                 self.uploads.begin(crate::uploads::BeginRequest {
@@ -1594,8 +1653,15 @@ impl DeviceAgent {
                 })
             }
             "upload_chunk" => {
-                self.gate_pre(name, "upload_chunk", Verdict::Allow, true, preapproved)
-                    .await?;
+                self.gate_pre(
+                    name,
+                    "upload_chunk",
+                    Verdict::Allow,
+                    true,
+                    preapproved,
+                    permission_mode,
+                )
+                .await?;
                 self.uploads.chunk(
                     &get_str("upload_id")?,
                     args.get("index")
@@ -1608,8 +1674,15 @@ impl DeviceAgent {
             }
             "upload_status" => self.uploads.status(&get_str("upload_id")?),
             "upload_complete" => {
-                self.gate_pre(name, "upload_complete", Verdict::Allow, true, preapproved)
-                    .await?;
+                self.gate_pre(
+                    name,
+                    "upload_complete",
+                    Verdict::Allow,
+                    true,
+                    preapproved,
+                    permission_mode,
+                )
+                .await?;
                 let upload_id = get_str("upload_id")?;
                 // Re-check the destination is still inside the
                 // current allowed roots before it materializes.
@@ -1620,8 +1693,15 @@ impl DeviceAgent {
                 self.uploads.complete(&upload_id)
             }
             "upload_abort" => {
-                self.gate_pre(name, "upload_abort", Verdict::Allow, true, preapproved)
-                    .await?;
+                self.gate_pre(
+                    name,
+                    "upload_abort",
+                    Verdict::Allow,
+                    true,
+                    preapproved,
+                    permission_mode,
+                )
+                .await?;
                 self.uploads.abort(&get_str("upload_id")?)
             }
             "run_command" => {
@@ -1633,6 +1713,7 @@ impl DeviceAgent {
                     classify_command(&command),
                     true,
                     preapproved,
+                    permission_mode,
                 )
                 .await?;
                 let timeout_secs = args
@@ -1711,6 +1792,7 @@ impl DeviceAgent {
                     classify_command(&command),
                     true,
                     preapproved,
+                    permission_mode,
                 )
                 .await?;
                 let idem = args
@@ -1789,6 +1871,7 @@ impl DeviceAgent {
                             Verdict::Allow,
                             true,
                             preapproved,
+                            permission_mode,
                         )
                         .await?;
                         let close = args
@@ -1805,6 +1888,7 @@ impl DeviceAgent {
                             Verdict::Allow,
                             true,
                             preapproved,
+                            permission_mode,
                         )
                         .await?;
                         let rec = self.jobs.kill(&id)?;
@@ -1833,7 +1917,11 @@ impl DeviceAgent {
                 if name == "workspace_context" {
                     let mut value = crate::context::workspace_context(&cwd, project_root);
                     value["default_project_id"] = serde_json::json!(cfg.default_project_id);
-                    value["permission_mode"] = serde_json::json!(cfg.permission_mode.as_str());
+                    let context_permission_mode =
+                        crate::projects::effective_permission_mode(&cfg, ctx.as_deref());
+                    value["permission_mode"] = serde_json::json!(context_permission_mode.as_str());
+                    value["global_permission_ceiling"] =
+                        serde_json::json!(cfg.permission_mode.as_str());
                     Ok(value)
                 } else {
                     Ok(crate::context::list_skills(&cwd, project_root))
@@ -1909,6 +1997,7 @@ impl DeviceAgent {
                     Verdict::Allow,
                     true,
                     preapproved,
+                    permission_mode,
                 )
                 .await?;
                 self.executions.cancel(principal, &id)
@@ -1949,7 +2038,22 @@ impl DeviceAgent {
         let cfg_for_cwd = self.config();
         let mut items: Vec<(String, serde_json::Value, Option<PathBuf>)> = Vec::new();
         for c in calls {
-            let item_cwd = match c.get("cwd").and_then(|v| v.as_str()) {
+            let item_args = c
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            // A tool's own arguments.cwd has the same precedence as it
+            // does for a direct call; the batch item's cwd comes next.
+            let explicit_cwd = item_args
+                .get("cwd")
+                .and_then(|value| value.as_str())
+                .filter(|cwd| !cwd.trim().is_empty())
+                .or_else(|| {
+                    c.get("cwd")
+                        .and_then(|value| value.as_str())
+                        .filter(|cwd| !cwd.trim().is_empty())
+                });
+            let item_cwd = match explicit_cwd {
                 Some(cwd) => crate::projects::resolve_cwd(&cfg_for_cwd, Some(cwd))?,
                 None => ctx_cwd.clone(),
             };
@@ -1958,53 +2062,60 @@ impl DeviceAgent {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-                c.get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({})),
+                item_args,
                 item_cwd,
             ));
         }
 
-        // One approval for all sensitive items (Normal mode only;
-        // Read-only still blocks writes per item, Full allows all).
+        // One approval may cover all sensitive items whose own effective
+        // mode is Normal. Each item still enforces its own project policy.
         let mut preapproved = false;
-        if self.config().permission_mode == PermissionMode::Normal {
-            let roots = self.config().allowed_roots;
-            let mut sensitive: Vec<String> = Vec::new();
-            for (tool, a, _) in &items {
-                let verdict = match canonical_tool_name(tool).0 {
-                    "run_command" | "run_task" => a
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .map(classify_command),
-                    "write_file" | "upload_begin" | "edit_file" | "undo_edit" => a
-                        .get("path")
-                        .and_then(|v| v.as_str())
-                        .and_then(|p| crate::guard::resolve_in_roots(&roots, p).ok())
-                        .map(|p| classify_path_write(&p)),
-                    "execute" => Some(Verdict::NeedsApproval(
-                        "execute runs a script that can call tools".into(),
-                    )),
-                    _ => None,
-                };
-                if let Some(Verdict::NeedsApproval(reason)) = verdict {
-                    sensitive.push(format!("{tool}: {reason}"));
-                }
+        let mut sensitive: Vec<String> = Vec::new();
+        for (tool, a, item_cwd) in &items {
+            let item_mode =
+                crate::projects::effective_permission_mode(&cfg_for_cwd, item_cwd.as_deref());
+            if item_mode != PermissionMode::Normal {
+                continue;
             }
-            if !sensitive.is_empty() {
-                self.request_approval(
-                    "batch_call",
-                    &format!(
-                        "batch {} mục, {} mục nhạy cảm:\n{}",
-                        items.len(),
-                        sensitive.len(),
-                        sensitive.join("\n")
-                    ),
-                    "batch contains sensitive items",
-                )
-                .await?;
-                preapproved = true;
+            let verdict = match canonical_tool_name(tool).0 {
+                "run_command" | "run_task" => a
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(classify_command),
+                "write_file" | "upload_begin" | "edit_file" | "undo_edit" => a
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .and_then(|p| {
+                        crate::guard::resolve_with_base(
+                            &cfg_for_cwd.allowed_roots,
+                            item_cwd.as_deref(),
+                            p,
+                        )
+                        .ok()
+                    })
+                    .map(|p| classify_path_write(&p)),
+                "execute" => Some(Verdict::NeedsApproval(
+                    "execute runs a script that can call tools".into(),
+                )),
+                _ => None,
+            };
+            if let Some(Verdict::NeedsApproval(reason)) = verdict {
+                sensitive.push(format!("{tool}: {reason}"));
             }
+        }
+        if !sensitive.is_empty() {
+            self.request_approval(
+                "batch_call",
+                &format!(
+                    "batch {} mục, {} mục nhạy cảm:\n{}",
+                    items.len(),
+                    sensitive.len(),
+                    sensitive.join("\n")
+                ),
+                "batch contains sensitive items",
+            )
+            .await?;
+            preapproved = true;
         }
 
         let principal_owned = principal.to_string();
@@ -2204,9 +2315,199 @@ impl DeviceAgent {
     }
 
     // ---- UI state / test connection ---------------------------------------
+    fn mcp_diagnostics_safe(&self, cfg: &Config) -> serde_json::Value {
+        let mut servers = Vec::new();
+        let mut config_warnings = Vec::new();
+
+        let (global, global_error) =
+            crate::mcp_client::parse_config_file(&crate::mcp_client::global_mcp_path(), "global");
+        if global_error.is_some() {
+            config_warnings.push(serde_json::json!({
+                "scope": "global",
+                "code": "config_invalid",
+                "message": "Global MCP configuration could not be parsed."
+            }));
+        }
+        for server in global {
+            servers.push(serde_json::json!({
+                "name": server.name,
+                "scope": "global",
+                "transport": if server.url.is_some() { "http" } else { "stdio" },
+                "health": "not-probed"
+            }));
+        }
+
+        for project in cfg.projects.iter().filter(|project| project.trusted) {
+            let root = std::path::Path::new(&project.path);
+            let config_path = root.join(".agents").join("mcp.json");
+            let current_hash = crate::mcp_client::config_file_hash(&config_path);
+            if current_hash != project.trusted_config_hash {
+                config_warnings.push(serde_json::json!({
+                    "scope": "project",
+                    "code": "trust_required",
+                    "project": project.name,
+                    "message": "Project MCP configuration changed and requires trust again."
+                }));
+                continue;
+            }
+            let (project_servers, project_error) =
+                crate::mcp_client::parse_config_file(&config_path, "project");
+            if project_error.is_some() {
+                config_warnings.push(serde_json::json!({
+                    "scope": "project",
+                    "code": "config_invalid",
+                    "project": project.name,
+                    "message": "Project MCP configuration could not be parsed."
+                }));
+            }
+            for server in project_servers {
+                servers.push(serde_json::json!({
+                    "name": server.name,
+                    "scope": "project",
+                    "project": project.name,
+                    "transport": if server.url.is_some() { "http" } else { "stdio" },
+                    "health": "not-probed"
+                }));
+            }
+        }
+
+        serde_json::json!({
+            "servers": servers,
+            "warnings": config_warnings,
+            "health_probe": "not-probed"
+        })
+    }
+
+    /// Explicitly probe configured MCP servers by requesting tools/list.
+    /// No child process starts merely because the app opened its diagnostics
+    /// page. The probe has a per-server timeout and bounded concurrency.
+    pub async fn probe_mcp_diagnostics(self: &Arc<Self>) -> Result<serde_json::Value, String> {
+        const MAX_CONCURRENT_PROBES: usize = 4;
+        const PROBE_TIMEOUT_SECS: u64 = 6;
+
+        let cfg = self.config();
+        let cwd = crate::projects::resolve_cwd_or_default(&cfg, None)?;
+        let base = cwd
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&cfg.allowed_roots[0]));
+        let (global_servers, _) = self.collect_mcp_servers(None);
+        // Probe every trusted project configuration, not just the current
+        // default project. Keep the project label to disambiguate same-name
+        // servers configured by different trusted workspaces.
+        let mut servers: Vec<(crate::mcp_client::ServerConfig, Option<String>, PathBuf)> =
+            global_servers
+                .into_iter()
+                .map(|server| (server, None, base.clone()))
+                .collect();
+        for project in cfg.projects.iter().filter(|project| project.trusted) {
+            let project_cwd = PathBuf::from(&project.path);
+            let (project_servers, _) = self.collect_mcp_servers(Some(project_cwd.as_path()));
+            servers.extend(
+                project_servers
+                    .into_iter()
+                    .filter(|server| server.scope == "project")
+                    .map(|server| (server, Some(project.name.clone()), project_cwd.clone())),
+            );
+        }
+        servers.sort_by(|left, right| {
+            left.0
+                .scope
+                .cmp(&right.0.scope)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.0.name.cmp(&right.0.name))
+        });
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES));
+        let mut probes = tokio::task::JoinSet::new();
+        for (server, project_name, server_base) in servers {
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|error| format!("Could not schedule MCP probe: {error}"))?;
+            let device = self.clone();
+            probes.spawn(async move {
+                let _permit = permit;
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(PROBE_TIMEOUT_SECS),
+                    device.mcp.list_tools(&server, &server_base),
+                )
+                .await;
+                let (health, tool_count, message) = match result {
+                    Ok(Ok(tools)) => ("healthy", Some(tools.len()), None),
+                    Ok(Err(_)) => (
+                        "error",
+                        None,
+                        Some("The server did not complete a valid tools/list response."),
+                    ),
+                    Err(_) => (
+                        "timeout",
+                        None,
+                        Some("The tools/list probe exceeded its 6-second timeout."),
+                    ),
+                };
+                serde_json::json!({
+                    "name": server.name,
+                    "scope": server.scope,
+                    "project": project_name,
+                    "transport": if server.url.is_some() { "http" } else { "stdio" },
+                    "health": health,
+                    "tool_count": tool_count,
+                    "message": message
+                })
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(result) = probes.join_next().await {
+            if let Ok(server) = result {
+                results.push(server);
+            }
+        }
+        results.sort_by(|left, right| {
+            left["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(right["name"].as_str().unwrap_or(""))
+        });
+
+        let safe_diagnostics = self.mcp_diagnostics_safe(&cfg);
+        Ok(serde_json::json!({
+            "generated_at": crate::util::now_unix(),
+            "servers": results,
+            "warnings": safe_diagnostics["warnings"],
+            "health_probe": "completed"
+        }))
+    }
+
+    pub fn dashboard_analytics(&self, days: usize) -> serde_json::Value {
+        let now = crate::util::now_unix();
+        serde_json::json!({
+            "generated_at": now,
+            "history": self.history.analytics(days, now),
+            "tasks": self.jobs.analytics(days, now)
+        })
+    }
+
     pub fn state_snapshot(&self) -> serde_json::Value {
         let cfg = self.config();
         let diag = self.diagnostics_cached();
+        let diagnostics_safe = serde_json::json!({
+            "os": diag.os,
+            "arch": diag.arch,
+            "cpu_cores": diag.cpu_cores,
+            "ram_total_mb": diag.ram_total_mb,
+            "ram_available_mb": diag.ram_available_mb,
+            "disk_free_mb": diag.disk_free_mb,
+            "gpu": diag.gpu,
+            "cloudflared_available": diag.cloudflared_path.is_some(),
+            "cloudflared_version": diag.cloudflared_version,
+            "ffmpeg_present": diag.ffmpeg_present,
+            "node_present": diag.node_present,
+            "env_source": diag.env_source,
+            "env_harvested_at": diag.env_harvested_at
+        });
+        let mcp_diagnostics = self.mcp_diagnostics_safe(&cfg);
         serde_json::json!({
             "version": VERSION,
             "device_name": cfg.device_name,
@@ -2263,9 +2564,10 @@ impl DeviceAgent {
             "jobs": self.jobs.list(),
             "jobs_total": self.jobs.total(),
             "approvals": self.pending_approvals(),
-            "diagnostics": diag,
+            "diagnostics": diagnostics_safe,
+            "mcp_diagnostics": mcp_diagnostics,
             "secret_backend": crate::secrets::backend_name(),
-            "data_dir": self.data_dir.to_string_lossy(),
+            "data_storage": "local",
         })
     }
 
@@ -2406,6 +2708,197 @@ mod tests {
         )
         .unwrap();
         (DeviceAgent::new(dir.clone()), dir)
+    }
+
+    #[tokio::test]
+    async fn project_permission_overrides_persist_and_enforce_per_request_and_batch_item() {
+        let (device, dir) = temp_device(
+            "project-permissions",
+            serde_json::json!({"permission_mode":"full"}),
+        );
+        let restricted = dir.join("project-ro");
+        let unrestricted = dir.join("project-full");
+        std::fs::create_dir_all(&restricted).unwrap();
+        std::fs::create_dir_all(&unrestricted).unwrap();
+        device
+            .add_project(&restricted.to_string_lossy(), None)
+            .unwrap();
+        device
+            .add_project(&unrestricted.to_string_lossy(), None)
+            .unwrap();
+        device
+            .set_project_permission("project-ro", Some(PermissionMode::ReadOnly))
+            .unwrap();
+        device
+            .set_project_permission("project-full", Some(PermissionMode::Full))
+            .unwrap();
+
+        let cfg = device.config();
+        assert_eq!(
+            cfg.projects
+                .iter()
+                .find(|project| project.id == "project-ro")
+                .unwrap()
+                .permission_override,
+            Some(PermissionMode::ReadOnly)
+        );
+        let saved = Config::load(&dir.join("config.json"));
+        assert_eq!(
+            saved
+                .projects
+                .iter()
+                .find(|project| project.id == "project-full")
+                .unwrap()
+                .permission_override,
+            Some(PermissionMode::Full)
+        );
+
+        // Project Read-only narrows a Full global ceiling.
+        let restricted_error = device
+            .call_tool_with_cwd(
+                "write_file",
+                &serde_json::json!({"path":"blocked.txt","content":"no"}),
+                Some("project-ro"),
+            )
+            .await
+            .unwrap_err();
+        assert!(restricted_error.contains("Read-only"), "{restricted_error}");
+        assert!(!restricted.join("blocked.txt").exists());
+
+        // Full override is effective while the global ceiling is Full.
+        device
+            .call_tool_with_cwd(
+                "write_file",
+                &serde_json::json!({"path":"allowed.txt","content":"yes"}),
+                Some("project-full"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(unrestricted.join("allowed.txt")).unwrap(),
+            "yes"
+        );
+
+        // A single batch can contain projects with different effective modes.
+        let batch = device
+            .call_tool(
+                "batch_call",
+                &serde_json::json!({"calls":[
+                    {"cwd":"project-ro","tool":"write_file","arguments":{"path":"batch-blocked.txt","content":"no"}},
+                    {"cwd":"project-full","tool":"write_file","arguments":{"path":"batch-allowed.txt","content":"yes"}},
+                    {"cwd":"project-full","tool":"write_file","arguments":{"cwd":"project-ro","path":"args-cwd-blocked.txt","content":"no"}}
+                ]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch["ok"], 1, "{batch}");
+        assert_eq!(batch["failed"], 2, "{batch}");
+        assert!(!restricted.join("batch-blocked.txt").exists());
+        assert!(!restricted.join("args-cwd-blocked.txt").exists());
+        assert!(unrestricted.join("batch-allowed.txt").exists());
+
+        // Parallel batches use the same per-item resolver.
+        let parallel = device
+            .call_tool(
+                "batch_call",
+                &serde_json::json!({"mode":"parallel","calls":[
+                    {"cwd":"project-ro","tool":"write_file","arguments":{"path":"parallel-blocked.txt","content":"no"}},
+                    {"cwd":"project-full","tool":"write_file","arguments":{"path":"parallel-allowed.txt","content":"yes"}}
+                ]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(parallel["ok"], 1, "{parallel}");
+        assert_eq!(parallel["failed"], 1, "{parallel}");
+        assert!(!restricted.join("parallel-blocked.txt").exists());
+        assert!(unrestricted.join("parallel-allowed.txt").exists());
+
+        // The project Full preference cannot elevate above global Read-only.
+        device
+            .save_permissions(
+                PermissionMode::ReadOnly,
+                vec![dir.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+        let capped_error = device
+            .call_tool_with_cwd(
+                "write_file",
+                &serde_json::json!({"path":"capped.txt","content":"no"}),
+                Some("project-full"),
+            )
+            .await
+            .unwrap_err();
+        assert!(capped_error.contains("Read-only"), "{capped_error}");
+        assert!(!unrestricted.join("capped.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_diagnostics_only_exposes_redacted_configuration_metadata() {
+        let (device, dir) = temp_device("mcp-safe-diagnostics", serde_json::json!({}));
+        let project_root = dir.join("safe-project");
+        let mcp_dir = project_root.join(".agents");
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+        std::fs::write(
+            mcp_dir.join("mcp.json"),
+            r#"{"mcpServers":{"private-db":{"command":"private-command","args":["--token","SECRET_ARGUMENT"],"env":{"PRIVATE_TOKEN":"SECRET_VALUE"}}}}"#,
+        )
+        .unwrap();
+        device
+            .add_project(&project_root.to_string_lossy(), None)
+            .unwrap();
+        device.set_project_trust("safe-project", true).unwrap();
+
+        let cfg = device.config();
+        let diagnostics = device.mcp_diagnostics_safe(&cfg);
+        let serialized = diagnostics.to_string();
+        assert!(serialized.contains("private-db"));
+        assert!(serialized.contains("stdio"));
+        assert!(serialized.contains("not-probed"));
+        assert!(!serialized.contains("private-command"));
+        assert!(!serialized.contains("SECRET_ARGUMENT"));
+        assert!(!serialized.contains("PRIVATE_TOKEN"));
+        assert!(!serialized.contains("SECRET_VALUE"));
+        assert!(!serialized.contains(&project_root.to_string_lossy().to_string()));
+        assert_eq!(diagnostics["health_probe"], "not-probed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_probe_reports_empty_config_without_starting_servers() {
+        let _env_guard = AGENTS_HOME_LOCK.lock().unwrap();
+        let (device, dir) = temp_device("mcp-probe-empty", serde_json::json!({}));
+        let agents_home = dir.join("agents-home");
+        std::fs::create_dir_all(&agents_home).unwrap();
+        std::fs::write(agents_home.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        std::env::set_var("AGENT_HANDS_AGENTS_HOME", &agents_home);
+
+        let probe = device.probe_mcp_diagnostics().await.unwrap();
+        assert_eq!(probe["health_probe"], "completed");
+        assert_eq!(probe["servers"], serde_json::json!([]));
+        assert_eq!(probe["warnings"], serde_json::json!([]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_timeout_is_validated_and_persisted() {
+        let (device, dir) = temp_device("approval-timeout", serde_json::json!({}));
+        assert_eq!(device.config().approval_timeout_secs, 120);
+
+        device.set_approval_timeout(45).unwrap();
+        assert_eq!(device.config().approval_timeout_secs, 45);
+        assert_eq!(
+            Config::load(&dir.join("config.json")).approval_timeout_secs,
+            45
+        );
+
+        assert!(device.set_approval_timeout(9).is_err());
+        assert!(device.set_approval_timeout(901).is_err());
+        assert_eq!(device.config().approval_timeout_secs, 45);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! coding-agent client works in (cwd); allowed_roots remain the
 //! security boundary underneath.
 
-use crate::config::{Config, Project};
+use crate::config::{Config, PermissionMode, Project};
 use std::path::{Path, PathBuf};
 
 pub fn slugify(name: &str) -> String {
@@ -60,6 +60,38 @@ pub fn mcp_server_names(project_path: &Path) -> Vec<String> {
     }
 }
 
+/// Safe, review-oriented MCP metadata for the project trust confirmation.
+/// Never expose command arguments, full executable paths, URLs, headers or
+/// environment values in the desktop UI.
+pub fn mcp_server_details(project_path: &Path) -> Vec<serde_json::Value> {
+    let file = project_path.join(".agents").join("mcp.json");
+    let (servers, _) = crate::mcp_client::parse_config_file(&file, "project");
+    let mut details: Vec<serde_json::Value> = servers
+        .into_iter()
+        .map(|server| {
+            let command = if server.url.is_none() {
+                Path::new(&server.command)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            serde_json::json!({
+                "name": server.name,
+                "transport": if server.url.is_some() { "http" } else { "stdio" },
+                "command": command
+            })
+        })
+        .collect();
+    details.sort_by(|left, right| {
+        left["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(right["name"].as_str().unwrap_or(""))
+    });
+    details
+}
+
 fn git_branch(project_path: &Path) -> Option<String> {
     let git = project_path.join(".git");
     let head = if git.is_dir() {
@@ -98,7 +130,31 @@ pub fn display_path(path: &str) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
 }
 
-pub fn project_value(project: &Project, registered: bool) -> serde_json::Value {
+/// A project's override is a second ceiling, never an elevation.
+/// An absent override inherits the global permission mode.
+pub fn effective_project_permission(
+    global_ceiling: PermissionMode,
+    permission_override: Option<PermissionMode>,
+) -> PermissionMode {
+    permission_override
+        .unwrap_or(global_ceiling)
+        .capped_by(global_ceiling)
+}
+
+/// Resolve the effective mode for a request cwd. Unregistered folders
+/// inherit the global ceiling; project overrides only narrow it.
+pub fn effective_permission_mode(cfg: &Config, cwd: Option<&Path>) -> PermissionMode {
+    let override_mode = cwd
+        .and_then(|cwd| project_for_cwd(cfg, cwd))
+        .and_then(|project| project.permission_override);
+    effective_project_permission(cfg.permission_mode, override_mode)
+}
+
+pub fn project_value(
+    project: &Project,
+    registered: bool,
+    global_ceiling: PermissionMode,
+) -> serde_json::Value {
     let path = Path::new(&project.path);
     serde_json::json!({
         "id": project.id,
@@ -111,11 +167,14 @@ pub fn project_value(project: &Project, registered: bool) -> serde_json::Value {
         "has_agents_md": path.join("AGENTS.md").is_file(),
         "has_mcp_config": path.join(".agents").join("mcp.json").is_file(),
         "mcp_servers": mcp_server_names(path),
+        "mcp_server_details": mcp_server_details(path),
         "mcp_config_changed": project.trusted && crate::mcp_client::config_file_hash(
             &path.join(".agents").join("mcp.json"),
         ) != project.trusted_config_hash,
         "added_at": project.added_at,
         "last_opened_at": project.last_opened_at,
+        "permission_override": project.permission_override.map(|mode| mode.as_str()).unwrap_or("inherit"),
+        "effective_permission_mode": effective_project_permission(global_ceiling, project.permission_override).as_str(),
     })
 }
 
@@ -126,7 +185,7 @@ pub fn list_projects(cfg: &Config) -> serde_json::Value {
     let mut out: Vec<serde_json::Value> = cfg
         .projects
         .iter()
-        .map(|p| project_value(p, true))
+        .map(|p| project_value(p, true, cfg.permission_mode))
         .collect();
     let registered_paths: Vec<PathBuf> = cfg
         .projects
@@ -165,8 +224,9 @@ pub fn list_projects(cfg: &Config) -> serde_json::Value {
                 trusted_config_hash: None,
                 added_at: String::new(),
                 last_opened_at: None,
+                permission_override: None,
             };
-            out.push(project_value(&discovered, false));
+            out.push(project_value(&discovered, false, cfg.permission_mode));
         }
     }
     serde_json::json!({
@@ -192,9 +252,64 @@ mod tests {
             trusted_config_hash: None,
             added_at: String::new(),
             last_opened_at: None,
+            permission_override: None,
         }];
         assert_eq!(unique_id("app", &existing), "app-2");
         assert_eq!(unique_id("other", &existing), "other");
+    }
+
+    #[test]
+    fn project_permission_override_is_capped_and_nested_projects_are_specific() {
+        assert_eq!(
+            effective_project_permission(PermissionMode::Normal, Some(PermissionMode::Full)),
+            PermissionMode::Normal
+        );
+        assert_eq!(
+            effective_project_permission(PermissionMode::ReadOnly, Some(PermissionMode::Full)),
+            PermissionMode::ReadOnly
+        );
+        assert_eq!(
+            effective_project_permission(PermissionMode::Full, Some(PermissionMode::ReadOnly)),
+            PermissionMode::ReadOnly
+        );
+        assert_eq!(
+            effective_project_permission(PermissionMode::Full, None),
+            PermissionMode::Full
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let outer = root.path().join("outer");
+        let inner = outer.join("inner");
+        let cwd = inner.join("src");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut cfg = Config::default();
+        cfg.permission_mode = PermissionMode::Full;
+        cfg.projects = vec![
+            Project {
+                id: "outer".into(),
+                name: "outer".into(),
+                path: outer.to_string_lossy().into_owned(),
+                trusted: false,
+                trusted_config_hash: None,
+                added_at: String::new(),
+                last_opened_at: None,
+                permission_override: Some(PermissionMode::ReadOnly),
+            },
+            Project {
+                id: "inner".into(),
+                name: "inner".into(),
+                path: inner.to_string_lossy().into_owned(),
+                trusted: false,
+                trusted_config_hash: None,
+                added_at: String::new(),
+                last_opened_at: None,
+                permission_override: Some(PermissionMode::Normal),
+            },
+        ];
+        assert_eq!(
+            effective_permission_mode(&cfg, Some(&cwd)),
+            PermissionMode::Normal
+        );
     }
 
     #[test]
@@ -205,7 +320,7 @@ mod tests {
         std::fs::write(proj.join("AGENTS.md"), "# rules").unwrap();
         std::fs::write(
             proj.join(".agents").join("mcp.json"),
-            r#"{"mcpServers":{"db":{"command":"x","env":{"SECRET":"nope"}}}}"#,
+            r#"{"mcpServers":{"db":{"command":"C:\\Tools\\private-mcp.exe","args":["--token","ARG_SECRET"],"env":{"PRIVATE_TOKEN":"ENV_SECRET"}},"remote":{"url":"https://mcp.example/path?secret=URL_SECRET","headers":{"Authorization":"BEARER_SECRET"}}}}"#,
         )
         .unwrap();
         let plain = root.path().join("plain-folder");
@@ -219,8 +334,23 @@ mod tests {
         assert_eq!(projects[0]["id"], "my-app");
         assert_eq!(projects[0]["registered"], false);
         assert_eq!(projects[0]["trusted"], false);
-        assert_eq!(projects[0]["mcp_servers"], serde_json::json!(["db"]));
-        assert!(!listed.to_string().contains("nope"));
+        assert_eq!(
+            projects[0]["mcp_servers"],
+            serde_json::json!(["db", "remote"])
+        );
+        assert_eq!(
+            projects[0]["mcp_server_details"],
+            serde_json::json!([
+                {"name":"db","transport":"stdio","command":"private-mcp.exe"},
+                {"name":"remote","transport":"http","command":null}
+            ])
+        );
+        let safe_details = projects[0]["mcp_server_details"].to_string();
+        assert!(!safe_details.contains("ARG_SECRET"));
+        assert!(!safe_details.contains("ENV_SECRET"));
+        assert!(!safe_details.contains("URL_SECRET"));
+        assert!(!safe_details.contains("BEARER_SECRET"));
+        assert!(!safe_details.contains("C:\\\\Tools"));
     }
 }
 
@@ -248,12 +378,21 @@ pub fn resolve_cwd(cfg: &Config, cwd: Option<&str>) -> Result<Option<PathBuf>, S
 
 /// The registered project whose folder contains `cwd`, if any.
 pub fn project_for_cwd<'a>(cfg: &'a Config, cwd: &Path) -> Option<&'a Project> {
-    cfg.projects.iter().find(|p| {
-        Path::new(&p.path)
-            .canonicalize()
-            .map(|root| cwd.starts_with(&root))
-            .unwrap_or(false)
-    })
+    // Normalize both sides: Windows canonicalize() may return a
+    // verbatim \\?\ path, which will not prefix-match an unnormalized cwd.
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+
+    // Prefer the deepest matching root when projects are nested. The
+    // most specific registered project owns its local policy.
+    cfg.projects
+        .iter()
+        .filter_map(|project| {
+            let root = Path::new(&project.path).canonicalize().ok()?;
+            cwd.starts_with(&root)
+                .then_some((project, root.components().count()))
+        })
+        .max_by_key(|(_, depth)| *depth)
+        .map(|(project, _)| project)
 }
 
 /// Resolve cwd with the configured default project as fallback:

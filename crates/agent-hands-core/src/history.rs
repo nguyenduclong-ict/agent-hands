@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +46,8 @@ pub struct HistorySummary {
     pub tool: String,
     pub status: String,
     pub duration_ms: u64,
+    /// Calling identity, kept lightweight in list responses.
+    pub principal: String,
     /// Short one-line summary (command / path / detail), capped.
     pub summary: String,
 }
@@ -70,6 +74,7 @@ impl HistorySummary {
             tool: e.tool.clone(),
             status: e.status.clone(),
             duration_ms: e.duration_ms,
+            principal: e.principal.clone(),
             summary,
         }
     }
@@ -78,24 +83,29 @@ impl HistorySummary {
 pub struct History {
     file: PathBuf,
     entries: Mutex<Vec<HistoryEntry>>,
+    total_count: AtomicUsize,
 }
 
 impl History {
     pub fn load(data_dir: &std::path::Path) -> Self {
         let file = data_dir.join("history.jsonl");
-        let mut entries: Vec<HistoryEntry> = std::fs::read_to_string(&file)
-            .map(|s| {
-                s.lines()
-                    .filter_map(|l| serde_json::from_str(l).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if entries.len() > MAX_IN_MEMORY {
-            entries = entries.split_off(entries.len() - MAX_IN_MEMORY);
+        let mut entries = std::collections::VecDeque::with_capacity(MAX_IN_MEMORY);
+        let mut total_count = 0usize;
+        if let Ok(input) = std::fs::File::open(&file) {
+            for line in BufReader::new(input).lines().flatten() {
+                if let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) {
+                    total_count = total_count.saturating_add(1);
+                    if entries.len() == MAX_IN_MEMORY {
+                        entries.pop_front();
+                    }
+                    entries.push_back(entry);
+                }
+            }
         }
         History {
             file,
-            entries: Mutex::new(entries),
+            entries: Mutex::new(entries.into_iter().collect()),
+            total_count: AtomicUsize::new(total_count),
         }
     }
 
@@ -106,17 +116,25 @@ impl History {
             &crate::util::redact_secrets(&entry.output),
             OUTPUT_CAP,
         );
+        let mut persisted = false;
         if let Ok(line) = serde_json::to_string(&entry) {
-            if let Some(parent) = self.file.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            let parent_ready = self
+                .file
+                .parent()
+                .map(|parent| std::fs::create_dir_all(parent).is_ok())
+                .unwrap_or(true);
+            if parent_ready {
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.file)
+                {
+                    persisted = writeln!(file, "{line}").is_ok();
+                }
             }
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.file)
-            {
-                let _ = writeln!(f, "{line}");
-            }
+        }
+        if persisted {
+            self.total_count.fetch_add(1, Ordering::Relaxed);
         }
         let mut guard = self.entries.lock().unwrap();
         guard.push(entry);
@@ -132,25 +150,61 @@ impl History {
         guard.iter().rev().take(limit).cloned().collect()
     }
 
+    /// Total valid records persisted since the history file was created.
+    /// Unlike the detail cache, this includes records older than MAX_IN_MEMORY.
     pub fn total(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.total_count.load(Ordering::Relaxed)
     }
 
     /// Full detail for one entry (lazy-loaded by the UI on click).
+    /// The 500-row in-memory cache is only an optimization; older rows
+    /// are resolved from the append-only history file on demand.
     pub fn get(&self, id: &str) -> Option<HistoryEntry> {
-        self.entries
+        if let Some(entry) = self
+            .entries
             .lock()
             .unwrap()
             .iter()
             .rev()
-            .find(|e| e.id == id)
+            .find(|entry| entry.id == id)
             .cloned()
+        {
+            return Some(entry);
+        }
+
+        let file = std::fs::File::open(&self.file).ok()?;
+        for line in BufReader::new(file).lines().flatten() {
+            let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) else {
+                continue;
+            };
+            if entry.id == id {
+                return Some(entry);
+            }
+        }
+        None
     }
 
-    /// Backend pagination + search/filter over the whole history.
-    /// Returns (total_matching, page_of_light_summaries) newest
-    /// first. Summaries never carry output or full args, so a long
-    /// history stays cheap to list; detail loads via `get`.
+    fn matches_filter(
+        entry: &HistoryEntry,
+        query: &str,
+        status: &str,
+        tool: &str,
+        principal: &str,
+    ) -> bool {
+        (status.is_empty() || entry.status == status)
+            && (tool.is_empty() || entry.tool == tool)
+            && (principal.is_empty() || entry.principal.to_lowercase().contains(principal))
+            && (query.is_empty()
+                || entry.tool.to_lowercase().contains(query)
+                || entry.status.to_lowercase().contains(query)
+                || entry.detail.to_lowercase().contains(query)
+                || entry.args.to_string().to_lowercase().contains(query)
+                || entry.output.to_lowercase().contains(query))
+    }
+
+    /// Two-pass streaming pagination over the full JSONL history. The first
+    /// pass counts matches; the second retains only the requested page.
+    /// This keeps memory bounded to one page even for long histories.
     pub fn page(
         &self,
         page: usize,
@@ -158,32 +212,161 @@ impl History {
         query: &str,
         status: &str,
         tool: &str,
+        principal: &str,
     ) -> (usize, Vec<HistorySummary>) {
         let page_size = page_size.clamp(1, 200);
-        let q = query.trim().to_lowercase();
-        let guard = self.entries.lock().unwrap();
-        let filtered: Vec<&HistoryEntry> = guard
-            .iter()
-            .rev()
-            .filter(|e| status.is_empty() || e.status == status)
-            .filter(|e| tool.is_empty() || e.tool == tool)
-            .filter(|e| {
-                q.is_empty()
-                    || e.tool.to_lowercase().contains(&q)
-                    || e.status.to_lowercase().contains(&q)
-                    || e.detail.to_lowercase().contains(&q)
-                    || e.args.to_string().to_lowercase().contains(&q)
-                    || e.output.to_lowercase().contains(&q)
+        let query = query.trim().to_lowercase();
+        let principal = principal.trim().to_lowercase();
+        let Ok(file) = std::fs::File::open(&self.file) else {
+            let entries = self.entries.lock().unwrap();
+            let filtered: Vec<&HistoryEntry> = entries
+                .iter()
+                .filter(|entry| Self::matches_filter(entry, &query, status, tool, &principal))
+                .collect();
+            let total = filtered.len();
+            let items = filtered
+                .into_iter()
+                .rev()
+                .skip(page.saturating_mul(page_size))
+                .take(page_size)
+                .map(HistorySummary::from_entry)
+                .collect();
+            return (total, items);
+        };
+
+        let total = BufReader::new(file)
+            .lines()
+            .flatten()
+            .filter_map(|line| serde_json::from_str::<HistoryEntry>(&line).ok())
+            .filter(|entry| Self::matches_filter(entry, &query, status, tool, &principal))
+            .count();
+
+        let newest_start = page.saturating_mul(page_size);
+        if newest_start >= total {
+            return (total, Vec::new());
+        }
+        let newest_end = newest_start.saturating_add(page_size);
+        let oldest_start = total.saturating_sub(newest_end);
+        let oldest_end = total.saturating_sub(newest_start);
+
+        let Ok(file) = std::fs::File::open(&self.file) else {
+            return (total, Vec::new());
+        };
+        let mut matching_index = 0usize;
+        let mut items = Vec::with_capacity(page_size);
+        for line in BufReader::new(file).lines().flatten() {
+            let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) else {
+                continue;
+            };
+            if !Self::matches_filter(&entry, &query, status, tool, &principal) {
+                continue;
+            }
+            if matching_index >= oldest_start && matching_index < oldest_end {
+                items.push(HistorySummary::from_entry(&entry));
+            }
+            matching_index += 1;
+        }
+        items.reverse();
+        (total, items)
+    }
+
+    /// Stream the append-only JSONL file instead of relying on the 500-row
+    /// detail cache. The result is a bounded daily aggregate for the dashboard.
+    pub fn analytics(&self, requested_days: usize, now: i64) -> serde_json::Value {
+        const SECONDS_PER_DAY: i64 = 86_400;
+        let days = if requested_days >= 30 {
+            30usize
+        } else {
+            7usize
+        };
+        let today = now.div_euclid(SECONDS_PER_DAY) * SECONDS_PER_DAY;
+        let first_day = today - (days as i64 - 1) * SECONDS_PER_DAY;
+
+        let mut buckets: Vec<serde_json::Value> = (0..days)
+            .map(|index| {
+                serde_json::json!({
+                    "ts": first_day + index as i64 * SECONDS_PER_DAY,
+                    "calls": 0u64,
+                    "errors": 0u64,
+                    "failed": 0u64
+                })
             })
             .collect();
-        let total = filtered.len();
-        let items = filtered
+        let mut by_tool: HashMap<String, u64> = HashMap::new();
+        let mut by_status: HashMap<String, u64> = HashMap::new();
+        let mut total_calls = 0u64;
+        let mut error_calls = 0u64;
+        let mut failed_calls = 0u64;
+
+        if let Ok(file) = std::fs::File::open(&self.file) {
+            for line in BufReader::new(file).lines().flatten() {
+                let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) else {
+                    continue;
+                };
+                if entry.ts < first_day || entry.ts > now {
+                    continue;
+                }
+                let day_index = ((entry.ts - first_day) / SECONDS_PER_DAY) as usize;
+                if day_index >= buckets.len() {
+                    continue;
+                }
+
+                total_calls = total_calls.saturating_add(1);
+                *by_tool.entry(entry.tool.clone()).or_default() += 1;
+                *by_status.entry(entry.status.clone()).or_default() += 1;
+                let is_error = entry.status == "error";
+                let is_failed = entry.status != "ok";
+                if is_error {
+                    error_calls = error_calls.saturating_add(1);
+                }
+                if is_failed {
+                    failed_calls = failed_calls.saturating_add(1);
+                }
+                let bucket = &mut buckets[day_index];
+                bucket["calls"] =
+                    serde_json::json!(bucket["calls"].as_u64().unwrap_or(0).saturating_add(1));
+                if is_error {
+                    bucket["errors"] =
+                        serde_json::json!(bucket["errors"].as_u64().unwrap_or(0).saturating_add(1));
+                }
+                if is_failed {
+                    bucket["failed"] =
+                        serde_json::json!(bucket["failed"].as_u64().unwrap_or(0).saturating_add(1));
+                }
+            }
+        }
+
+        let mut tool_frequency: Vec<(String, u64)> = by_tool.into_iter().collect();
+        tool_frequency.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let tool_frequency: Vec<serde_json::Value> = tool_frequency
             .into_iter()
-            .skip(page.saturating_mul(page_size))
-            .take(page_size)
-            .map(HistorySummary::from_entry)
+            .take(10)
+            .map(|(tool, calls)| serde_json::json!({"tool": tool, "calls": calls}))
             .collect();
-        (total, items)
+        let error_rate = if total_calls == 0 {
+            0.0
+        } else {
+            (error_calls as f64 / total_calls as f64) * 100.0
+        };
+        let failure_rate = if total_calls == 0 {
+            0.0
+        } else {
+            (failed_calls as f64 / total_calls as f64) * 100.0
+        };
+
+        serde_json::json!({
+            "days": days,
+            "from": first_day,
+            "to": now,
+            "total_calls": total_calls,
+            "error_calls": error_calls,
+            "failed_calls": failed_calls,
+            "error_rate_percent": error_rate,
+            "failure_rate_percent": failure_rate,
+            "by_status": by_status,
+            "tool_frequency": tool_frequency,
+            "daily": buckets
+        })
     }
 
     pub fn last_call_time(&self) -> Option<String> {
@@ -245,28 +428,98 @@ mod tests {
                 status: if i % 10 == 0 { "error" } else { "ok" }.into(),
                 detail: String::new(),
                 output: format!("output-{i}"),
-                principal: "oauth:test-client".into(),
+                principal: if i % 2 == 0 {
+                    "oauth:test-client"
+                } else {
+                    "api-key"
+                }
+                .into(),
             });
         }
         // Page 0: 50 light rows, newest first, no output field.
-        let (total, page0) = h.page(0, 50, "", "", "");
+        let (total, page0) = h.page(0, 50, "", "", "", "");
         assert_eq!(total, 120);
         assert_eq!(page0.len(), 50);
         assert_eq!(page0[0].id, "id-119");
         assert!(!serde_json::to_string(&page0).unwrap().contains("output-"));
-        let (_, page2) = h.page(2, 50, "", "", "");
+        let (_, page2) = h.page(2, 50, "", "", "", "");
         assert_eq!(page2.len(), 20);
         assert_eq!(page2[19].id, "id-0");
         // Search + filters run over the whole history, not the page.
-        let (t, hits) = h.page(0, 50, "render 7", "", "");
+        let (t, hits) = h.page(0, 50, "render 7", "", "", "");
         assert!(t >= 11, "{t}"); // 7, 70..79
         assert!(hits.iter().all(|x| x.summary.contains("render 7")));
-        let (t, _) = h.page(0, 50, "", "error", "");
+        let (t, _) = h.page(0, 50, "", "error", "", "");
         assert_eq!(t, 12);
-        let (t, _) = h.page(0, 50, "", "", "run_command");
+        let (t, _) = h.page(0, 50, "", "", "run_command", "");
         assert_eq!(t, 40);
+        let (principal_total, principal_rows) = h.page(0, 100, "", "", "", "oauth:test-client");
+        assert_eq!(principal_total, 60);
+        assert!(principal_rows
+            .iter()
+            .all(|row| row.principal == "oauth:test-client"));
         // Lazy detail by id carries the output.
         assert_eq!(h.get("id-42").unwrap().output, "output-42");
         assert!(h.get("missing").is_none());
+    }
+
+    #[test]
+    fn analytics_streams_past_the_detail_cache_and_returns_daily_buckets() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::load(dir.path());
+        let now = 1_700_000_000i64;
+        for index in 0..750i64 {
+            let age_days = index % 40;
+            let status = if index % 5 == 0 {
+                "error"
+            } else if index % 7 == 0 {
+                "denied"
+            } else {
+                "ok"
+            };
+            history.record(HistoryEntry {
+                id: format!("analytics-{index}"),
+                ts: now - age_days * 86_400,
+                time: format!("t{index}"),
+                tool: if index % 2 == 0 {
+                    "read_file"
+                } else {
+                    "write_file"
+                }
+                .into(),
+                args: serde_json::json!({"path": format!("file-{index}")}),
+                duration_ms: 1,
+                status: status.into(),
+                detail: String::new(),
+                output: String::new(),
+                principal: "api-key".into(),
+            });
+        }
+
+        assert_eq!(history.total(), 750);
+        assert_eq!(history.list(1000).len(), MAX_IN_MEMORY);
+        let (total, first_page) = history.page(0, 50, "", "", "", "");
+        assert_eq!(total, 750);
+        assert_eq!(first_page.len(), 50);
+        assert_eq!(first_page[0].id, "analytics-749");
+        assert_eq!(history.get("analytics-0").unwrap().id, "analytics-0");
+        let analytics = history.analytics(30, now);
+        assert_eq!(analytics["days"], 30);
+        assert_eq!(analytics["daily"].as_array().unwrap().len(), 30);
+        let calls: u64 = analytics["daily"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bucket| bucket["calls"].as_u64().unwrap())
+            .sum();
+        assert_eq!(calls, analytics["total_calls"].as_u64().unwrap());
+        assert!(calls > MAX_IN_MEMORY as u64 / 2);
+        assert!(analytics["error_rate_percent"].as_f64().unwrap() > 0.0);
+        assert_eq!(analytics["tool_frequency"].as_array().unwrap().len(), 2);
+
+        // Reload preserves a durable total while retaining only the newest details.
+        let reloaded = History::load(dir.path());
+        assert_eq!(reloaded.total(), 750);
+        assert_eq!(reloaded.list(1000).len(), MAX_IN_MEMORY);
     }
 }
