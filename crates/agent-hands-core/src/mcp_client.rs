@@ -25,7 +25,9 @@ pub struct ServerConfig {
 }
 
 pub fn global_mcp_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("MUSE_DEVICE_AGENT_AGENTS_HOME") {
+    if let Ok(dir) = std::env::var("AGENT_HANDS_AGENTS_HOME")
+        .or_else(|_| std::env::var("MUSE_DEVICE_AGENT_AGENTS_HOME"))
+    {
         return PathBuf::from(dir).join("mcp.json");
     }
     dirs::home_dir()
@@ -517,7 +519,7 @@ impl McpManager {
                 serde_json::json!({
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "muse-device-agent", "version": env!("CARGO_PKG_VERSION")}
+                    "clientInfo": {"name": "agent-hands", "version": env!("CARGO_PKG_VERSION")}
                 }),
                 10,
             )
@@ -569,7 +571,7 @@ impl McpManager {
                 serde_json::json!({
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "muse-device-agent", "version": env!("CARGO_PKG_VERSION")}
+                    "clientInfo": {"name": "agent-hands", "version": env!("CARGO_PKG_VERSION")}
                 }),
                 10,
             )

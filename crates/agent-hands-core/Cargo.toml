@@ -1,8 +1,8 @@
 [package]
-name = "muse-device-agent-core"
-version = "0.4.2"
+name = "agent-hands-core"
+version = "0.5.0"
 edition = "2021"
-description = "Core MCP server, tools, jobs, permissions and tunnel supervision for muse-device-agent"
+description = "Core MCP server, tools, jobs, permissions and tunnel supervision for agent-hands"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -20,6 +20,7 @@ regex = "1"
 ureq = { version = "2", default-features = false, features = ["tls", "json", "proxy-from-env", "native-certs"] }
 sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+rhai = { version = "1.27.0", features = ["sync", "no_module", "no_time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

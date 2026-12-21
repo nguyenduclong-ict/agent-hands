@@ -123,13 +123,8 @@ pub fn applied_env() -> Vec<(String, String)> {
 /// available, else refreshed registry PATH.
 pub fn effective_path_dirs() -> Vec<std::path::PathBuf> {
     if let Some(h) = cached() {
-        if let Some((_, path)) = h
-            .vars
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-        {
-            let mut dirs: Vec<std::path::PathBuf> =
-                std::env::split_paths(path).collect();
+        if let Some((_, path)) = h.vars.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
+            let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(path).collect();
             // Keep version-manager/registry dirs as a safety net.
             for d in crate::diagnostics::refreshed_path_dirs() {
                 if !dirs.contains(&d) {
@@ -179,8 +174,7 @@ fn find_powershell() -> Option<(std::path::PathBuf, &'static str)> {
 pub fn harvest() -> Result<String, String> {
     #[cfg(windows)]
     {
-        let (exe, source) =
-            find_powershell().ok_or("không tìm thấy pwsh/powershell.exe")?;
+        let (exe, source) = find_powershell().ok_or("không tìm thấy pwsh/powershell.exe")?;
         let script = "[Console]::Out.WriteLine('__MUSE_ENV_BEGIN__'); \
                       Get-ChildItem Env: | Select-Object Name,Value | ConvertTo-Json -Compress; \
                       [Console]::Out.WriteLine('__MUSE_ENV_END__')";
@@ -224,8 +218,7 @@ pub fn harvest() -> Result<String, String> {
         let stdout = reader.join().unwrap_or_default();
         let payload = extract_marked(&stdout)
             .ok_or("không thấy marker env trong output PowerShell (profile lỗi?)")?;
-        let vars = parse_env_json(&payload)
-            .ok_or("không parse được env JSON từ PowerShell")?;
+        let vars = parse_env_json(&payload).ok_or("không parse được env JSON từ PowerShell")?;
         let harvested = HarvestedEnv {
             vars,
             source: source.to_string(),

@@ -46,7 +46,11 @@ fn frontmatter(text: &str) -> std::collections::HashMap<String, String> {
         if let Some((key, value)) = line.split_once(':') {
             out.insert(
                 key.trim().to_string(),
-                value.trim().trim_matches('"').trim_matches('\'').to_string(),
+                value
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string(),
             );
         }
     }
@@ -132,7 +136,9 @@ fn merge_metadata(
 }
 
 pub fn global_agents_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("MUSE_DEVICE_AGENT_AGENTS_HOME") {
+    if let Ok(dir) = std::env::var("AGENT_HANDS_AGENTS_HOME")
+        .or_else(|_| std::env::var("MUSE_DEVICE_AGENT_AGENTS_HOME"))
+    {
         return PathBuf::from(dir);
     }
     dirs::home_dir().unwrap_or_default().join(".agents")
@@ -232,4 +238,115 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0]["scope"], "project");
     }
+}
+
+const WORKSPACE_FILE_CAP: usize = 16 * 1024;
+pub const WORKSPACE_JSON_CAP: usize = 56 * 1024;
+
+fn read_capped_at(path: &Path, cap: usize) -> Option<(String, bool)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if text.len() > cap {
+        let mut cut = cap;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        Some((text[..cut].to_string(), true))
+    } else {
+        Some((text, false))
+    }
+}
+
+/// Skill index for a project root (global merged under project,
+/// project wins on name clash). Bodies are never included.
+pub fn skills_index(project_root: Option<&Path>) -> Vec<serde_json::Value> {
+    let global_dir = global_agents_dir();
+    merge_metadata(
+        scan_skills(&global_dir, "global"),
+        project_root
+            .map(|r| scan_skills(&r.join(".agents"), "project"))
+            .unwrap_or_default(),
+    )
+}
+
+/// `list_skills`: skill index JSON within 56 KB; skills that do not
+/// fit move into `omitted` (count), never silently dropped.
+pub fn list_skills(cwd: &Path, project_root: Option<&Path>) -> serde_json::Value {
+    let skills = skills_index(project_root);
+    let mut kept: Vec<serde_json::Value> = Vec::new();
+    let mut omitted = 0usize;
+    let mut bytes = 0usize;
+    for skill in skills.into_iter().take(200) {
+        let size = skill.to_string().len();
+        if bytes + size > WORKSPACE_JSON_CAP {
+            omitted += 1;
+            continue;
+        }
+        bytes += size;
+        kept.push(skill);
+    }
+    let mut convention_files = Vec::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = cwd.join(name);
+        if path.is_file() {
+            convention_files.push(serde_json::json!({
+                "name": name,
+                "path": path.to_string_lossy(),
+            }));
+        }
+    }
+    serde_json::json!({
+        "cwd": cwd.to_string_lossy(),
+        "skills": kept,
+        "omitted": omitted,
+        "convention_files": convention_files,
+    })
+}
+
+/// `workspace_context`: live workspace root + inlined AGENTS.md /
+/// CLAUDE.md (16 KB each) + skill index, JSON within 56 KB. For
+/// clients that cache initialize instructions (Gemini web).
+pub fn workspace_context(cwd: &Path, project_root: Option<&Path>) -> serde_json::Value {
+    let mut files = Vec::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = cwd.join(name);
+        if let Some((content, truncated)) = read_capped_at(&path, WORKSPACE_FILE_CAP) {
+            files.push(serde_json::json!({
+                "name": name,
+                "path": path.to_string_lossy(),
+                "content": content,
+                "truncated": truncated,
+            }));
+        }
+    }
+    // Global instructions ride along when they exist.
+    let global_agents = global_agents_dir().join("AGENTS.md");
+    if let Some((content, truncated)) = read_capped_at(&global_agents, WORKSPACE_FILE_CAP) {
+        files.push(serde_json::json!({
+            "name": "AGENTS.md",
+            "path": global_agents.to_string_lossy(),
+            "scope": "global",
+            "content": content,
+            "truncated": truncated,
+        }));
+    }
+    let skills = list_skills(cwd, project_root);
+    let mut out = serde_json::json!({
+        "root": cwd.to_string_lossy(),
+        "cwd": cwd.to_string_lossy(),
+        "convention_files": files,
+        "skills": skills["skills"].clone(),
+        "omitted_skills": skills["omitted"].clone(),
+    });
+    // Enforce the 56 KB JSON cap by dropping skills from the tail.
+    while out.to_string().len() > WORKSPACE_JSON_CAP {
+        let Some(arr) = out["skills"].as_array_mut() else {
+            break;
+        };
+        if arr.pop().is_none() {
+            break;
+        }
+        let omitted = out["omitted_skills"].as_u64().unwrap_or(0) + 1;
+        out["omitted_skills"] = serde_json::json!(omitted);
+    }
+    out
 }

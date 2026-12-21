@@ -55,10 +55,10 @@ impl SecretStore {
         #[cfg(windows)]
         {
             // Rename migration: read the new Credential Manager
-            // service first, fall back to the pre-rename
-            // "muse-agent" entries, and persist what was found
-            // under the new name so the API key / tunnel token
-            // survive the rename without re-entry.
+            // service first, fall back to the pre-rename services
+            // ("muse-device-agent", then "muse-agent"), and persist
+            // what was found under the new name so the API key /
+            // tunnel token survive the rename without re-entry.
             let secrets = Secrets {
                 api_key: win_get_migrating("api_key"),
                 file_key: win_get_migrating("file_key"),
@@ -114,9 +114,9 @@ impl SecretStore {
 }
 
 #[cfg(windows)]
-const SERVICE: &str = "muse-device-agent";
+const SERVICE: &str = "agent-hands";
 #[cfg(windows)]
-const LEGACY_SERVICE: &str = "muse-agent";
+const LEGACY_SERVICES: [&str; 2] = ["muse-device-agent", "muse-agent"];
 
 #[cfg(windows)]
 fn win_get_from(service: &str, name: &str) -> String {
@@ -128,11 +128,13 @@ fn win_get_from(service: &str, name: &str) -> String {
 
 #[cfg(windows)]
 fn win_get_migrating(name: &str) -> String {
-    let current = win_get_from(SERVICE, name);
-    if !current.is_empty() {
-        return current;
+    for service in [SERVICE, LEGACY_SERVICES[0], LEGACY_SERVICES[1]] {
+        let value = win_get_from(service, name);
+        if !value.is_empty() {
+            return value;
+        }
     }
-    win_get_from(LEGACY_SERVICE, name)
+    String::new()
 }
 
 #[cfg(windows)]
@@ -146,9 +148,9 @@ fn win_set(name: &str, value: &str) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 fn win_delete(name: &str) {
-    // Delete from both names so a removed token cannot resurrect
-    // through the legacy fallback on the next load.
-    for service in [SERVICE, LEGACY_SERVICE] {
+    // Delete from every name so a removed token cannot resurrect
+    // through a legacy fallback on the next load.
+    for service in [SERVICE, LEGACY_SERVICES[0], LEGACY_SERVICES[1]] {
         if let Ok(entry) = keyring::Entry::new(service, name) {
             let _ = entry.delete_credential();
         }

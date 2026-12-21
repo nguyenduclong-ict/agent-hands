@@ -120,7 +120,8 @@ impl TunnelSupervisor {
                 let mut cmd = Command::new(&binary);
                 // Token via TUNNEL_TOKEN env, never argv where any
                 // process listing would show it.
-                cmd.args(["tunnel", "run"]).env("TUNNEL_TOKEN", &token)
+                cmd.args(["tunnel", "run"])
+                    .env("TUNNEL_TOKEN", &token)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());

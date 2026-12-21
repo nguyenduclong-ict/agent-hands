@@ -1,37 +1,71 @@
-# muse-device-agent v0.2
+# agent-hands v0.5
 
-Resident MCP device agent for Emi's local-vm (the VM running the Muse
-app, currently GPU-VM-1) or a separate home machine. Boss approved
-`SPEC.md` on 2026-12-19. Renamed from **muse-agent** to
-**muse-device-agent** on 2026-12-20 (v0.2), together with chunked
-binary upload; settings, secrets and history migrate from the old
-name automatically (see "Rename migration" below).
+**Local MCP hands for AI agents** (Gemini web, ChatGPT, Muse, Emi, …): a resident
+desktop app that gives an AI agent hands on this machine — files,
+commands, background tasks and Code Mode inside allowed project
+folders, gated by permission modes and UI approvals, reachable
+through a Cloudflare Tunnel. Boss approved `SPEC.md` on 2026-12-19.
+Renamed **muse-agent → muse-device-agent** on 2026-12-20 (v0.2),
+then **muse-device-agent → agent-hands** on 2026-12-21 (v0.5)
+together with OAuth for Gemini web + ChatGPT, 28 tools and `execute` Code
+Mode; settings, secrets, history and jobs migrate automatically
+(see "Rename migration" below).
 
 Repo: https://github.com/nguyenduclong-ict/muse-agent (private; the
-GitHub repo rename to muse-device-agent is a separate, boss-approved
-step — GitHub redirects the old URL after a rename). Windows
-installer releases are built by CD — see "Release process" below.
+GitHub repo rename to agent-hands is a separate boss-approved step
+after this release is reviewed — GitHub redirects the old URL).
+Windows installer releases are built by CD — see "Release process".
 
 ## What it is
 
-A Rust + Tauri 2 desktop app with a small admin UI. Inside it runs an MCP
-server (axum + tokio, Streamable HTTP) bound to **127.0.0.1 only**, exposed to
-Emi through a Cloudflare Tunnel with Bearer API-key auth (bind address
-configurable, default 127.0.0.1). Emi calls tools to
-run commands, background render jobs, and file operations inside allowed
-folders — the operations the current system limits on boss's main PC.
+A Rust + Tauri 2 desktop app with a small admin UI. Inside it runs an
+MCP server (axum + tokio, Streamable HTTP) bound to **127.0.0.1 only**
+by default, exposed through a Cloudflare Tunnel. Two auth paths run
+side by side:
 
-Defaults chosen for the spec's open questions: permission mode **Normal**,
-**one device agent per machine, multiple machines sharing one tunnel via a
-gateway** (boss correction 2026-12-19), private GitHub repo with tag-triggered CD releases.
+- **OAuth 2.1** (discovery + Dynamic Client Registration + PKCE +
+  RFC 9207 `iss`) for Gemini web custom connectors and ChatGPT
+  plugins — no API key to paste.
+- **Bearer API key** for ordinary MCP clients (Emi's connector).
+
+Defaults: permission mode **Normal**, **one agent per machine,
+multiple machines sharing one tunnel via a gateway**, private repo
+with tag-triggered CD releases.
+
+## Connect Gemini web / ChatGPT
+
+1. In the app, tab **Kết nối → Gemini web / ChatGPT (OAuth)**: copy the MCP URL
+   (`https://<hostname>/mcp`) and note the **owner password** (shown
+   once when generated/rotated; only its hash is stored — if you lose
+   it, press **Đổi** to mint a new one; already-issued clients/tokens
+   are not revoked by rotating).
+2. In Gemini, add a custom connector with that URL and **leave
+   Client ID / Client Secret empty** — Gemini registers itself via
+   DCR (RFC 7591), then redirects to this app's `/authorize` page.
+   In ChatGPT, go to **chatgpt.com/plugins → Add custom MCP
+   server**, paste the same URL, choose **OAuth** and leave the
+   client credentials empty — ChatGPT registers via DCR too and
+   uses its stable redirect URI (this server returns the RFC 9207
+   `iss` parameter ChatGPT requires for it).
+3. Enter the owner password there (it is *not* your Google/OpenAI
+   password). The client receives an access token (1 h) + rotating
+   refresh token; revoke a client any time in tab Kết nối.
+4. Pick a **default project** in the same tab: Gemini/ChatGPT send
+   no cwd, so cwd-less calls land in that project.
+5. One connector per hostname: Google binds connectors by hostname,
+   and a second connector on the same host can cause 401s. Use a
+   distinct hostname per machine/connector.
+
+Ordinary MCP clients keep using `Authorization: Bearer <api-key>`
+(tab MCP has copy-ready JSON).
 
 ## Architecture
 
 ```
-crates/muse-device-agent-core/  testable core, no GUI dependency
+crates/agent-hands-core/  testable core, no GUI dependency
   device.rs      state, permission gate, approvals, tool dispatch, test-connection
   server.rs      axum MCP server: POST /mcp (initialize/ping/tools/list/tools/call), GET /health
-  jobs.rs        background jobs, JSONL persistence + per-job log files, tree kill
+  jobs.rs        background tasks, JSONL persistence + per-task log files, tree kill, stdin
   guard.rs       allowed-roots path guard (traversal, symlink escape, system/credential block)
   classifier.rs  dangerous-command classifier for Normal mode (unit-tested)
   tunnel.rs      cloudflared supervisor (spawn, log capture, restart with backoff)
@@ -41,6 +75,10 @@ crates/muse-device-agent-core/  testable core, no GUI dependency
   diagnostics.rs OS/CPU/RAM/disk/GPU/cloudflared/ffmpeg/node probes
   config.rs      config.json (no secrets), validation, rename migration
   uploads.rs     resumable chunked binary uploads (SHA-256, atomic replace)
+  oauth.rs       OAuth 2.1: DCR, authorize (owner password), PKCE, refresh rotation
+  session.rs     session_memory + manage_plan, scoped per client principal
+  outline.rs     code_outline deterministic symbol scanner
+  execute.rs     Code Mode: Rhai sandbox, tools.* + gather + mem.*
 src-tauri/       Tauri shell: tray (Pause/Resume/Show/Quit), close-to-tray,
                  single-instance, autostart plugin, UI commands
 dist/index.html  vanilla HTML/JS UI, no frontend build step; mock state when
@@ -49,15 +87,24 @@ screenshots/     UI screenshots for boss review (mock data, clearly labelled MOC
 ```
 
 Persistence choice: **JSONL** (`jobs.jsonl`, `history.jsonl`, one log file per
-job) instead of rusqlite — lighter build, append-only, last record per job id
+task) instead of rusqlite — lighter build, append-only, last record per job id
 wins, jobs left `running` at startup are marked `interrupted`.
 
 ## Security model
 
 - Server binds `<bind_address>:<port>`, default `127.0.0.1`; no CORS; Host header must be
   localhost or the configured public hostname (DNS-rebinding guard).
-- `Authorization: Bearer <api-key>`, constant-time compare, 10 auth failures
-  in 60 s locks auth for 60 s; failures are audit-logged.
+- `Authorization: Bearer <api-key>` (constant-time compare) **or** an
+  OAuth access token bound to this hostname. 10 auth failures in 60 s
+  locks auth for 60 s; failures are audit-logged with the caller
+  principal (`api-key` / `oauth:<client_id>`). 401s carry
+  `WWW-Authenticate: Bearer resource_metadata="…"` for OAuth discovery.
+- OAuth: DCR only accepts Google redirect hosts
+  (`oauth-redirect{,-sandbox,-test}.googleusercontent.com`, `/r/` or
+  `/a/` paths), PKCE S256 is mandatory, codes are single-use (burned
+  on presentation), refresh tokens rotate and reuse revokes the whole
+  token family. Only SHA-256 hashes of secrets/codes/tokens and the
+  owner password are stored (`oauth.json`, atomic write, 0600).
 - API key + Cloudflare token: Windows Credential Manager on Windows;
   on Linux dev a `secrets.dev.json` with 0600 permissions, labelled DEV-ONLY
   in the UI. Secrets are never logged; history args are redacted.
@@ -71,17 +118,79 @@ wins, jobs left `running` at startup are marked `interrupted`.
     profile, credential material) wait for UI approval, timeout = deny.
   - **Full**: everything allowed (file tools still confined to allowed roots).
 - Pause kill-switch (UI + tray) rejects all tool calls; Stop tunnel separate.
-- `run_command`: timeout (default 60 s, max 600 s), 64 KB stdout/stderr caps
-  with explicit truncation note. Long work goes through `run_background`
-  (`job_id` immediately, poll `get_job_output` with byte offset, idempotency
-  key supported) so a Cloudflare Tunnel disconnect never loses a job.
+- `run_command`: timeout (default 60 s, max 600 s), 64 KB output caps.
+  With `wait_ms_before_async` it spawns as a task and promotes to
+  background instead of dying at the wait; `run_task` + `manage_task`
+  (list/status/output/send_input/kill) drive long/interactive work so
+  a tunnel disconnect never loses it. `send_input` content and
+  `execute` code are never written to history (length/hash only).
 
-## Tools
+## Tools (28)
 
-`system_status`, `list_projects`, `get_project_context`, `run_command`, `run_background`,
-`get_job_output`, `list_jobs`, `kill_job`, `read_file`, `write_file`,
-`list_dir`, `glob`, `grep`, the upload tools below, `file_link`,
-`batch_call`, `edit_file`, `undo_edit` (22 total).
+`system_status`, `list_projects`, `get_project_context`,
+`workspace_context`, `list_skills`, `code_outline`, `run_command`,
+`run_task`, `manage_task`, `read_file`, `edit_file`, `undo_edit`,
+`write_file`, `list_dir`, `glob`, `grep`, `upload_begin`,
+`upload_chunk`, `upload_status`, `upload_complete`, `upload_abort`,
+`batch_call`, `get_file_link`, `session_memory`, `manage_plan`,
+`execute`, `poll_execution`, `cancel_execution`.
+
+Every tool carries MCP annotations (`readOnlyHint`,
+`destructiveHint`, `idempotentHint`). Deprecated pre-0.5 names
+(`run_background`, `file_link`, `list_jobs`, `get_job_output`,
+`kill_job`) still dispatch to their canonical tools for one release
+but are absent from `tools/list`; history records the canonical name
+plus a `deprecated alias:` detail. Downstream MCP proxy tools
+(`mcp__<server>__<tool>`) join the list per cwd as before.
+
+### Tasks, memory, plan, outline
+
+- `run_task {command, cwd?, timeout_secs?, idempotency_key?}` starts
+  a background task; `manage_task {action: list|status|output|
+  send_input|kill, task_id|job_id}` drives it. `send_input` writes
+  to the task's stdin (≤64 KB, `close_stdin` for EOF) — interactive
+  CLIs work. Responses carry both `task_id` and `job_id` for one
+  release. `run_command` with `wait_ms_before_async` (or
+  `is_daemon`) spawns through the same task manager: finished in the
+  wait → normal output with `promoted:false`; still running →
+  `{task_id, status:"running", promoted:true, output_so_far}`;
+  `timeout_secs` remains the hard deadline that kills the tree.
+- `workspace_context` / `list_skills`: live root + inlined
+  `AGENTS.md`/`CLAUDE.md` (16 KB each) + skill index, JSON ≤56 KB —
+  for clients that cache `initialize` instructions (which also carry
+  the default project's instructions + skill index, ≤8 KB).
+- `code_outline {path, max_depth?, max_files?, include_private?}`:
+  deterministic line/regex symbol outline (Rust/TS/JS/Python/Go/
+  C/C++/Java/Kotlin/C#/Swift/Ruby/PHP/Shell/Markdown), output ≤48 KB.
+- `session_memory` + `manage_plan`: per-client scope (OAuth client
+  or API key), 2 h idle TTL. Memory caps 64 keys / 256 KB entry /
+  2 MB scope; plan ≤25 steps + 25 findings and is shown live on the
+  Dashboard so the owner can see what the agent is doing.
+
+### execute (Code Mode, Rhai)
+
+`execute {code, wait_ms_before_async?}` runs a **Rhai** script
+in-process (chosen over Boa/deno_core: pure Rust, no V8, sandbox by
+construction — `no_module`/`no_time`, no import/fs/network/clock
+outside `tools.*`; new dependency: `rhai` 1.27):
+
+```rhai
+let r = tools.read_file(#{path: "src/lib.rs"});
+let both = tools.gather([
+    #{tool: "grep", arguments: #{query: "TODO"}},
+    #{tool: "list_dir", arguments: #{path: "src"}},
+]);                       // ≤8 parallel, [{ok,result|error}] in order
+mem.set("seen", r.content.len);   // shares session_memory
+log("done");
+#{files: both.len}        // final expression = result
+```
+
+Every `tools.*` call passes the **same** allowed-roots guard,
+permission classifier and UI approval as a normal call — Code Mode
+cannot bypass approvals. Caps: 64 tool calls, 120 s, 6 concurrent
+executions, gather ≤8 (same-file writes serialize), log/result/error
+8/24/4 KB. `poll_execution` / `cancel_execution` by execution id,
+scoped to the calling principal.
 
 ### Projects
 
@@ -160,7 +269,7 @@ and SHA-256, so re-running the same push resumes where it stopped.
 
 ### File streaming into chat (GET /file)
 
-`file_link {path}` (authenticated MCP only) returns a chat-playable
+`get_file_link {path}` (authenticated MCP only) returns a chat-playable
 URL on the **same** server/port/hostname — no extra setup, the
 Cloudflare ingress line is unchanged:
 
@@ -168,7 +277,7 @@ Cloudflare ingress line is unchanged:
 GET /file?path=<relative to an allowed root>&key=<file key>
 ```
 
-The file key (`mf_…`) is separate from the full-control MCP API key,
+The file key (`ah_…` for new keys; older `mf_…` keys keep working) is separate from the full-control MCP API key,
 auto-generated on first run, stored with the same secret backend,
 shown/rotated in the UI (Kết nối tab). It only ever reads files
 inside allowed roots (guard blocks traversal/symlink escape/system
@@ -240,15 +349,15 @@ Prerequisites on Windows: Rust (stable, MSVC), WebView2 (preinstalled on
 Windows 11), Tauri CLI (`cargo install tauri-cli --version "^2"`).
 
 ```powershell
-cd C:\Users\ADMIN\Desktop\Code\muse-agent
-cargo test -p muse-device-agent-core          # core tests
+cd C:\Users\ADMIN\Desktop\Code\agent-hands
+cargo test -p agent-hands-core          # core tests
 cargo tauri dev                        # run the app in dev mode
 cargo tauri build                      # NSIS installer in target\release\bundle\nsis\
 ```
 
 On Linux dev (Emi's VM): `export PATH="$HOME/.cargo/bin:$PATH"`,
-`CARGO_BUILD_JOBS=2 cargo test -p muse-device-agent-core`,
-`CARGO_BUILD_JOBS=2 cargo check -p muse-device-agent`.
+`CARGO_BUILD_JOBS=2 cargo test -p agent-hands-core`,
+`CARGO_BUILD_JOBS=2 cargo check -p agent-hands`.
 
 ### cloudflared auto-download
 
@@ -257,7 +366,7 @@ behind-shared-tunnel machine never downloads and never runs cloudflared.
 
 - Resolution order: user-managed copy next to the app exe, then the
   app-managed copy in `<data dir>\bin\cloudflared.exe`
-  (`%LOCALAPPDATA%\muse-device-agent-data\bin\` on Windows) **only if it still
+  (`%LOCALAPPDATA%\agent-hands-data\bin\` on Windows) **only if it still
   matches the verified-install sidecar** (`cloudflared.exe.sha256`) and
   the pinned hash, then PATH (user-managed). An untrusted app-managed
   copy is never run; it is replaced by a verified download.
@@ -289,8 +398,8 @@ behind-shared-tunnel machine never downloads and never runs cloudflared.
 
 ## First-run checklist for boss
 
-1. Install/run muse-device-agent on the VM; it creates an API key automatically and
-   a default allowed root `~\muse-device-agent-workspace` (an existing pre-rename `~\muse-agent-workspace` stays the default).
+1. Install/run agent-hands on the VM; it creates an API key automatically and
+   a default allowed root `~\agent-hands-workspace` (existing `~\muse-device-agent-workspace` / `~\muse-agent-workspace` stay the default).
 2. Tab **Kết nối**: set device name, local port (default 8765), public
    hostname, and tunnel mode. Gateway machine: bind `127.0.0.1`, paste the
    Cloudflare Tunnel token (goes straight into Credential Manager, never
@@ -329,41 +438,42 @@ admin. Keep future UI work inside these rules:
 - Buttons plain rectangular; inputs plain 1 px border; forms aligned
   consistently. Dense but readable.
 
-## Rename migration (muse-agent -> muse-device-agent, v0.2)
+## Rename migration (… → agent-hands, v0.5)
 
-The rename must not lose the running install's settings, API key,
-Cloudflare token, tunnel config or history:
+Renames must not lose the running install's settings, keys, token,
+tunnel config, history or jobs:
 
-- **Data dir**: new `%LOCALAPPDATA%\muse-device-agent-data`. On first
+- **Data dir**: new `%LOCALAPPDATA%\agent-hands-data`. On first
   start, if it has no `config.json`, config/history/jobs/uploads/
-  cloudflared are copied from `%LOCALAPPDATA%\muse-agent-data`
-  (v0.1.5), falling back to the pre-v0.1.5 `%LOCALAPPDATA%\muse-agent`.
-  The legacy copy is never deleted. `MUSE_DEVICE_AGENT_DATA_DIR`
-  overrides; the old `MUSE_AGENT_DATA_DIR` is still honored.
-- **Secrets**: Windows Credential Manager service renamed to
-  `muse-device-agent`; load falls back to the legacy `muse-agent`
-  entries and re-saves under the new name. Deleting a token removes
-  both, so it cannot resurrect through the fallback.
-- **Config**: `agent_name` is now serialized as `device_name`; the old
-  key still loads. `system_status`/UI state expose both keys.
-- **Workspace**: fresh installs default to
-  `~\muse-device-agent-workspace`; an existing
-  `~\muse-agent-workspace` remains the default root, and configured
-  allowed roots are never rewritten.
-- **Tauri identifier** intentionally stays `com.muse.agent` so the
-  renamed build upgrades the installed app in place instead of
-  leaving a second autostart/single-instance identity behind.
-- **Connector**: Emi's client moved to
-  `custom.muse-device-agent`, but the registered credential provider
-  id stays `custom.muse-agent` until boss re-registers it; the old
-  connector path remains as a compatibility shim. Hostname/tunnel are
+  edits/oauth are copied (never moved/deleted) from the newest
+  legacy dir that has one: `muse-device-agent-data` (v0.2–v0.4) →
+  `muse-agent-data` (v0.1.5) → `muse-agent` (pre-v0.1.5).
+  `AGENT_HANDS_DATA_DIR` overrides; `MUSE_DEVICE_AGENT_DATA_DIR` and
+  `MUSE_AGENT_DATA_DIR` are still honored.
+- **Secrets**: Credential Manager service `agent-hands`; load falls
+  back to `muse-device-agent`, then `muse-agent`, and re-saves under
+  the new name. Deleting a token removes all three so it cannot
+  resurrect through the fallback.
+- **Keys**: API key and file key values are unchanged; new file keys
+  get the `ah_` prefix and verification does not depend on prefix,
+  so existing `/file` links keep working until rotated.
+- **Workspace / device name**: existing workspace folders and the
+  configured device name are kept; fresh installs default to
+  `~/agent-hands-workspace` and `agent-hands-1`.
+- **Tauri identifier** stays `com.muse.agent` so the renamed build
+  upgrades the installed app in place (no second autostart /
+  single-instance identity).
+- **Tool names**: old names dispatch as hidden aliases for one
+  release (see Tools).
+- **Connector**: Emi's connector/credential ids are updated in a
+  separate step after boss reviews this release; hostname/tunnel are
   unchanged, so the tunnel keeps working across the rename.
 
-Suggested transition order (boss decides each step): merge PR ->
-rename GitHub repo -> tag/release v0.2.0 -> install over the running
-local-vm app and verify settings/tunnel -> optionally re-register the
-connector under the new provider id. Do not uninstall the old app
-first; install over it so migration sources stay intact.
+Suggested transition order (boss decides each step): review PR +
+screenshots → merge → rename GitHub repo → tag/release v0.5.0 →
+install over the running app and verify settings/tunnel/Gemini →
+update connector. Do not uninstall the old app first; install over
+it so migration sources stay intact.
 
 ## Release process (CD)
 
@@ -376,7 +486,7 @@ tauri-apps/tauri-action publishing a non-draft GitHub Release with the
 version in `src-tauri/tauri.conf.json`.
 
 To release: bump the version in `src-tauri/tauri.conf.json`,
-`crates/muse-device-agent-core/Cargo.toml`, `src-tauri/Cargo.toml` and
+`crates/agent-hands-core/Cargo.toml`, `src-tauri/Cargo.toml` and
 `package.json` (keep them in sync), commit, then tag and push:
 
 ```bash
@@ -388,9 +498,9 @@ CD does the rest; the installer appears on the repo's Releases page.
 ## Real vs stubbed / untested (honest list)
 
 Real and tested on Emi's Linux VM (see test results in the build report):
-MCP server + auth + rate limiting, all 22 tools, allowed-roots guard,
+MCP server + API-key/OAuth auth + rate limiting, all 28 tools, allowed-roots guard,
 dangerous classifier, permission modes, approval queue with timeout-deny,
-background jobs with JSONL persistence/idempotency/interrupted marking,
+background tasks with JSONL persistence/idempotency/stdin/interrupted marking,
 history with redaction, pause switch, tunnel supervisor logic, cloudflared
 auto-download (pinned + SHA-256 + sidecar trust + real official download),
 UI (mock-state screenshots), Tauri shell compile (Linux).
@@ -441,7 +551,7 @@ Not yet verified / not done:
   opening PowerShell; if it fails, the registry PATH fallback stays
   active and Diagnostics shows which source is in use.
 - **Installer/settings (v0.1.5, renamed v0.2):** data dir is
-  `%LOCALAPPDATA%\muse-device-agent-data`, clear of the NSIS
+  `%LOCALAPPDATA%\agent-hands-data`, clear of the NSIS
   currentUser install dir, so uninstall/upgrade cannot wipe settings.
   First start migrates from the legacy dirs (see "Rename migration").
   The v0.2 rename migration and chunked upload are tested on Linux;
@@ -452,5 +562,14 @@ Not yet verified / not done:
   reinstall option, not uninstall-first.
 - Public-hostname test-connection uses ureq/rustls; untested against a real
   tunnel.
+- **Gemini web OAuth is implemented and integration-tested over
+  localhost HTTP** (DCR, authorize, PKCE token, refresh rotation/
+  reuse, revoke, tools/list via OAuth), but the real Gemini DCR flow
+  through the Cloudflare Tunnel, whether boss's Gemini account can
+  add custom connectors, and the production hostname binding are
+  **not yet verified** — that is the first live test after install.
+- NSIS in-place upgrade, Windows Credential Manager migration,
+  autostart/tray/single-instance after the v0.5 rename: not yet run
+  on Windows.
 - Approval popup is in-app (Dashboard/Permissions tabs + pending list), not a
   Windows toast notification (v0.2 item per spec).

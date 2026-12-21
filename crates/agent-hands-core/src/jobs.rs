@@ -25,6 +25,9 @@ pub struct JobRecord {
     pub idempotency_key: String,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// Extra status detail (e.g. hard-deadline timeout).
+    #[serde(default)]
+    pub detail: String,
 }
 
 pub struct JobManager {
@@ -32,6 +35,10 @@ pub struct JobManager {
     records: Mutex<HashMap<String, JobRecord>>,
     order: Mutex<Vec<String>>,
     children: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Child>>>>,
+    /// Child stdin handles, kept apart from `children`: the waiter
+    /// holds the Child lock while wait()ing, so send_input through
+    /// the Child would deadlock.
+    stdins: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>>>,
 }
 
 pub fn shell_command(command: &str) -> Command {
@@ -97,6 +104,7 @@ impl JobManager {
             records: Mutex::new(records),
             order: Mutex::new(order),
             children: Mutex::new(HashMap::new()),
+            stdins: Mutex::new(HashMap::new()),
         });
         // Persist interrupted markings.
         let interrupted: Vec<JobRecord> = mgr
@@ -182,7 +190,7 @@ impl JobManager {
     pub fn output(&self, id: &str, offset: u64) -> Result<serde_json::Value, String> {
         let rec = self
             .get(id)
-            .ok_or_else(|| format!("Unknown job_id: {id}"))?;
+            .ok_or_else(|| format!("Unknown task_id: {id}"))?;
         let content = std::fs::read(self.log_path(id)).unwrap_or_default();
         let total = content.len() as u64;
         let start = (offset.min(total)) as usize;
@@ -190,6 +198,7 @@ impl JobManager {
         let (text, truncated) =
             crate::util::truncate_output(String::from_utf8_lossy(slice).into_owned(), 64 * 1024);
         Ok(serde_json::json!({
+            "task_id": rec.id,
             "job_id": rec.id,
             "status": rec.status,
             "exit_code": rec.exit_code,
@@ -207,6 +216,20 @@ impl JobManager {
         cwd: &std::path::Path,
         idempotency_key: &str,
     ) -> Result<JobRecord, String> {
+        self.spawn_with_deadline(command, cwd, idempotency_key, None)
+            .await
+    }
+
+    /// Spawn with an optional hard deadline: past it the process
+    /// tree is killed and the task ends failed/timeout, even if the
+    /// caller already promoted it to a background task.
+    pub async fn spawn_with_deadline(
+        self: &Arc<Self>,
+        command: &str,
+        cwd: &std::path::Path,
+        idempotency_key: &str,
+        deadline_secs: Option<u64>,
+    ) -> Result<JobRecord, String> {
         if !idempotency_key.is_empty() {
             let existing = self
                 .records
@@ -223,7 +246,7 @@ impl JobManager {
         let id = uuid::Uuid::new_v4().to_string();
         let mut cmd = shell_command(command);
         cmd.current_dir(cwd)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
@@ -244,6 +267,7 @@ impl JobManager {
             finished_at: None,
             idempotency_key: idempotency_key.to_string(),
             pid,
+            detail: String::new(),
         };
         self.append_record(&rec);
         self.records.lock().unwrap().insert(id.clone(), rec.clone());
@@ -255,6 +279,12 @@ impl JobManager {
         }
         let _ = std::fs::write(&log_path, "");
 
+        if let Some(stdin) = child.stdin.take() {
+            self.stdins
+                .lock()
+                .unwrap()
+                .insert(id.clone(), Arc::new(tokio::sync::Mutex::new(Some(stdin))));
+        }
         if let Some(stdout) = child.stdout.take() {
             spawn_log_pump(stdout, log_path.clone());
         }
@@ -275,6 +305,7 @@ impl JobManager {
                 guard.wait().await
             };
             mgr.children.lock().unwrap().remove(&id);
+            mgr.stdins.lock().unwrap().remove(&id);
             let mut records = mgr.records.lock().unwrap();
             if let Some(rec) = records.get_mut(&id) {
                 if rec.status == "running" {
@@ -299,14 +330,66 @@ impl JobManager {
             }
         });
 
+        if let Some(deadline) = deadline_secs {
+            self.arm_deadline(rec.id.clone(), deadline);
+        }
         Ok(rec)
+    }
+
+    /// Write to a running task's stdin (interactive commands).
+    /// `close_stdin` drops the handle after writing (EOF).
+    pub async fn send_input(
+        &self,
+        id: &str,
+        input: &str,
+        close_stdin: bool,
+    ) -> Result<serde_json::Value, String> {
+        if input.len() > 64 * 1024 {
+            return Err("send_input exceeds 64 KB cap".into());
+        }
+        let rec = self
+            .get(id)
+            .ok_or_else(|| format!("Unknown task_id: {id}"))?;
+        if rec.status != "running" {
+            return Err(format!("Task {id} is not running (status: {})", rec.status));
+        }
+        let stdin = self
+            .stdins
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Task {id} has no stdin (already closed?)"))?;
+        use tokio::io::AsyncWriteExt;
+        let mut guard = stdin.lock().await;
+        let Some(handle) = guard.as_mut() else {
+            return Err(format!("Task {id} stdin is already closed"));
+        };
+        handle
+            .write_all(input.as_bytes())
+            .await
+            .map_err(|e| format!("send_input failed: {e}"))?;
+        handle
+            .flush()
+            .await
+            .map_err(|e| format!("send_input flush failed: {e}"))?;
+        if close_stdin {
+            *guard = None;
+        }
+        Ok(serde_json::json!({
+            "task_id": id,
+            "job_id": id,
+            "status": "running",
+            "bytes_written": input.len(),
+            "stdin_closed": close_stdin,
+        }))
     }
 
     pub fn kill(&self, id: &str) -> Result<JobRecord, String> {
         let mut records = self.records.lock().unwrap();
         let rec = records
             .get_mut(id)
-            .ok_or_else(|| format!("Unknown job_id: {id}"))?;
+            .ok_or_else(|| format!("Unknown task_id: {id}"))?;
         if rec.status != "running" {
             return Ok(rec.clone());
         }
@@ -317,8 +400,38 @@ impl JobManager {
         rec.finished_at = Some(crate::util::now_unix());
         let snapshot = rec.clone();
         drop(records);
+        self.stdins.lock().unwrap().remove(id);
         self.append_record(&snapshot);
         Ok(snapshot)
+    }
+
+    /// Hard-deadline enforcement for promoted run_command tasks.
+    fn arm_deadline(self: &Arc<Self>, id: String, deadline_secs: u64) {
+        let mgr = self.clone();
+        crate::util::spawn_detached(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(deadline_secs)).await;
+            let snapshot = {
+                let mut records = mgr.records.lock().unwrap();
+                match records.get_mut(&id) {
+                    Some(rec) if rec.status == "running" => {
+                        if let Some(pid) = rec.pid {
+                            kill_process_tree(pid);
+                        }
+                        rec.status = "failed".into();
+                        rec.detail = format!(
+                            "timeout: hard deadline {deadline_secs}s exceeded, process tree killed"
+                        );
+                        rec.finished_at = Some(crate::util::now_unix());
+                        Some(rec.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(snapshot) = snapshot {
+                mgr.stdins.lock().unwrap().remove(&id);
+                mgr.append_record(&snapshot);
+            }
+        });
     }
 }
 
@@ -412,6 +525,7 @@ mod tests {
                 finished_at: Some(i),
                 idempotency_key: String::new(),
                 pid: None,
+                detail: String::new(),
             };
             lines += &(serde_json::to_string(&rec).unwrap() + "\n");
         }
@@ -444,6 +558,7 @@ mod tests {
             finished_at: None,
             idempotency_key: String::new(),
             pid: None,
+            detail: String::new(),
         };
         std::fs::write(
             dir.path().join("jobs.jsonl"),

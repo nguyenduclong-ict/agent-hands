@@ -1,14 +1,14 @@
 {
   "description": "Vanilla frontend in dist/ \u2014 no build step. Scripts are conveniences only.",
-  "name": "muse-device-agent",
+  "name": "agent-hands",
   "private": true,
   "scripts": {
-    "check-app": "cargo check -p muse-device-agent",
-    "check-core": "cargo check -p muse-device-agent-core",
-    "test-core": "cargo test -p muse-device-agent-core",
+    "check-app": "cargo check -p agent-hands",
+    "check-core": "cargo check -p agent-hands-core",
+    "test-core": "cargo test -p agent-hands-core",
     "tauri": "tauri"
   },
-  "version": "0.4.2",
+  "version": "0.5.0",
   "devDependencies": {
     "@tauri-apps/cli": "^2"
   }

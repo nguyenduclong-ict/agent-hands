@@ -1,4 +1,4 @@
-# muse-device-agent — Đặc tả v0.1 (bản đề xuất, chờ boss duyệt)
+# agent-hands — Đặc tả gốc v0.1 (lịch sử; trạng thái hiện tại ở phụ lục cuối file + README)
 
 Ngày: 2026-12-19
 Thư mục đích trên máy boss / máy ảo: `C:\Users\ADMIN\Desktop\Code\muse-agent` (đổi tên thư mục khi boss chốt)
@@ -6,7 +6,7 @@ Ngôn ngữ: Rust. UI: Tauri 2 (tái dùng kinh nghiệm muse-coding-agent). Ser
 
 ## 1. Mục đích
 
-`muse-device-agent` là agent chạy thường trú trong máy ảo GPU (hoặc máy riêng) của Emi.
+`muse-agent` (nay là agent-hands) là agent chạy thường trú trong máy ảo GPU (hoặc máy riêng) của Emi.
 Emi gọi nó qua MCP/HTTPS để làm các thao tác hệ thống hiện tại bị giới hạn:
 chạy lệnh, render, encode, job nền, đọc/ghi file project, quản lý Chrome profile kênh.
 
@@ -15,7 +15,7 @@ Chỉ là một MCP server có UI quản trị nhỏ, chạy nền, tự khởi 
 
 ## 2. Yêu cầu của boss (đã chốt)
 
-1. Tên app: `muse-device-agent`, viết bằng Rust, đặt trong `C:\Users\ADMIN\Desktop\Code\muse-device-agent`.
+1. Tên app: `agent-hands`, viết bằng Rust, đặt trong `C:\Users\ADMIN\Desktop\Code\agent-hands`.
 2. UI để dán Cloudflare Tunnel token.
 3. Cho phép đổi port local, để map đúng với Cloudflare Tunnel khi một tunnel dùng cho nhiều agent.
 4. Hiển thị API key, cho phép generate lại.
@@ -153,7 +153,7 @@ và được ghi vào lịch sử thao tác.
 - Code phát triển trên máy của Emi (`~/workspace/muse-agent`), kiểm tra bằng
   `cargo check` / `cargo test` và chụp màn hình UI để boss duyệt theo đúng
   quy ước hiện tại, rồi mới đồng bộ source sang
-  `C:\Users\ADMIN\Desktop\Code\muse-device-agent` trên máy boss/máy ảo.
+  `C:\Users\ADMIN\Desktop\Code\agent-hands` trên máy boss/máy ảo.
 - Đóng gói installer NSIS một file .exe; boss cài và chạy lần đầu,
   dán token, đặt port/hostname, bật autostart.
 - Emi đăng ký endpoint + API key thành custom connector phía Emi,
@@ -185,3 +185,42 @@ phải giữ nguyên settings/API key/token/history của bản đang chạy;
 chi tiết và thứ tự chuyển đổi ở README mục "Rename migration".
 Repo GitHub, tag/release và cài đè local-vm là các bước riêng chờ
 boss duyệt.
+
+## Phụ lục 2026-12-21 — agent-hands v0.5 (Gemini web + 28 tools + Code Mode)
+
+Đại ca duyệt plan `PLAN-agent-hands-gemini-web.md` 09:46 và ra lệnh
+09:50 cùng ngày: làm full 4 phase, gộp một đợt release. Nội dung
+đặc tả gốc ở trên giữ làm lịch sử; các điểm sau thay thế/cập nhật:
+
+- **Định vị**: local MCP hands for AI agents (Gemini web, Muse,
+  Emi…), đổi tên muse-device-agent → agent-hands, version 0.5.0,
+  identifier Tauri giữ `com.muse.agent` để nâng cấp tại chỗ.
+- **Auth hai đường**: Bearer API key (client MCP thường) + OAuth 2.1
+  cho Gemini web (discovery, DCR RFC 7591 chỉ redirect Google,
+  authorize bằng owner password riêng chỉ lưu hash, PKCE S256,
+  access 1h + refresh rotation/reuse thu hồi family, revoke trong
+  UI). Principal `api-key`/`oauth:<client_id>` vào history.
+- **28 tool canonical** (danh sách đầy đủ trong README): thêm
+  `workspace_context`, `list_skills`, `code_outline`,
+  `session_memory`, `manage_plan`, `execute`, `poll_execution`,
+  `cancel_execution`; đổi `run_background`→`run_task`,
+  `file_link`→`get_file_link`, gộp job tools vào `manage_task`
+  (list/status/output/send_input/kill, stdin tương tác). 5 tên cũ
+  là alias ẩn một release. Mọi tool có annotations.
+- **run_command promote**: `wait_ms_before_async`/`is_daemon` spawn
+  qua task manager, quá wait thì trả task handle, `timeout_secs`
+  là deadline cứng.
+- **execute Code Mode**: engine Rhai (dependency mới `rhai` 1.27,
+  pure Rust, không import/fs/network/clock ngoài `tools.*`),
+  gather ≤8 song song, trần 64 tool call/120s/6 execution,
+  `mem.*` chung session_memory, tool trong script qua cùng
+  guard/classifier/approval như call thường.
+- **Project mặc định** cho client không gửi cwd (Gemini); resolve
+  cwd: arguments → params → default → hành vi cũ.
+- **Migration**: data dir `agent-hands-data` copy từ
+  muse-device-agent-data → muse-agent-data → muse-agent (gồm
+  oauth.json, không xóa bản cũ); credential service agent-hands
+  fallback hai tên cũ; file key mới prefix `ah_`, key/link cũ sống.
+- Chưa kiểm chứng: Gemini DCR thật qua tunnel, tài khoản Gemini
+  của Đại ca có custom connector hay không, NSIS upgrade +
+  Credential Manager + autostart trên Windows, cài GPU-VM-1.

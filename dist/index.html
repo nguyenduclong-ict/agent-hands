@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>muse-device-agent</title>
+<title>agent-hands</title>
 <style>
   /* Plain Windows-utility style (boss 2026-12-19: simple, no AI slop).
      Light neutral, hairline rules, small radius, one accent, no
@@ -139,9 +139,9 @@
 </head>
 <body>
 <header>
-  <div class="logo">M</div>
+  <div class="logo">A</div>
   <div>
-    <h1>muse-device-agent <span class="muted" id="hdr-version"></span></h1>
+    <h1>agent-hands <span class="muted" id="hdr-version"></span></h1>
     <div class="sub" id="hdr-device">MCP server cho máy này</div>
   </div>
   <div class="spacer"></div>
@@ -156,7 +156,7 @@
   <button data-tab="connection">Kết nối</button>
   <button data-tab="mcp">MCP</button>
   <button data-tab="history">Lịch sử thao tác</button>
-  <button data-tab="jobs">Jobs</button>
+  <button data-tab="jobs">Tasks</button>
   <button data-tab="settings">Cài đặt</button>
   <button data-tab="diagnostics">Chẩn đoán</button>
 </nav>
@@ -175,6 +175,7 @@
     </div>
     <div id="d-cloudflared"></div>
     <div id="d-approvals"></div>
+    <div id="d-plans"></div>
     <h3>Điều khiển</h3>
     <div class="row">
       <button class="btn danger" id="btn-pause">Pause MCP</button>
@@ -190,7 +191,7 @@
     <h2>Cài đặt kết nối</h2>
     <div class="notice info"><b>Chỉ một máy gateway chạy cloudflared với token. Các máy còn lại chọn “Behind shared tunnel”. <b>Không dùng cùng một token trên nhiều máy</b> — Cloudflare sẽ chia request ngẫu nhiên vào sai máy.</div>
     <label>Tên device</label>
-    <input type="text" id="c-name" placeholder="muse-device-1">
+    <input type="text" id="c-name" placeholder="agent-hands-1">
     <div class="row">
       <div class="grow"><label>Port</label><input type="number" id="c-port" min="1024" max="65535"></div>
       <div class="grow"><label>Hostname</label><input type="text" id="c-hostname" placeholder="device1.example.com"></div>
@@ -246,6 +247,20 @@
     </div>
     <div class="muted small">Dùng để tạo link xem file trong chat. Xoay key làm link cũ mất hiệu lực ngay.</div>
 
+    <h3>Gemini web / ChatGPT (OAuth)</h3>
+    <div class="notice info"><b>Gemini:</b> thêm custom connector, dán MCP URL dưới đây, <b>để trống Client ID / Client Secret</b> — Gemini tự đăng ký (DCR). <b>ChatGPT:</b> vào chatgpt.com/plugins → Add custom MCP server, dán cùng MCP URL, chọn OAuth và để trống client credentials. Trang cho phép sẽ hỏi <b>owner password</b> ở dưới (không phải mật khẩu Google/OpenAI). Mỗi hostname chỉ gắn một connector Gemini; thêm connector thứ hai trên cùng hostname có thể gây lỗi 401.</div>
+    <label>MCP URL cho Gemini / ChatGPT</label>
+    <div class="row">
+      <input type="text" id="g-mcp-url" class="grow mono" readonly>
+      <button class="btn secondary" data-action="copy-gemini-url">Copy</button>
+    </div>
+    <label>Owner password</label>
+    <div id="g-owner"></div>
+    <label>Project mặc định (client không gửi cwd, ví dụ Gemini/ChatGPT, sẽ làm việc ở đây)</label>
+    <select id="g-default-project"></select>
+    <h3>OAuth client đã kết nối</h3>
+    <div id="g-clients"></div>
+
     <h3>Khởi động</h3>
     <label class="switch"><input type="checkbox" id="c-autostart"> Chạy khi đăng nhập Windows</label>
     <div class="muted small">Đóng cửa sổ chỉ thu xuống khay hệ thống. Thoát hẳn: menu khay → Quit.</div>
@@ -266,7 +281,7 @@
       <span class="muted small">Key trên màn hình đã che. Nút copy lấy key thật.</span>
     </div>
     <h3>Tools</h3>
-    <div class="muted mono" id="m-tools">system_status · run_command · run_background · get_job_output · list_jobs · kill_job · read_file · edit_file · undo_edit · write_file · list_dir · glob · grep · upload_begin/chunk/status/complete/abort · batch_call · file_link</div>
+    <div class="muted mono" id="m-tools">system_status · list_projects · get_project_context · workspace_context · list_skills · code_outline · run_command · run_task · manage_task · read_file · edit_file · undo_edit · write_file · list_dir · glob · grep · upload_begin/chunk/status/complete/abort · batch_call · get_file_link · session_memory · manage_plan · execute · poll_execution · cancel_execution</div>
   </section>
 
   <!-- History -->
@@ -316,7 +331,7 @@
 
   <!-- Jobs -->
   <section class="tab" id="tab-jobs">
-    <h2>Jobs<span class="jobs-running-count" id="j-running-count"></span></h2>
+    <h2>Tasks<span class="jobs-running-count" id="j-running-count"></span></h2>
     <div class="jobs-layout">
       <div class="hist-main">
         <div class="hist-list jobs-list">
@@ -411,23 +426,29 @@ let revealedKey = null;
 let revealedFileKey = null;
 
 const mockState = {
-  version:"0.4.2", device_name:"muse-device-1", port:8765, hostname:"device1.example.com",
+  version:"0.5.0", device_name:"agent-hands-1", port:8765, hostname:"device1.example.com",
   tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
-  allowed_roots:["C:\\Users\\ADMIN\\muse-device-agent-workspace","C:\\Users\\Administrator\\Desktop\\Code"],
+  allowed_roots:["C:\\Users\\ADMIN\\agent-hands-workspace","C:\\Users\\Administrator\\Desktop\\Code"],
   projects:[
     {id:"video-tools",name:"video-tools",path:"C:\\Users\\Administrator\\Desktop\\Code\\video-tools",registered:true,trusted:true,exists:true,git_branch:"master",has_agents_md:false,has_mcp_config:true,mcp_servers:["playwright"],added_at:"2026-12-20 04:00:00 UTC",last_opened_at:null},
-    {id:"muse-device-agent",name:"muse-device-agent",path:"C:\\Users\\Administrator\\Desktop\\Code\\muse-device-agent",registered:true,trusted:false,exists:true,git_branch:"feat/projects-settings-ui",has_agents_md:true,has_mcp_config:false,mcp_servers:[],added_at:"2026-12-20 04:05:00 UTC",last_opened_at:null},
+    {id:"agent-hands",name:"agent-hands",path:"C:\\Users\\Administrator\\Desktop\\Code\\agent-hands",registered:true,trusted:false,exists:true,git_branch:"feat/projects-settings-ui",has_agents_md:true,has_mcp_config:false,mcp_servers:[],added_at:"2026-12-20 04:05:00 UTC",last_opened_at:null},
     {id:"cartoonkit-lite",name:"cartoonkit-lite",path:"C:\\Users\\Administrator\\Desktop\\Code\\cartoonkit-lite",registered:false,trusted:false,exists:true,git_branch:"main",has_agents_md:false,has_mcp_config:false,mcp_servers:[],added_at:"",last_opened_at:null}
   ],
   global_mcp_servers:[{name:"playwright",transport:"stdio"}],
+  default_project_id:"video-tools",
+  oauth:{mcp_url:"https://device1.example.com/mcp",owner_password_once:"ah-owner-MOCK-MOCK-MOCK",owner_password_set:true,
+    clients:[{client_id:"gemini-mock-1",name:"Gemini (MOCK)",approved_at:1797700000,last_used_at:1797700800,redirect_uris:["https://oauth-redirect.googleusercontent.com/r/mock"]}]},
+  plans:[{principal:"oauth:gemini-mock-1",plan:{goal:"Render tập mới (MOCK)",steps:[
+    {title:"Đọc storyboard",status:"done",note:""},{title:"Render chunk 8/14",status:"in_progress",note:"GPU bận"},
+    {title:"QA khung hình",status:"pending",note:""}],findings:["Flicker 0 spike ở chunk 1-7"]}}],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", file_key_masked:"••••••••f9e8", history_total:5, paused:false,
   server_status:"listening on 127.0.0.1:8765",
   tunnel:{state:"running",detail:"cloudflared running",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
   uptime_secs:3725, last_call_time:"2026-12-19 12:41:03 UTC", running_jobs:1,
   history:[
-    {id:"1",time:"2026-12-19 12:41:03 UTC",tool:"run_background",args:{command:"npm run render:full",cwd:"D:\\projects\\seventh-chair"},duration_ms:42,status:"ok",detail:"",output:"{\n  \"job_id\": \"job-1\",\n  \"status\": \"running\",\n  \"pid\": 4212\n}"},
+    {id:"1",time:"2026-12-19 12:41:03 UTC",tool:"run_task",args:{command:"npm run render:full",cwd:"D:\\projects\\seventh-chair"},duration_ms:42,status:"ok",detail:"",output:"{\n  \"job_id\": \"job-1\",\n  \"status\": \"running\",\n  \"pid\": 4212\n}"},
     {id:"2",time:"2026-12-19 12:40:31 UTC",tool:"system_status",args:{},duration_ms:118,status:"ok",detail:""},
-    {id:"3",time:"2026-12-19 12:39:55 UTC",tool:"file_link",args:{path:"render/clip.mp4"},duration_ms:9,status:"ok",detail:"",output:"{\n  \"url\": \"https://device1.example.com/file?path=render/clip.mp4&key=•••\",\n  \"name\": \"clip.mp4\",\n  \"bytes\": 52428800,\n  \"mime\": \"video/mp4\"\n}"},
+    {id:"3",time:"2026-12-19 12:39:55 UTC",tool:"get_file_link",args:{path:"render/clip.mp4"},duration_ms:9,status:"ok",detail:"",output:"{\n  \"url\": \"https://device1.example.com/file?path=render/clip.mp4&key=•••\",\n  \"name\": \"clip.mp4\",\n  \"bytes\": 52428800,\n  \"mime\": \"video/mp4\"\n}"},
     {id:"3b",time:"2026-12-19 12:39:20 UTC",tool:"batch_call",args:{mode:"parallel",calls:[{tool:"write_file",arguments:{path:"a.txt"}},{tool:"write_file",arguments:{path:"b.txt"}}]},duration_ms:31,status:"ok",detail:"",output:"{\n  \"mode\": \"parallel\", \"ok\": 2, \"failed\": 0\n}"},
     {id:"3c",time:"2026-12-19 12:38:40 UTC",tool:"run_command",args:{command:"ffmpeg -i in.mp4 out.mp4"},duration_ms:8420,status:"ok",detail:"",output:"{\n  \"exit_code\": 0,\n  \"success\": true,\n  \"stdout\": \"\",\n  \"stderr\": \"frame=  720 fps= 48 time=00:00:30.00 speed=2x\"\n}"},
     {id:"4",time:"2026-12-19 12:38:10 UTC",tool:"run_command",args:{command:"del /s /q build\\*.tmp"},duration_ms:120000,status:"approval_timeout",detail:"Approval timed out after 120s and was denied (delete/destructive command)",output:"Approval timed out after 120s and was denied (delete/destructive command)"},
@@ -441,17 +462,17 @@ const mockState = {
   approvals:[
     {id:"ap-1",tool:"run_command",summary:"winget install Gyan.FFmpeg",reason:"software installation (matched 'winget install')",requested_time:"2026-12-19 12:41:20 UTC",timeout_secs:120}
   ],
-  cloudflared:{state:"ready",detail:"cloudflared sẵn sàng tại C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",pinned_version:"2026.12.2",version:"cloudflared version 2026.12.2 (built 2026-12-16-…)",path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",downloaded_bytes:56006800,total_bytes:56006800,percent:100},
-  diagnostics:{os:"windows",arch:"x86_64",cpu_cores:12,ram_total_mb:32768,ram_available_mb:18944,disk_free_mb:412000,gpu:"NVIDIA GeForce RTX 4060, 8188 MiB, 2310 MiB",cloudflared_path:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data\\bin\\cloudflared.exe",cloudflared_version:"cloudflared version 2026.12.2",ffmpeg_present:true,node_present:true,node_path:"C:\\Users\\ADMIN\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe",ffmpeg_path:"C:\\Users\\ADMIN\\scoop\\shims\\ffmpeg.exe",env_source:"PowerShell profile (pwsh)",env_harvested_at:"2026-12-19 12:40:05 UTC"},
-  tools:["system_status","list_projects","get_project_context","run_command","run_background","get_job_output","list_jobs","kill_job","read_file","edit_file","undo_edit","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","batch_call","file_link"],
+  cloudflared:{state:"ready",detail:"cloudflared sẵn sàng tại C:\\Users\\ADMIN\\AppData\\Local\\agent-hands-data\\bin\\cloudflared.exe",pinned_version:"2026.12.2",version:"cloudflared version 2026.12.2 (built 2026-12-16-…)",path:"C:\\Users\\ADMIN\\AppData\\Local\\agent-hands-data\\bin\\cloudflared.exe",downloaded_bytes:56006800,total_bytes:56006800,percent:100},
+  diagnostics:{os:"windows",arch:"x86_64",cpu_cores:12,ram_total_mb:32768,ram_available_mb:18944,disk_free_mb:412000,gpu:"NVIDIA GeForce RTX 4060, 8188 MiB, 2310 MiB",cloudflared_path:"C:\\Users\\ADMIN\\AppData\\Local\\agent-hands-data\\bin\\cloudflared.exe",cloudflared_version:"cloudflared version 2026.12.2",ffmpeg_present:true,node_present:true,node_path:"C:\\Users\\ADMIN\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe",ffmpeg_path:"C:\\Users\\ADMIN\\scoop\\shims\\ffmpeg.exe",env_source:"PowerShell profile (pwsh)",env_harvested_at:"2026-12-19 12:40:05 UTC"},
+  tools:["system_status","list_projects","get_project_context","workspace_context","list_skills","code_outline","run_command","run_task","manage_task","read_file","edit_file","undo_edit","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","batch_call","get_file_link","session_memory","manage_plan","execute","poll_execution","cancel_execution"],
   secret_backend:"Windows Credential Manager",
-  data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\muse-device-agent-data"
+  data_dir:"C:\\Users\\ADMIN\\AppData\\Local\\agent-hands-data"
 };
 
 mockState.history.forEach((h,i)=>{h.ts=1797700863-i*32;});
 // Extra mock rows so pagination is visible in screenshots.
 for(let i=0;i<130;i++){
-  const tools=["read_file","run_command","list_dir","file_link","grep"];
+  const tools=["read_file","run_command","list_dir","get_file_link","grep","execute","manage_task"];
   const t=tools[i%tools.length];
   mockState.history.push({id:"mx"+i,ts:1797700000-i*60,time:"2026-12-19 11:"+String(59-Math.floor(i/3)).padStart(2,"0")+":"+String(59-(i%60)).padStart(2,"0")+" UTC",
     tool:t,args:t==="run_command"?{command:"node qa.js --scene "+i}:{path:"render/scene-"+i+".mp4"},
@@ -501,7 +522,7 @@ async function call(cmd, args){
     if(cmd==="get_autostart") return true;
     if(cmd==="refresh_env"){mockState.diagnostics.env_source="PowerShell profile (pwsh)";mockState.diagnostics.env_harvested_at="2026-12-19 12:45:00 UTC";return "PowerShell profile (pwsh)";}
     if(cmd==="reveal_api_key") return "ma_mockkey_mockkey_mockkey_mockkey_0123456789abcdef";
-    if(cmd==="reveal_file_key") return "mf_mockfilekey_mockfilekey_0123456789abcdef";
+    if(cmd==="reveal_file_key") return "ah_mockfilekey_mockfilekey_0123456789abcdef";
     if(cmd==="regenerate_file_key"){mockState.file_key_masked="••••••••77aa";return mockState.file_key_masked;}
     if(cmd==="history_page"){
       const q=(args.query||"").toLowerCase();
@@ -522,7 +543,7 @@ async function call(cmd, args){
     }
     if(cmd==="history_detail") return mockState.history.find(h=>h.id===args.id)||null;
     if(cmd==="test_connection") return {ok:true,steps:[
-      {step:"Local server /health",ok:true,detail:'{"ok":true,"service":"muse-device-agent"}'},
+      {step:"Local server /health",ok:true,detail:'{"ok":true,"service":"agent-hands"}'},
       {step:"Local MCP tools/list (auth)",ok:true,detail:"tools/list OK"},
       {step:"Public https://device1.example.com/mcp tools/list",ok:true,detail:"Reachable through tunnel, auth OK"}]};
     if(cmd==="stop_tunnel"){mockState.tunnel_enabled=false;mockState.tunnel={state:"stopped",detail:"Tunnel đang tắt — bấm Start tunnel để bật lại.",restarts:0,log_tail:[]};return null;}
@@ -536,6 +557,10 @@ async function call(cmd, args){
       return null;}
     if(cmd==="remove_project"){mockState.projects=mockState.projects.filter(p=>p.id!==args.id);return null;}
     if(cmd==="set_project_trust"){const p=mockState.projects.find(p=>p.id===args.id);if(p)p.trusted=args.trusted;return null;}
+    if(cmd==="set_default_project"){mockState.default_project_id=args.id;return null;}
+    if(cmd==="rotate_owner_password"){mockState.oauth.owner_password_once="ah-owner-MOCK-NEW-MOCK";return mockState.oauth.owner_password_once;}
+    if(cmd==="dismiss_owner_password"){mockState.oauth.owner_password_once=null;return null;}
+    if(cmd==="revoke_oauth_client"){mockState.oauth.clients=mockState.oauth.clients.filter(c=>c.client_id!==args.clientId);return null;}
     if(cmd==="get_job_output") return {job_id:args.id,status:"running",output:"[render] chunk 7/14 done\n[render] chunk 8/14 …",next_offset:1024};
     return null;
   }
@@ -653,6 +678,52 @@ function renderProjects(s){
     "Thư mục Emi được phép vào (tự suy ra từ project): "+(s.allowed_roots||[]).join("  ·  ");
 }
 
+function renderOAuth(s){
+  const oauth=s.oauth||{mcp_url:"",owner_password_once:null,clients:[]};
+  document.getElementById("g-mcp-url").value=oauth.mcp_url||"";
+  const owner=document.getElementById("g-owner");
+  if(oauth.owner_password_once){
+    owner.innerHTML='<div class="row"><input type="text" class="grow mono" readonly value="'+esc(oauth.owner_password_once)+'">'
+      +'<button class="btn secondary" data-action="copy-owner-password">Copy</button>'
+      +'<button class="btn secondary" data-action="dismiss-owner-password">Đã lưu, ẩn đi</button>'
+      +'<button class="btn danger" data-action="rotate-owner-password">Đổi</button></div>'
+      +'<div class="muted small">Mật khẩu chỉ hiện một lần. Lưu lại ngay; mất thì bấm Đổi để sinh mật khẩu mới (client/token đã cấp không bị thu hồi).</div>';
+  } else {
+    owner.innerHTML='<div class="row"><span class="muted">Đã đặt (chỉ lưu bản hash, không xem lại được). Mất mật khẩu thì bấm Đổi để sinh mới — client/token đã cấp không bị thu hồi.</span>'
+      +'<button class="btn danger" data-action="rotate-owner-password">Đổi</button></div>';
+  }
+  const sel=document.getElementById("g-default-project");
+  if(document.activeElement!==sel){
+    const registered=(s.projects||[]).filter(p=>p.registered);
+    sel.innerHTML='<option value="">(không đặt — dùng thư mục gốc đầu tiên)</option>'
+      +registered.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+' — '+esc(p.path)+'</option>').join("");
+    sel.value=s.default_project_id||"";
+  }
+  const clients=oauth.clients||[];
+  document.getElementById("g-clients").innerHTML=clients.length
+    ? clients.map(c=>'<div class="card" style="margin-bottom:10px"><div class="row"><b>'+esc(c.name||"OAuth client")+'</b>'
+      +'<span class="mono small muted">'+esc(c.client_id)+'</span><span class="spacer"></span>'
+      +'<button class="btn danger small" data-action="revoke-oauth" data-id="'+esc(c.client_id)+'">Thu hồi</button></div>'
+      +'<div class="muted small">Duyệt lúc '+(c.approved_at?esc(fmtLocal(c.approved_at)):"chưa duyệt")
+      +' · dùng gần nhất '+(c.last_used_at?esc(fmtLocal(c.last_used_at)):"—")+'</div></div>').join("")
+    : '<div class="muted">Chưa có OAuth client nào. Thêm connector trong Gemini/ChatGPT để bắt đầu.</div>';
+}
+function renderPlans(s){
+  const plans=s.plans||[];
+  document.getElementById("d-plans").innerHTML=plans.length
+    ? "<h3>Kế hoạch agent đang chạy (manage_plan)</h3>"+plans.map(entry=>{
+        const plan=entry.plan||{};
+        const mark={done:"✓",in_progress:"▶",pending:"○",skipped:"↷",failed:"✗"};
+        return '<div class="card" style="margin-bottom:10px"><div><b>'+esc(plan.goal||"(không tiêu đề)")+'</b> '
+          +'<span class="mono small muted">'+esc(entry.principal)+'</span></div>'
+          +(plan.steps||[]).map(st=>'<div>'+(mark[st.status]||"○")+" "+esc(st.title)
+            +(st.note?' <span class="muted small">— '+esc(st.note)+"</span>":"")+"</div>").join("")
+          +((plan.findings||[]).length?'<div class="muted small" style="margin-top:6px">Phát hiện: '
+            +plan.findings.map(esc).join(" · ")+"</div>":"")
+          +"</div>";
+      }).join("")
+    : "";
+}
 function render(){
   if(!state) return;
   const s=state;
@@ -684,6 +755,8 @@ function render(){
   document.getElementById("c-cloudflared").innerHTML=cfdHtml;
   document.getElementById("diag-cloudflared").innerHTML=cfdHtml;
   document.getElementById("d-approvals").innerHTML=approvalsHtml(s.approvals);
+  renderPlans(s);
+  renderOAuth(s);
   document.getElementById("btn-pause").textContent=s.paused?"Resume MCP":"Pause MCP";
   const tgl=document.getElementById("btn-tunnel-toggle");
   const tglHint=document.getElementById("tunnel-toggle-hint");
@@ -764,7 +837,7 @@ function render(){
 
 // History: backend pagination (light rows), detail lazy by id.
 let histPage=0, histTotal=0, histSelectedId=null, histDetail=null;
-const HIST_TOOLS=["system_status","run_command","run_background","get_job_output","list_jobs","kill_job","read_file","edit_file","undo_edit","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","file_link","file_get","batch_call","auth"];
+const HIST_TOOLS=["system_status","list_projects","get_project_context","workspace_context","list_skills","code_outline","run_command","run_task","manage_task","read_file","edit_file","undo_edit","write_file","list_dir","glob","grep","upload_begin","upload_chunk","upload_status","upload_complete","upload_abort","batch_call","get_file_link","session_memory","manage_plan","execute","poll_execution","cancel_execution","file_get","auth"];
 async function loadHistory(){
   const pageSize=parseInt(document.getElementById("h-pagesize").value,10)||50;
   let res;
@@ -813,6 +886,7 @@ async function showHistoryDetail(id){
       <div class="card"><div class="label">Bắt đầu</div><div class="value">${esc(fmtLocal(((h.ts*1000)-h.duration_ms)/1000))}</div></div>
       <div class="card"><div class="label">Kết thúc</div><div class="value">${esc(endTime)}</div></div>
       <div class="card"><div class="label">Thời lượng</div><div class="value">${h.duration_ms} ms</div></div>
+      <div class="card"><div class="label">Client</div><div class="value mono">${esc(h.principal||"api-key")}</div></div>
     </div>
     <h3>Tham số đầu vào (đã che secret)</h3>
     <pre class="mono">${esc(JSON.stringify(h.args,null,2))}</pre>
@@ -943,11 +1017,29 @@ document.addEventListener("click",e=>{
   else if(d.action==="kill-job") killJob(d.id);
   else if(d.action==="project-remove") removeProject(d.id);
   else if(d.action==="project-register") addProject(d.path,"");
+  else if(d.action==="copy-gemini-url") copyText(document.getElementById("g-mcp-url").value,"MCP URL");
+  else if(d.action==="copy-owner-password") copyText((state.oauth||{}).owner_password_once||"","owner password");
+  else if(d.action==="dismiss-owner-password") call("dismiss_owner_password").then(()=>refresh());
+  else if(d.action==="rotate-owner-password"){
+    if(confirm("Đổi owner password? Mật khẩu mới hiện một lần. Client/token OAuth đã cấp không bị thu hồi."))
+      call("rotate_owner_password").then(()=>{toast("Đã sinh owner password mới — lưu lại ngay");refresh();})
+      .catch(err=>toast("Lỗi: "+err));
+  }
+  else if(d.action==="revoke-oauth"){
+    if(confirm("Thu hồi OAuth client này? Token của nó mất hiệu lực ngay."))
+      call("revoke_oauth_client",{clientId:d.id}).then(()=>{toast("Đã thu hồi client");refresh();})
+      .catch(err=>toast("Lỗi: "+err));
+  }
 });
 
 document.addEventListener("change",e=>{
   const el=e.target.closest('[data-action="project-trust"]');
   if(el) setProjectTrust(el.dataset.id, el.checked);
+  if(e.target.id==="g-default-project"){
+    call("set_default_project",{id:e.target.value||null})
+      .then(()=>{toast(e.target.value?"Đã đặt project mặc định":"Đã bỏ project mặc định");refresh();})
+      .catch(err=>{toast("Lỗi: "+err);refresh();});
+  }
 });
 async function addProject(path,name){
   try{await call("add_project",{path,name:name||null});toast("Đã thêm project");refresh();}

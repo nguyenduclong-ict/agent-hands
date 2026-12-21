@@ -42,6 +42,9 @@ pub struct DeviceAgent {
     pub jobs: Arc<JobManager>,
     pub uploads: crate::uploads::UploadManager,
     pub mcp: Arc<crate::mcp_client::McpManager>,
+    pub oauth: Arc<crate::oauth::OAuthStore>,
+    pub sessions: Arc<crate::session::SessionStore>,
+    pub executions: Arc<crate::execute::ExecutionManager>,
     pub tunnel: Arc<TunnelSupervisor>,
     pub cloudflared: Arc<CloudflaredManager>,
     approvals: Mutex<HashMap<String, ApprovalSlot>>,
@@ -50,6 +53,17 @@ pub struct DeviceAgent {
     server_status: Mutex<String>,
     server_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     diag_cache: Mutex<Option<(Instant, crate::diagnostics::Diagnostics)>>,
+}
+
+/// Deprecated pre-0.5 tool names, callable for one release but
+/// absent from tools/list. Returns (canonical, is_alias).
+pub fn canonical_tool_name(name: &str) -> (&str, bool) {
+    match name {
+        "run_background" => ("run_task", true),
+        "file_link" => ("get_file_link", true),
+        "list_jobs" | "get_job_output" | "kill_job" => ("manage_task", true),
+        other => (other, false),
+    }
 }
 
 impl DeviceAgent {
@@ -83,6 +97,9 @@ impl DeviceAgent {
             jobs: JobManager::load(&data_dir),
             uploads: crate::uploads::UploadManager::new(&data_dir),
             mcp: Arc::new(crate::mcp_client::McpManager::new()),
+            oauth: Arc::new(crate::oauth::OAuthStore::load(&data_dir)),
+            sessions: Arc::new(crate::session::SessionStore::new()),
+            executions: Arc::new(crate::execute::ExecutionManager::new()),
             tunnel: TunnelSupervisor::new(),
             cloudflared: CloudflaredManager::new(&data_dir),
             data_dir,
@@ -296,6 +313,9 @@ impl DeviceAgent {
             return Err(format!("Unknown project: {id}"));
         };
         let removed = cfg.projects.remove(pos);
+        if cfg.default_project_id.as_deref() == Some(id) {
+            cfg.default_project_id = None;
+        }
         // Drop the allowed root that only existed for this project,
         // keeping the default workspace and roots other projects use.
         let removed_canon = std::path::Path::new(&removed.path).canonicalize().ok();
@@ -340,6 +360,29 @@ impl DeviceAgent {
             None
         };
         self.persist_config(&cfg)
+    }
+
+    /// Set (or clear with None) the project cwd-less clients land
+    /// in — Gemini web sends no params.cwd.
+    pub fn set_default_project(&self, id: Option<&str>) -> Result<(), String> {
+        let mut cfg = self.config.write().unwrap();
+        if let Some(id) = id {
+            if !cfg.projects.iter().any(|p| p.id == id) {
+                return Err(format!("Unknown project: {id}"));
+            }
+        }
+        cfg.default_project_id = id.map(|s| s.to_string());
+        self.persist_config(&cfg)
+    }
+
+    pub fn rotate_owner_password(&self) -> String {
+        self.oauth.rotate_owner_password()
+    }
+    pub fn dismiss_owner_password(&self) {
+        self.oauth.dismiss_owner_password();
+    }
+    pub fn revoke_oauth_client(&self, client_id: &str) -> Result<(), String> {
+        self.oauth.revoke_client(client_id)
     }
 
     pub fn apply_tunnel(self: &Arc<Self>) {
@@ -539,8 +582,12 @@ impl DeviceAgent {
     }
 
     // ---- auth -----------------------------------------------------------
-    /// Returns Ok(()) on success; Err(status_code) on failure/lockout.
-    pub fn check_auth(&self, presented: Option<&str>) -> Result<(), u16> {
+    /// Authenticate a Bearer token: MCP API key first, then an OAuth
+    /// access token bound to `host`. Returns the principal
+    /// ("api-key" | "oauth:<client_id>") recorded in history. A valid
+    /// OAuth token never counts against the API-key brute-force
+    /// bucket; a token matching neither does.
+    pub fn authenticate(&self, presented: Option<&str>, host: Option<&str>) -> Result<String, u16> {
         if let Some(until) = *self.auth_locked_until.lock().unwrap() {
             if Instant::now() < until {
                 return Err(429);
@@ -548,31 +595,43 @@ impl DeviceAgent {
             *self.auth_locked_until.lock().unwrap() = None;
         }
         let expected = self.secrets.lock().unwrap().api_key.clone();
-        let ok = presented
+        let api_ok = presented
             .map(|p| crate::util::constant_time_eq(p.as_bytes(), expected.as_bytes()))
             .unwrap_or(false);
-        if ok {
+        if api_ok {
             self.auth_failures.lock().unwrap().clear();
-            Ok(())
-        } else {
-            let mut failures = self.auth_failures.lock().unwrap();
-            let now = Instant::now();
-            failures.retain(|t| now.duration_since(*t).as_secs() < 60);
-            failures.push(now);
-            if failures.len() >= 10 {
-                *self.auth_locked_until.lock().unwrap() =
-                    Some(now + std::time::Duration::from_secs(60));
-                failures.clear();
-            }
-            self.record_history(
-                "auth",
-                serde_json::json!({}),
-                0,
-                "auth_failure",
-                "Invalid or missing API key",
-            );
-            Err(401)
+            return Ok("api-key".to_string());
         }
+        if let (Some(token), Some(host)) = (presented, host) {
+            if let Some(client_id) = self.oauth.validate_access(token, host) {
+                return Ok(format!("oauth:{client_id}"));
+            }
+        }
+        let mut failures = self.auth_failures.lock().unwrap();
+        let now = Instant::now();
+        failures.retain(|t| now.duration_since(*t).as_secs() < 60);
+        failures.push(now);
+        if failures.len() >= 10 {
+            *self.auth_locked_until.lock().unwrap() =
+                Some(now + std::time::Duration::from_secs(60));
+            failures.clear();
+        }
+        drop(failures);
+        self.record_history_output_principal(
+            "auth",
+            serde_json::json!({}),
+            0,
+            "auth_failure",
+            "Invalid or missing API key / OAuth token",
+            "",
+            "unknown",
+        );
+        Err(401)
+    }
+
+    /// Back-compat wrapper (API key only).
+    pub fn check_auth(&self, presented: Option<&str>) -> Result<(), u16> {
+        self.authenticate(presented, None).map(|_| ())
     }
 
     pub fn record_history(
@@ -588,7 +647,7 @@ impl DeviceAgent {
 
     /// Record with stored output. Known secret values (MCP key,
     /// file key, tunnel token) are scrubbed wherever they appear —
-    /// e.g. a file_link result URL or a command echoing its env —
+    /// e.g. a get_file_link result URL or a command echoing its env —
     /// before History applies marker redaction + head/tail cap.
     pub fn record_history_output(
         &self,
@@ -598,6 +657,28 @@ impl DeviceAgent {
         status: &str,
         detail: &str,
         output: &str,
+    ) {
+        self.record_history_output_principal(
+            tool,
+            args,
+            duration_ms,
+            status,
+            detail,
+            output,
+            "api-key",
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_history_output_principal(
+        &self,
+        tool: &str,
+        args: serde_json::Value,
+        duration_ms: u64,
+        status: &str,
+        detail: &str,
+        output: &str,
+        principal: &str,
     ) {
         let scrub = |s: &str| -> String {
             let secrets = self.secrets.lock().unwrap();
@@ -623,6 +704,7 @@ impl DeviceAgent {
             status: status.to_string(),
             detail: scrub(detail),
             output: scrub(output),
+            principal: principal.to_string(),
         });
     }
 
@@ -672,7 +754,7 @@ impl DeviceAgent {
         );
         match tokio::time::timeout(std::time::Duration::from_secs(timeout), rx).await {
             Ok(Ok(true)) => Ok(()),
-            Ok(Ok(false)) => Err(format!("Denied by user in muse-device-agent UI ({reason})")),
+            Ok(Ok(false)) => Err(format!("Denied by user in agent-hands UI ({reason})")),
             _ => {
                 self.approvals.lock().unwrap().remove(&id);
                 Err(format!(
@@ -771,7 +853,7 @@ impl DeviceAgent {
         cwd: Option<&str>,
     ) -> Result<serde_json::Value, String> {
         let cfg = self.config();
-        let ctx = crate::projects::resolve_cwd(&cfg, cwd)?;
+        let ctx = crate::projects::resolve_cwd_or_default(&cfg, cwd)?;
         let base = ctx
             .clone()
             .unwrap_or_else(|| PathBuf::from(&cfg.allowed_roots[0]));
@@ -922,8 +1004,25 @@ impl DeviceAgent {
         args: &serde_json::Value,
         cwd: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        let ctx = crate::projects::resolve_cwd(&self.config(), cwd)?;
-        self.call_tool_inner(name, args, false, ctx).await
+        self.call_tool_with_cwd_principal(name, args, cwd, "api-key")
+            .await
+    }
+
+    pub async fn call_tool_with_cwd_principal(
+        self: &Arc<Self>,
+        name: &str,
+        args: &serde_json::Value,
+        cwd: Option<&str>,
+        principal: &str,
+    ) -> Result<serde_json::Value, String> {
+        // arguments.cwd beats params.cwd beats default project.
+        let arg_cwd = args.get("cwd").and_then(|v| v.as_str());
+        let ctx = match arg_cwd.filter(|c| !c.trim().is_empty()) {
+            Some(cwd) => crate::projects::resolve_cwd(&self.config(), Some(cwd))?,
+            None => crate::projects::resolve_cwd_or_default(&self.config(), cwd)?,
+        };
+        self.call_tool_inner(name, args, false, ctx, principal)
+            .await
     }
 
     /// Boxed so batch_call can spawn items (recursive async fn).
@@ -933,10 +1032,11 @@ impl DeviceAgent {
         args: &'a serde_json::Value,
         preapproved: bool,
         ctx_cwd: Option<PathBuf>,
+        principal: &'a str,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
     > {
-        Box::pin(self.call_tool_inner_impl(name, args, preapproved, ctx_cwd))
+        Box::pin(self.call_tool_inner_impl(name, args, preapproved, ctx_cwd, principal))
     }
 
     async fn call_tool_inner_impl(
@@ -945,11 +1045,29 @@ impl DeviceAgent {
         args: &serde_json::Value,
         preapproved: bool,
         ctx_cwd: Option<PathBuf>,
+        principal: &str,
     ) -> Result<serde_json::Value, String> {
+        // Deprecated aliases dispatch to the canonical tool; the
+        // three job aliases become manage_task actions.
+        let (canonical, _is_alias) = canonical_tool_name(name);
+        let alias_args;
+        let (name, args) = if canonical == "manage_task" && name != "manage_task" {
+            let mut merged = args.clone();
+            let action = match name {
+                "list_jobs" => "list",
+                "get_job_output" => "output",
+                _ => "kill",
+            };
+            if let Some(obj) = merged.as_object_mut() {
+                obj.insert("action".into(), serde_json::json!(action));
+            }
+            alias_args = merged;
+            (canonical, &alias_args)
+        } else {
+            (canonical, args)
+        };
         if self.paused.load(Ordering::SeqCst) {
-            return Err(
-                "muse-device-agent is PAUSED (kill switch). Resume it in the UI/tray.".into(),
-            );
+            return Err("agent-hands is PAUSED (kill switch). Resume it in the UI/tray.".into());
         }
         let cfg = self.config();
         let roots = &cfg.allowed_roots;
@@ -978,6 +1096,8 @@ impl DeviceAgent {
                     "paused": self.paused.load(Ordering::SeqCst),
                     "permission_mode": cfg.permission_mode.as_str(),
                     "running_jobs": self.jobs.running_count(),
+                    "running_tasks": self.jobs.running_count(),
+                    "default_project_id": cfg.default_project_id,
                     "allowed_roots": cfg.allowed_roots,
                 }))
             }
@@ -1037,7 +1157,7 @@ impl DeviceAgent {
                 if let Some(mime) = image_mime {
                     if bytes.len() > 8 * 1024 * 1024 {
                         return Err(format!(
-                            "Image too large to return inline ({} bytes, cap 8 MiB); use file_link",
+                            "Image too large to return inline ({} bytes, cap 8 MiB); use get_file_link",
                             bytes.len()
                         ));
                     }
@@ -1178,8 +1298,9 @@ impl DeviceAgent {
                 }))
             }
             "list_dir" => {
-                let path = crate::guard::resolve_in_roots(
+                let path = crate::guard::resolve_with_base(
                     roots,
+                    ctx_cwd.as_deref(),
                     args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
                 )?;
                 let mut entries = Vec::new();
@@ -1203,7 +1324,11 @@ impl DeviceAgent {
                 let pat = glob::Pattern::new(&pattern)
                     .map_err(|e| format!("Invalid glob pattern: {e}"))?;
                 let mut matches = Vec::new();
-                for root in roots {
+                let glob_roots: Vec<String> = match &ctx_cwd {
+                    Some(ctx) => vec![ctx.to_string_lossy().into_owned()],
+                    None => roots.clone(),
+                };
+                for root in &glob_roots {
                     let root_path =
                         crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), root)?;
                     for entry in walkdir::WalkDir::new(&root_path)
@@ -1294,7 +1419,7 @@ impl DeviceAgent {
                 std::fs::write(&path, &content).map_err(|e| e.to_string())?;
                 Ok(serde_json::json!({"path": path.to_string_lossy(), "bytes": content.len()}))
             }
-            "file_link" => {
+            "get_file_link" => {
                 // Issue a chat-playable GET /file link. Only reachable
                 // through authenticated MCP; the returned URL carries
                 // the read-only file key, never the MCP api_key.
@@ -1424,9 +1549,69 @@ impl DeviceAgent {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(60)
                     .clamp(1, 600);
-                self.run_command(&command, &cwd, timeout_secs).await
+                let is_daemon = args
+                    .get("is_daemon")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let wait_ms = args.get("wait_ms_before_async").and_then(|v| v.as_u64());
+                if wait_ms.is_none() && !is_daemon {
+                    // Historical path, unchanged.
+                    return self.run_command(&command, &cwd, timeout_secs).await;
+                }
+                // Promote path: spawn as a task from the start with
+                // timeout_secs as the hard deadline, poll for the
+                // wait window, then hand back either the finished
+                // output or a running task handle.
+                let wait_ms = if is_daemon {
+                    0
+                } else {
+                    wait_ms.unwrap_or(0).min(600_000)
+                };
+                let idem = args
+                    .get("idempotency_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let rec = self
+                    .jobs
+                    .spawn_with_deadline(&command, &cwd, &idem, Some(timeout_secs))
+                    .await?;
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+                loop {
+                    let current = self.jobs.get(&rec.id).unwrap_or_else(|| rec.clone());
+                    if current.status != "running" {
+                        let out = self.jobs.output(&rec.id, 0)?;
+                        return Ok(serde_json::json!({
+                            "exit_code": current.exit_code,
+                            "success": current.status == "done",
+                            "stdout": out["output"].clone(),
+                            "stderr": "",
+                            "truncated": out["truncated"].clone(),
+                            "promoted": false,
+                            "task_id": rec.id,
+                            "job_id": rec.id,
+                            "status": current.status,
+                            "detail": current.detail,
+                        }));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let out = self.jobs.output(&rec.id, 0)?;
+                        return Ok(serde_json::json!({
+                            "task_id": rec.id,
+                            "job_id": rec.id,
+                            "status": "running",
+                            "promoted": true,
+                            "pid": current.pid,
+                            "output_so_far": out["output"].clone(),
+                            "truncated": out["truncated"].clone(),
+                            "next_offset": out["next_offset"].clone(),
+                        }));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
             }
-            "run_background" => {
+            "run_task" => {
                 let command = get_str("command")?;
                 let cwd = self.resolve_cwd(roots, args, ctx_cwd.as_deref())?;
                 self.gate_pre(
@@ -1442,45 +1627,202 @@ impl DeviceAgent {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let rec = self.jobs.spawn(&command, &cwd, &idem).await?;
-                Ok(serde_json::json!({"job_id": rec.id, "status": rec.status, "pid": rec.pid}))
-            }
-            "get_job_output" => {
-                let id = get_str("job_id")?;
-                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-                self.jobs.output(&id, offset)
-            }
-            "list_jobs" => {
-                let limit = args
-                    .get("limit")
+                let deadline = args
+                    .get("timeout_secs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(50)
-                    .clamp(1, 200) as usize;
-                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let status = args.get("status").and_then(|v| v.as_str());
-                let (jobs, total) = self.jobs.list_page(limit, offset, status);
+                    .map(|v| v.clamp(1, 86_400));
+                let rec = self
+                    .jobs
+                    .spawn_with_deadline(&command, &cwd, &idem, deadline)
+                    .await?;
                 Ok(serde_json::json!({
-                    "jobs": jobs,
-                    "total": total,
-                    "limit": limit,
-                    "offset": offset,
-                    "has_more": offset + jobs.len() < total,
+                    "task_id": rec.id,
+                    "job_id": rec.id,
+                    "status": rec.status,
+                    "pid": rec.pid,
                 }))
             }
-            "kill_job" => {
-                let id = get_str("job_id")?;
+            "manage_task" => {
+                let action = get_str("action")?;
+                let task_id = args
+                    .get("task_id")
+                    .or_else(|| args.get("job_id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                match action.as_str() {
+                    "list" => {
+                        let limit = args
+                            .get("limit")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(50)
+                            .clamp(1, 200) as usize;
+                        let offset =
+                            args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let status = args.get("status").and_then(|v| v.as_str());
+                        let (tasks, total) = self.jobs.list_page(limit, offset, status);
+                        let page_len = tasks.len();
+                        Ok(serde_json::json!({
+                            "tasks": tasks,
+                            "jobs": tasks,
+                            "total": total,
+                            "limit": limit,
+                            "offset": offset,
+                            "has_more": offset + page_len < total,
+                        }))
+                    }
+                    "status" => {
+                        let id = task_id.ok_or("Missing string argument: task_id")?;
+                        let rec = self
+                            .jobs
+                            .get(&id)
+                            .ok_or_else(|| format!("Unknown task_id: {id}"))?;
+                        let mut value = serde_json::to_value(&rec).map_err(|e| e.to_string())?;
+                        value["task_id"] = serde_json::json!(rec.id);
+                        value["job_id"] = serde_json::json!(rec.id);
+                        Ok(value)
+                    }
+                    "output" => {
+                        let id = task_id.ok_or("Missing string argument: task_id")?;
+                        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                        self.jobs.output(&id, offset)
+                    }
+                    "send_input" => {
+                        let id = task_id.ok_or("Missing string argument: task_id")?;
+                        let input = get_str("input")?;
+                        // Input content is never written to history
+                        // (server sanitizes to input_len); gate is
+                        // Allow in Normal, blocked in Read-only.
+                        self.gate_pre(
+                            name,
+                            &format!("manage_task send_input {id} ({} bytes)", input.len()),
+                            Verdict::Allow,
+                            true,
+                            preapproved,
+                        )
+                        .await?;
+                        let close = args
+                            .get("close_stdin")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        self.jobs.send_input(&id, &input, close).await
+                    }
+                    "kill" => {
+                        let id = task_id.ok_or("Missing string argument: task_id")?;
+                        self.gate_pre(
+                            name,
+                            &format!("manage_task kill {id}"),
+                            Verdict::Allow,
+                            true,
+                            preapproved,
+                        )
+                        .await?;
+                        let rec = self.jobs.kill(&id)?;
+                        Ok(serde_json::json!({
+                            "task_id": rec.id,
+                            "job_id": rec.id,
+                            "status": rec.status,
+                        }))
+                    }
+                    other => Err(format!(
+                        "Unknown manage_task action: {other} (list|status|output|send_input|kill)"
+                    )),
+                }
+            }
+            "workspace_context" | "list_skills" => {
+                let arg_cwd = args.get("cwd").and_then(|v| v.as_str());
+                let ctx = match arg_cwd.filter(|c| !c.trim().is_empty()) {
+                    Some(cwd) => crate::projects::resolve_cwd(&cfg, Some(cwd))?,
+                    None => ctx_cwd.clone(),
+                };
+                let cwd = ctx
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&cfg.allowed_roots[0]));
+                let project = crate::projects::project_for_cwd(&cfg, &cwd);
+                let project_root = project.map(|p| std::path::Path::new(&p.path));
+                if name == "workspace_context" {
+                    let mut value = crate::context::workspace_context(&cwd, project_root);
+                    value["default_project_id"] = serde_json::json!(cfg.default_project_id);
+                    value["permission_mode"] = serde_json::json!(cfg.permission_mode.as_str());
+                    Ok(value)
+                } else {
+                    Ok(crate::context::list_skills(&cwd, project_root))
+                }
+            }
+            "code_outline" => {
+                let input = get_str("path")?;
+                let path = crate::guard::resolve_with_base(roots, ctx_cwd.as_deref(), &input)?;
+                let max_depth = args
+                    .get("max_depth")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4)
+                    .clamp(1, 10) as usize;
+                let max_files = args
+                    .get("max_files")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(80)
+                    .clamp(1, 300) as usize;
+                let include_private = args
+                    .get("include_private")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(path.is_file());
+                crate::outline::code_outline(&path, max_depth, max_files, include_private)
+            }
+            "session_memory" => self.sessions.memory_tool(principal, args),
+            "manage_plan" => self.sessions.plan_tool(principal, args),
+            "execute" => {
+                let code = get_str("code")?;
+                let device = self.clone();
+                let ctx = ctx_cwd.clone();
+                let principal_owned = principal.to_string();
+                let handle = tokio::runtime::Handle::current();
+                let runner: crate::execute::ToolRunner =
+                    std::sync::Arc::new(move |tool, tool_args| {
+                        let device = device.clone();
+                        let ctx = ctx.clone();
+                        let principal = principal_owned.clone();
+                        let tool = tool.to_string();
+                        let tool_args = tool_args.clone();
+                        handle.block_on(async move {
+                            device
+                                .call_tool_inner(&tool, &tool_args, false, ctx, &principal)
+                                .await
+                        })
+                    });
+                let execution_id =
+                    self.executions
+                        .start(code, principal, runner, self.sessions.clone())?;
+                let wait_ms = args
+                    .get("wait_ms_before_async")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30_000)
+                    .min(110_000);
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+                loop {
+                    let snap = self.executions.poll(principal, &execution_id)?;
+                    if snap["status"] != "running" || std::time::Instant::now() >= deadline {
+                        return Ok(snap);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+            "poll_execution" => {
+                let id = get_str("execution_id")?;
+                self.executions.poll(principal, &id)
+            }
+            "cancel_execution" => {
+                let id = get_str("execution_id")?;
                 self.gate_pre(
                     name,
-                    &format!("kill_job {id}"),
+                    &format!("cancel_execution {id}"),
                     Verdict::Allow,
                     true,
                     preapproved,
                 )
                 .await?;
-                let rec = self.jobs.kill(&id)?;
-                Ok(serde_json::json!({"job_id": rec.id, "status": rec.status}))
+                self.executions.cancel(principal, &id)
             }
-            "batch_call" => self.batch_call(args, ctx_cwd.clone()).await,
+            "batch_call" => self.batch_call(args, ctx_cwd.clone(), principal).await,
             other => Err(format!("Unknown tool: {other}")),
         }
     }
@@ -1494,6 +1836,7 @@ impl DeviceAgent {
         self: &Arc<Self>,
         args: &serde_json::Value,
         ctx_cwd: Option<PathBuf>,
+        principal: &str,
     ) -> Result<serde_json::Value, String> {
         const MAX_ITEMS: usize = 20;
         const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -1538,8 +1881,8 @@ impl DeviceAgent {
             let roots = self.config().allowed_roots;
             let mut sensitive: Vec<String> = Vec::new();
             for (tool, a, _) in &items {
-                let verdict = match tool.as_str() {
-                    "run_command" | "run_background" => a
+                let verdict = match canonical_tool_name(tool).0 {
+                    "run_command" | "run_task" => a
                         .get("command")
                         .and_then(|v| v.as_str())
                         .map(classify_command),
@@ -1548,6 +1891,9 @@ impl DeviceAgent {
                         .and_then(|v| v.as_str())
                         .and_then(|p| crate::guard::resolve_in_roots(&roots, p).ok())
                         .map(|p| classify_path_write(&p)),
+                    "execute" => Some(Verdict::NeedsApproval(
+                        "execute runs a script that can call tools".into(),
+                    )),
                     _ => None,
                 };
                 if let Some(Verdict::NeedsApproval(reason)) = verdict {
@@ -1570,11 +1916,13 @@ impl DeviceAgent {
             }
         }
 
+        let principal_owned = principal.to_string();
         let run_one = |device: Arc<DeviceAgent>,
                        idx: usize,
                        tool: String,
                        a: serde_json::Value,
-                       item_cwd: Option<PathBuf>| async move {
+                       item_cwd: Option<PathBuf>,
+                       principal: String| async move {
             if tool == "batch_call" {
                 return (
                     idx,
@@ -1590,7 +1938,7 @@ impl DeviceAgent {
                 );
             }
             match device
-                .call_tool_inner(&tool, &a, preapproved, item_cwd)
+                .call_tool_inner(&tool, &a, preapproved, item_cwd, &principal)
                 .await
             {
                 Ok(value) => {
@@ -1620,7 +1968,14 @@ impl DeviceAgent {
             let mut handles = Vec::new();
             for (idx, (tool, a, item_cwd)) in items.into_iter().enumerate() {
                 let device = self.clone();
-                handles.push(tokio::spawn(run_one(device, idx, tool, a, item_cwd)));
+                handles.push(tokio::spawn(run_one(
+                    device,
+                    idx,
+                    tool,
+                    a,
+                    item_cwd,
+                    principal_owned.clone(),
+                )));
             }
             let mut done: Vec<(usize, serde_json::Value)> = Vec::new();
             for h in handles {
@@ -1637,7 +1992,15 @@ impl DeviceAgent {
             results = done.into_iter().map(|(_, v)| v).collect();
         } else {
             for (idx, (tool, a, item_cwd)) in items.into_iter().enumerate() {
-                let (_, v) = run_one(self.clone(), idx, tool, a, item_cwd).await;
+                let (_, v) = run_one(
+                    self.clone(),
+                    idx,
+                    tool,
+                    a,
+                    item_cwd,
+                    principal_owned.clone(),
+                )
+                .await;
                 let failed = v.get("ok").and_then(|x| x.as_bool()) == Some(false);
                 results.push(v);
                 if failed && stop_on_error {
@@ -1723,7 +2086,7 @@ impl DeviceAgent {
                     crate::jobs::kill_process_tree(pid);
                 }
                 Err(format!(
-                    "Command timed out after {timeout_secs}s and was killed. Use run_background for long work."
+                    "Command timed out after {timeout_secs}s and was killed. Use run_task for long work."
                 ))
             }
         }
@@ -1768,6 +2131,18 @@ impl DeviceAgent {
             "permission_mode": cfg.permission_mode.as_str(),
             "allowed_roots": cfg.allowed_roots,
             "projects": crate::projects::list_projects(&cfg)["projects"].clone(),
+            "default_project_id": cfg.default_project_id,
+            "oauth": {
+                "mcp_url": if cfg.hostname.trim().is_empty() {
+                    format!("http://127.0.0.1:{}/mcp", cfg.port)
+                } else {
+                    format!("https://{}/mcp", cfg.hostname.trim())
+                },
+                "owner_password_once": self.oauth.owner_password_once(),
+                "owner_password_set": true,
+                "clients": self.oauth.clients_snapshot(),
+            },
+            "plans": self.sessions.plans_snapshot(),
             "global_mcp_servers": crate::mcp_client::parse_config_file(
                 &crate::mcp_client::global_mcp_path(),
                 "global",
@@ -1923,11 +2298,13 @@ fn http_post_local(port: u16, path: &str, api_key: &str, payload: &str) -> Resul
 mod tests {
     use super::*;
 
+    /// Tests that point AGENTS_HOME at a fixture dir must not race
+    /// each other through the process-wide env var.
+    static AGENTS_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn temp_device(name: &str, cfg_json: serde_json::Value) -> (Arc<DeviceAgent>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "muse-device-agent-test-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("agent-hands-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = cfg_json;
@@ -2294,7 +2671,8 @@ mod tests {
         // Isolate global MCP config from the developer machine.
         let agents_home = dir.join("agents-home");
         std::fs::create_dir_all(&agents_home).unwrap();
-        std::env::set_var("MUSE_DEVICE_AGENT_AGENTS_HOME", &agents_home);
+        let _env_guard = AGENTS_HOME_LOCK.lock().unwrap();
+        std::env::set_var("AGENT_HANDS_AGENTS_HOME", &agents_home);
 
         let proj = dir.join("myproj");
         std::fs::create_dir_all(proj.join(".agents")).unwrap();
@@ -2409,7 +2787,8 @@ mod tests {
         let (device, dir) = temp_device("mcp-http", serde_json::json!({"permission_mode":"full"}));
         let agents_home = dir.join("agents-home");
         std::fs::create_dir_all(&agents_home).unwrap();
-        std::env::set_var("MUSE_DEVICE_AGENT_AGENTS_HOME", &agents_home);
+        let _env_guard = AGENTS_HOME_LOCK.lock().unwrap();
+        std::env::set_var("AGENT_HANDS_AGENTS_HOME", &agents_home);
         std::env::set_var("MDA_HTTP_TOKEN", "http-secret");
 
         // Fake streamable-HTTP MCP server: JSON for initialize (with
@@ -2546,7 +2925,8 @@ mod tests {
             "---\nname: shared\ndescription: global version\n---\nbody",
         )
         .unwrap();
-        std::env::set_var("MUSE_DEVICE_AGENT_AGENTS_HOME", &agents_home);
+        let _env_guard = AGENTS_HOME_LOCK.lock().unwrap();
+        std::env::set_var("AGENT_HANDS_AGENTS_HOME", &agents_home);
 
         let proj = dir.join("ctxproj");
         std::fs::create_dir_all(proj.join(".agents").join("skills").join("shared")).unwrap();
@@ -2555,7 +2935,10 @@ mod tests {
         std::fs::write(proj.join("AGENTS.md"), "project rules").unwrap();
         std::fs::write(proj.join("src").join("AGENTS.md"), "nested rules").unwrap();
         std::fs::write(
-            proj.join(".agents").join("skills").join("shared").join("SKILL.md"),
+            proj.join(".agents")
+                .join("skills")
+                .join("shared")
+                .join("SKILL.md"),
             "---\nname: shared\ndescription: project version\n---\nbody",
         )
         .unwrap();

@@ -51,52 +51,61 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
-          releaseName: "muse-device-agent ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}"
+          releaseName: "agent-hands ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}"
           releaseBody: |
-            ## muse-device-agent
+            ## agent-hands v0.5 — local MCP hands for AI agents
 
-            Resident MCP device agent for Emi's local-vm / separate machine: a Rust + Tauri
-            desktop app exposing a local MCP server (Streamable HTTP, Bearer
-            API-key auth) through a Cloudflare Tunnel, so Emi can run commands,
-            background render jobs, file tools and chunked binary uploads inside allowed folders —
-            with permission modes, approvals and a full operations history.
-            Includes GET /file streaming links for chat playback (separate
-            read-only file key, rotate in UI to revoke), paginated history
-            with stored output, batch_call, and Claude Code-style edit_file.
+            Resident desktop app giving AI agents (Gemini web, Muse, Emi)
+            hands on this machine: files, commands, background tasks and
+            Code Mode inside allowed project folders, through a Cloudflare
+            Tunnel, with permission modes, UI approvals and full history.
+            Renamed from muse-device-agent; settings/secrets/history/jobs
+            migrate automatically, old tool names keep working as hidden
+            aliases for one release, and the Tauri identifier is unchanged
+            so this installs over the previous version in place.
 
-            ### Tunnel model — one device agent per machine, shared tunnel via gateway
+            ### New in v0.5
+            - **Gemini web OAuth**: add a custom connector with
+              `https://<hostname>/mcp`, leave Client ID/Secret empty (DCR),
+              approve with the owner password shown once in tab Kết nối.
+              One connector per hostname. API-key auth still works for
+              ordinary MCP clients.
+            - **28 tools**: workspace_context, list_skills, code_outline,
+              session_memory, manage_plan (visible on Dashboard),
+              run_task/manage_task with interactive stdin, run_command
+              promote-to-background, get_file_link.
+            - **execute Code Mode** (Rhai): chain tool calls in one script
+              with parallel gather; every call passes the same guard and
+              approvals as a normal call.
+            - Default project for cwd-less clients (Gemini).
+
+            ### Tunnel model — one agent per machine, shared tunnel via gateway
             - Exactly **one machine is the gateway**: it runs cloudflared with
               the tunnel token and binds `127.0.0.1`.
             - Every other machine uses **Behind shared tunnel**: it never runs
               cloudflared, binds its LAN IP, and the gateway tunnel's ingress
               routes its hostname to that IP:port. Never run the same token
-              on multiple machines (Cloudflare load-balances replicas to the
-              wrong machine).
+              on multiple machines.
 
             ### cloudflared auto-download
             Gateway mode only. On first tunnel start the app downloads the
-            pinned official cloudflared 2026.12.2 from
-            github.com/cloudflare/cloudflared, verifies its SHA-256 against
-            the official release digest before installing/running, shows
-            progress/errors/retry in the UI, and stores it in
-            `%LOCALAPPDATA%\muse-device-agent-data\bin\`. No manual install needed.
+            pinned official cloudflared 2026.12.2, verifies SHA-256 before
+            installing/running, and stores it in
+            `%LOCALAPPDATA%\agent-hands-data\bin\`.
 
-            ### First run
-            1. Install the `.exe` below and launch muse-device-agent.
-            2. Tab **Kết nối**: set device name, port, public hostname, tunnel
-               mode. Gateway: paste the Cloudflare Tunnel token. Behind
-               shared tunnel: bind the LAN IP, set Windows Firewall to allow
-               only the gateway IP.
-            3. Add each device's Public Hostname ingress in Cloudflare exactly
-               as the copyable line in tab **Kết nối** shows.
-            4. Confirm permission mode + allowed roots, enable autostart.
-            5. Dashboard → **Test kết nối**, then hand Emi the endpoint + API
-               key via the secure vault.
+            ### First run / upgrade
+            1. Install the `.exe` below over the previous version (do not
+               uninstall first — migration sources must stay intact).
+            2. Tab **Kết nối**: verify hostname/tunnel, note the owner
+               password, pick a default project, connect Gemini.
+            3. Dashboard → **Test kết nối**; verify settings, tunnel and a
+               harmless tool call before real work.
 
-            > Honest note: this build is compile/test-verified on Linux and
-            > the cloudflared download path is real-download-verified there,
-            > but the app has **not yet been runtime-tested on Windows**.
-            > First Windows run is the real test — report anything odd.
+            > Honest note: core is test-verified on Linux (unit +
+            > localhost HTTP integration incl. full OAuth flow), but the
+            > Windows in-place upgrade, Credential Manager migration and
+            > the real Gemini DCR flow through the tunnel are not yet
+            > verified. First Windows run is the real test.
           releaseDraft: false
           prerelease: false
           args: --target x86_64-pc-windows-msvc
