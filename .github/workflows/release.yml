@@ -59,59 +59,43 @@ jobs:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
           releaseName: "agent-hands ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}"
           releaseBody: |
-            ## agent-hands v0.5 — local MCP hands for AI agents
+            ## agent-hands — local MCP hands for AI agents
 
-            Resident desktop app giving AI agents (Gemini web, Muse, Emi)
-            hands on this machine: files, commands, background tasks and
-            Code Mode inside allowed project folders, through a Cloudflare
-            Tunnel, with permission modes, UI approvals and full history.
-            Renamed from muse-device-agent; settings/secrets/history/jobs
-            migrate automatically, old tool names keep working as hidden
-            aliases for one release, and the Tauri identifier is unchanged
-            so this installs over the previous version in place.
+            This release completes the React desktop application and adds
+            richer project, permission, connection and operations management.
+            It keeps the existing Tauri application identifier so it can be
+            installed as an upgrade to an existing agent-hands installation.
 
-            ### New in v0.5
-            - **Gemini web OAuth**: add a custom connector with
-              `https://<hostname>/mcp`, leave Client ID/Secret empty (DCR),
-              approve with the owner password shown once in tab Kết nối.
-              One connector per hostname. API-key auth still works for
-              ordinary MCP clients.
-            - **28 tools**: workspace_context, list_skills, code_outline,
-              session_memory, manage_plan (visible on Dashboard),
-              run_task/manage_task with interactive stdin, run_command
-              promote-to-background, get_file_link.
-            - **execute Code Mode** (Rhai): chain tool calls in one script
-              with parallel gather; every call passes the same guard and
-              approvals as a normal call.
-            - Default project for cwd-less clients (Gemini).
+            ### What's included
+            - **Six desktop sections**: Dashboard, Connections, Projects,
+              Tasks, Tool History and Settings.
+            - **Operational analytics**: persisted tool-call and task
+              summaries, activity charts, history filtering, pagination
+              and detailed records.
+            - **Project controls**: register projects, select the default,
+              trust/re-trust MCP servers and configure per-project
+              permission overrides.
+            - **Permission enforcement**: project overrides remain bounded
+              by the global permission mode; policy checks apply to direct
+              calls, MCP calls and batch execution.
+            - **Connection management**: listener and tunnel settings,
+              API-key rotation, pairing and OAuth-client controls.
+            - **Security and diagnostics**: safer MCP trust confirmation,
+              redacted diagnostic output, approval timeout settings and
+              explicit MCP server health probes.
 
-            ### Tunnel model — one agent per machine, shared tunnel via gateway
-            - Exactly **one machine is the gateway**: it runs cloudflared with
-              the tunnel token and binds `127.0.0.1`.
-            - Every other machine uses **Behind shared tunnel**: it never runs
-              cloudflared, binds its LAN IP, and the gateway tunnel's ingress
-              routes its hostname to that IP:port. Never run the same token
-              on multiple machines.
+            ### Platform
+            This automated release publishes the **Windows x64 NSIS
+            installer**. Other platform packages are not attached to this
+            release.
 
-            ### cloudflared auto-download
-            Gateway mode only. On first tunnel start the app downloads the
-            pinned official cloudflared 2026.12.2, verifies SHA-256 before
-            installing/running, and stores it in
-            `%LOCALAPPDATA%\agent-hands-data\bin\`.
-
-            ### First run / upgrade
-            1. Install the `.exe` below over the previous version (do not
-               uninstall first — migration sources must stay intact).
-            2. Tab **Kết nối**: verify hostname/tunnel, note the owner
-               password, pick a default project, connect Gemini.
-            3. Dashboard → **Test kết nối**; verify settings, tunnel and a
-               harmless tool call before real work.
-
-            > Honest note: core is test-verified on Linux (unit +
-            > localhost HTTP integration incl. full OAuth flow), but the
-            > Windows in-place upgrade, Credential Manager migration and
-            > the real Gemini DCR flow through the tunnel are not yet
-            > verified. First Windows run is the real test.
+            ### Upgrade
+            1. Run the `.exe` installer below over the existing installation.
+               Do not uninstall first; keep existing application data in place.
+            2. Open **Connections** and verify the listener and tunnel state.
+            3. Review the global permission mode and project-level overrides
+               before allowing tools to modify project files.
+            4. Run a harmless tool call and confirm it appears in Tool History.
           releaseDraft: false
           prerelease: false
           args: --target x86_64-pc-windows-msvc
