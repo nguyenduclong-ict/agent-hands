@@ -79,6 +79,128 @@ pub fn canonical_tool_name(name: &str) -> (&str, bool) {
     }
 }
 
+fn should_track_activity(name: &str) -> bool {
+    let (canonical, _) = canonical_tool_name(name);
+    !matches!(
+        canonical,
+        "activity_phase"
+            | "render_activity_phase"
+            | "render_plan"
+            | "create_plan"
+            | "update_plan"
+            | "get_plan"
+            | "session_memory"
+    )
+}
+
+fn activity_label(name: &str, args: &serde_json::Value) -> (String, String) {
+    let (canonical, _) = canonical_tool_name(name);
+    let short = |value: Option<&str>, max: usize| {
+        value
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(max)
+            .collect::<String>()
+    };
+    match canonical {
+        "read_file" => {
+            let path = short(args.get("path").and_then(|v| v.as_str()), 120);
+            ("Đang đọc file".into(), path)
+        }
+        "grep" => {
+            let query = short(args.get("query").and_then(|v| v.as_str()), 120);
+            ("Đang tìm kiếm".into(), format!("“{query}”"))
+        }
+        "glob" => {
+            let pattern = short(args.get("pattern").and_then(|v| v.as_str()), 120);
+            ("Đang tìm file".into(), pattern)
+        }
+        "list_dir" => {
+            let path = short(args.get("path").and_then(|v| v.as_str()), 120);
+            ("Đang liệt kê thư mục".into(), path)
+        }
+        "run_command" => {
+            let command = short(args.get("command").and_then(|v| v.as_str()), 160);
+            ("Đang chạy lệnh".into(), command)
+        }
+        "run_task" => {
+            let command = short(args.get("command").and_then(|v| v.as_str()), 160);
+            ("Đang chạy tác vụ nền".into(), command)
+        }
+        "manage_task" | "poll_execution" => {
+            let action = short(args.get("action").and_then(|v| v.as_str()), 80);
+            ("Đang theo dõi tác vụ".into(), action)
+        }
+        "edit_file" | "undo_edit" | "write_file" => {
+            let path = short(args.get("path").and_then(|v| v.as_str()), 120);
+            let label = if canonical == "undo_edit" {
+                "Đang hoàn tác file"
+            } else if canonical == "write_file" {
+                "Đang ghi file"
+            } else {
+                "Đang sửa file"
+            };
+            (label.into(), path)
+        }
+        "upload_begin" | "upload_chunk" | "upload_complete" | "upload_abort" => {
+            ("Đang xử lý upload".into(), canonical.into())
+        }
+        "get_project_context" | "workspace_context" | "list_skills" | "code_outline" => {
+            ("Đang kiểm tra workspace".into(), canonical.into())
+        }
+        "execute" => ("Đang thực thi script".into(), String::new()),
+        name if name.starts_with("mcp__") => ("Đang gọi MCP tool".into(), name.into()),
+        other => ("Đang thực hiện".into(), other.into()),
+    }
+}
+
+fn activity_result_detail(
+    name: &str,
+    value: &serde_json::Value,
+    failed: bool,
+) -> String {
+    if failed {
+        return value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Tool call failed")
+            .chars()
+            .take(500)
+            .collect();
+    }
+
+    let (canonical, _) = canonical_tool_name(name);
+    match canonical {
+        "read_file" => "Đã đọc file".into(),
+        "grep" => {
+            let count = value
+                .get("matches")
+                .and_then(|v| v.as_array())
+                .map(|items| items.len())
+                .unwrap_or(0);
+            format!("Đã tìm thấy {count} kết quả")
+        }
+        "glob" => {
+            let count = value
+                .get("matches")
+                .and_then(|v| v.as_array())
+                .map(|items| items.len())
+                .unwrap_or(0);
+            format!("Đã tìm thấy {count} file")
+        }
+        "edit_file" | "undo_edit" | "write_file" => "Đã cập nhật file".into(),
+        "run_command" | "run_task" => "Đã hoàn tất lệnh".into(),
+        "manage_task" | "poll_execution" => "Đã cập nhật trạng thái tác vụ".into(),
+        "list_dir" => "Đã liệt kê thư mục".into(),
+        "get_project_context" | "workspace_context" | "list_skills" | "code_outline" => {
+            "Đã kiểm tra workspace".into()
+        }
+        name if name.starts_with("mcp__") => "MCP tool đã hoàn tất".into(),
+        _ => "Đã hoàn tất".into(),
+    }
+}
+
 impl DeviceAgent {
     pub fn new(data_dir: PathBuf) -> Arc<Self> {
         crate::config::migrate_legacy_data_dir(&data_dir);
@@ -1198,7 +1320,39 @@ impl DeviceAgent {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
     > {
-        Box::pin(self.call_tool_inner_impl(name, args, preapproved, ctx_cwd, principal))
+        Box::pin(async move {
+            let track = should_track_activity(name);
+            let activity_id = if track {
+                let (label, detail) = activity_label(name, args);
+                Some(self.sessions.activity_tool_start(
+                    principal,
+                    canonical_tool_name(name).0,
+                    &label,
+                    &detail,
+                ))
+            } else {
+                None
+            };
+
+            let result = self
+                .call_tool_inner_impl(name, args, preapproved, ctx_cwd, principal)
+                .await;
+
+            if let Some(activity_id) = activity_id {
+                let detail = match &result {
+                    Ok(value) => activity_result_detail(name, value, false),
+                    Err(error) => activity_result_detail(name, &serde_json::json!({"error": error}), true),
+                };
+                self.sessions.activity_tool_finish(
+                    principal,
+                    &activity_id,
+                    result.is_ok(),
+                    &detail,
+                );
+            }
+
+            result
+        })
     }
 
     async fn call_tool_inner_impl(
@@ -1894,7 +2048,7 @@ impl DeviceAgent {
                         let timeout_secs = args
                             .get("wait_timeout_secs")
                             .and_then(|v| v.as_u64())
-                            .unwrap_or(600)
+                            .unwrap_or(30)
                             .clamp(1, 3_600);
                         let poll_ms = args
                             .get("poll_interval_ms")
@@ -1912,6 +2066,7 @@ impl DeviceAgent {
                                 rec.status.as_str(),
                                 "done" | "failed" | "killed" | "interrupted"
                             ) {
+                                let snapshot = self.jobs.output(&id, 0)?;
                                 return Ok(serde_json::json!({
                                     "task_id": rec.id,
                                     "job_id": rec.id,
@@ -1919,9 +2074,14 @@ impl DeviceAgent {
                                     "exit_code": rec.exit_code,
                                     "finished_at": rec.finished_at,
                                     "detail": rec.detail,
+                                    "output": snapshot["output"],
+                                    "next_offset": snapshot["next_offset"],
+                                    "total_bytes": snapshot["total_bytes"],
+                                    "truncated": snapshot["truncated"],
                                 }));
                             }
                             if tokio::time::Instant::now() >= deadline {
+                                let snapshot = self.jobs.output(&id, 0)?;
                                 return Ok(serde_json::json!({
                                     "task_id": rec.id,
                                     "job_id": rec.id,
@@ -1929,6 +2089,10 @@ impl DeviceAgent {
                                     "wait_status": "timeout",
                                     "wait_timeout_secs": timeout_secs,
                                     "detail": rec.detail,
+                                    "output": snapshot["output"],
+                                    "next_offset": snapshot["next_offset"],
+                                    "total_bytes": snapshot["total_bytes"],
+                                    "truncated": snapshot["truncated"],
                                 }));
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
@@ -2027,36 +2191,12 @@ impl DeviceAgent {
                 crate::outline::code_outline(&path, max_depth, max_files, include_private)
             }
             "session_memory" => self.sessions.memory_tool(principal, args),
-            "manage_plan" => self.sessions.plan_tool(principal, args),
-            "render_plan_task" => {
-                let plan_result = self.sessions.plan_tool(
-                    principal,
-                    &serde_json::json!({"action": "get"}),
-                )?;
-                let (tasks, total) = self.jobs.list_page(200, 0, None);
-                let tool_calls = self
-                    .history
-                    .list(500)
-                    .into_iter()
-                    .filter(|entry| entry.principal == principal)
-                    .collect::<Vec<_>>();
-                let tool_call_total = tool_calls.len();
-                let running_tasks = tasks
-                    .iter()
-                    .filter(|task| task.status == "running")
-                    .cloned()
-                    .collect::<Vec<_>>();
-                Ok(serde_json::json!({
-                    "plan": plan_result.get("plan").cloned().unwrap_or(serde_json::Value::Null),
-                    "tasks": tasks,
-                    "jobs": tasks,
-                    "total": total,
-                    "running_tasks": running_tasks,
-                    "running_total": running_tasks.len(),
-                    "tool_calls": tool_calls,
-                    "tool_call_total": tool_call_total,
-                }))
-            }
+            "create_plan" => self.sessions.create_plan(principal, args),
+            "update_plan" => self.sessions.update_plan(principal, args),
+            "get_plan" => Ok(self.sessions.get_plan(principal)),
+            "render_plan" => Ok(self.sessions.get_plan(principal)),
+            "render_activity_phase" => Ok(self.sessions.activity_snapshot(principal)),
+            "activity_phase" => self.sessions.activity_phase(principal, args),
             "execute" => {
                 let code = get_str("code")?;
                 let device = self.clone();

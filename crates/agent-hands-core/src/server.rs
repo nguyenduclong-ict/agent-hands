@@ -35,7 +35,7 @@ pub fn tool_definitions() -> serde_json::Value {
             },
         })
     };
-    let mut tools = serde_json::json!([
+    let tools = serde_json::json!([
         tool("system_status", "Machine status: OS, CPU, RAM, disk, GPU, uptime, running tasks, permission mode, default project", serde_json::json!({}), serde_json::json!([]), true, false, true),
         tool("list_projects", "List the registered project folders and default_project_id. Only folders the owner explicitly registered appear here; subfolders are not listed unless registered separately. Pass a project id/path as cwd to other tools; cwd-less calls land in the default project.", serde_json::json!({}), serde_json::json!([]), true, false, true),
         tool("get_project_context", "Start work in a project in one read-only call: instruction files, skill/agent/command metadata, MCP servers at the cwd, environment. cwd = project id/name/path (argument or params.cwd); absent = default project.", serde_json::json!({"cwd": {"type": "string"}}), serde_json::json!([]), true, false, true),
@@ -43,8 +43,8 @@ pub fn tool_definitions() -> serde_json::Value {
         tool("list_skills", "Skill index (name/description/path) for the cwd/default project, JSON ≤56 KB, overflow counted in omitted. Read a skill file for its body.", serde_json::json!({"cwd": {"type": "string"}}), serde_json::json!([]), true, false, true),
         tool("code_outline", "Deterministic symbol outline of a file or directory (Rust/TS/JS/Python/Go/C/C++/Java/Kotlin/C#/Swift/Ruby/PHP/Shell/Markdown): kind, name, signature, line range. Output ≤48 KB.", serde_json::json!({"path": {"type": "string"}, "max_depth": {"type": "integer", "minimum": 1, "maximum": 10}, "max_files": {"type": "integer", "minimum": 1, "maximum": 300}, "include_private": {"type": "boolean"}}), serde_json::json!(["path"]), true, false, true),
         tool("run_command", "Run a shell command inside allowed roots. Default: wait up to timeout_secs (default 60, max 600) and return output. With wait_ms_before_async: spawn as a task, wait that long, return finished output (promoted:false) or {task_id,status:running,promoted:true,output_so_far}; timeout_secs stays the hard deadline. is_daemon=true returns immediately. For required work, if promoted/running, immediately use manage_task action=wait before replying.", serde_json::json!({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_secs": {"type": "integer"}, "wait_ms_before_async": {"type": "integer", "minimum": 0}, "is_daemon": {"type": "boolean"}, "idempotency_key": {"type": "string"}}), serde_json::json!(["command"]), false, true, false),
-        tool("run_task", "Start a long command as a background task; returns task_id immediately. REQUIRED: for work that must be verified before replying, immediately call manage_task with action=wait using that task_id. Do not report completion while status is running.", serde_json::json!({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_secs": {"type": "integer"}, "idempotency_key": {"type": "string"}}), serde_json::json!(["command"]), false, true, false),
-        tool("manage_task", "Manage background tasks: action list|status|wait|output|send_input|kill. Use action=wait after run_task for required work; it blocks until terminal status or wait timeout. Accepts task_id or job_id. output takes a byte offset (next_offset to continue). send_input writes to the task stdin (≤64 KB, close_stdin for EOF) for interactive programs.", serde_json::json!({"action": {"type": "string", "enum": ["list", "status", "wait", "output", "send_input", "kill"]}, "task_id": {"type": "string"}, "job_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}, "status": {"type": "string", "enum": ["running", "done", "failed", "killed", "interrupted"]}, "input": {"type": "string"}, "close_stdin": {"type": "boolean"}, "wait_timeout_secs": {"type": "integer", "minimum": 1, "maximum": 3600}, "poll_interval_ms": {"type": "integer", "minimum": 100, "maximum": 10000}}), serde_json::json!(["action"]), false, true, false),
+        tool("run_task", "Start a long command as a background task; returns task_id immediately. REQUIRED: for work that must be verified before replying, immediately call manage_task action=wait using that task_id. wait defaults to 30s, returns the current output snapshot, and may return wait_status=timeout while the task is still running. Do not report completion while status is running.", serde_json::json!({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_secs": {"type": "integer"}, "idempotency_key": {"type": "string"}}), serde_json::json!(["command"]), false, true, false),
+        tool("manage_task", "Manage background tasks: action list|status|wait|output|send_input|kill. Preferred flow: run_task returns task_id, then manage_task action=wait with wait_timeout_secs (default 30s). wait blocks until terminal status or timeout and always returns the current output snapshot plus next_offset. If timeout occurs, the task remains running; call wait again to continue waiting. Use output only for explicit incremental log reads, not for polling. Accepts task_id or job_id. send_input writes to the task stdin (≤64 KB, close_stdin for EOF) for interactive programs.", serde_json::json!({"action": {"type": "string", "enum": ["list", "status", "wait", "output", "send_input", "kill"]}, "task_id": {"type": "string"}, "job_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}, "status": {"type": "string", "enum": ["running", "done", "failed", "killed", "interrupted"]}, "input": {"type": "string"}, "close_stdin": {"type": "boolean"}, "wait_timeout_secs": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 30}, "poll_interval_ms": {"type": "integer", "minimum": 100, "maximum": 10000}}), serde_json::json!(["action"]), false, true, false),
         tool("read_file", "Read a text file inside allowed roots (256 KB cap). Optional offset (1-based line) + limit; returns sha256, total_lines, line_ending. Images return an image content block.", serde_json::json!({"path": {"type": "string"}, "offset": {"type": "integer", "minimum": 1}, "limit": {"type": "integer", "minimum": 1}}), serde_json::json!(["path"]), true, false, true),
         tool("edit_file", "Edit ONE file by exact string replacement: old_string must occur once unless replace_all=true. expected_sha256 refuses stale edits; dry_run returns diff only. Returns diff + edit_id for undo_edit.", serde_json::json!({"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}, "expected_sha256": {"type": "string"}, "dry_run": {"type": "boolean"}}), serde_json::json!(["path", "old_string", "new_string"]), false, true, false),
         tool("undo_edit", "Restore the snapshot taken before an edit_file call (by edit_id). Refuses if the file changed again after that edit.", serde_json::json!({"edit_id": {"type": "string"}}), serde_json::json!(["edit_id"]), false, true, false),
@@ -60,58 +60,19 @@ pub fn tool_definitions() -> serde_json::Value {
         tool("batch_call", "Call several tools in one request (max 20, no nested batch). mode sequential|parallel; stop_on_error for sequential. Same guard/classifier per item; sensitive items share one approval.", serde_json::json!({"calls": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["tool"]}}, "mode": {"type": "string", "enum": ["sequential", "parallel"]}, "stop_on_error": {"type": "boolean"}}), serde_json::json!(["calls"]), false, true, false),
         tool("get_file_link", "Get a chat-playable streaming link (GET /file, HTTP Range) for a file inside allowed roots. URL carries the separate read-only file key, never the MCP API key.", serde_json::json!({"path": {"type": "string"}}), serde_json::json!(["path"]), true, false, true),
         tool("session_memory", "Per-client scratch memory (scope = your OAuth client / API key, 2 h idle TTL, 64 keys / 256 KB entry / 2 MB total): action get|set|delete|list|clear with key/value. Shared with execute mem.*.", serde_json::json!({"action": {"type": "string", "enum": ["get", "set", "delete", "list", "clear"]}, "key": {"type": "string"}, "value": {}}), serde_json::json!(["action"]), false, true, false),
-        tool("manage_plan", "Your work plan data (no UI remount): action set|get|clear; set takes goal, steps [{title,status:pending|in_progress|done|skipped|failed,note?}] (≤25) and findings [string] (≤25). After a user-visible plan change, call render_plan_task when you want to refresh the ChatGPT widget.", serde_json::json!({"action": {"type": "string", "enum": ["set", "get", "clear"]}, "goal": {"type": "string"}, "steps": {"type": "array"}, "findings": {"type": "array"}}), serde_json::json!(["action"]), false, true, false),
-        tool("render_plan_task", "Render the current authoritative plan + background task snapshot in the ChatGPT widget. Call this after the data tools have finished so the widget renders once from final state.", serde_json::json!({}), serde_json::json!([]), true, false, true),
+        tool("create_plan", "Create an optional work plan. A plan is independent from runtime activity and tool calls. ChatGPT plan rendering is temporarily disabled; use the structured plan state only.", serde_json::json!({"goal": {"type": "string", "maxLength": 500}, "steps": {"type": "array", "maxItems": 25}, "findings": {"type": "array", "maxItems": 25}}), serde_json::json!(["goal", "steps"]), false, true, false),
+        tool("update_plan", "Update the existing work plan. The supplied goal/steps/findings become the authoritative plan state.", serde_json::json!({"goal": {"type": "string", "maxLength": 500}, "steps": {"type": "array", "maxItems": 25}, "findings": {"type": "array", "maxItems": 25}}), serde_json::json!(["goal", "steps"]), false, true, false),
+        tool("get_plan", "Read the current authoritative work plan without rendering UI.", serde_json::json!({}), serde_json::json!([]), true, false, true),
+        // Activity/plan widgets are temporarily disabled. Runtime activity tracking remains internal.
         tool("execute", "Code Mode: run a Rhai script that calls tools in-process. Syntax: let r = tools.read_file(#{path: \"a.txt\"}); tools.gather([#{tool:\"grep\",arguments:#{query:\"TODO\"}}]) runs ≤8 calls in parallel (results [{ok,result|error}] in order); mem.get/set/has/delete/keys/clear share session_memory; log(x) records output; the final expression is the result. No import/fs/network/clock outside tools.*. Every tool call passes the same guard + permission approval as a normal call. Caps: 64 tool calls, 120 s, 6 concurrent. Waits wait_ms_before_async (default 30000) then returns {execution_id,status:running} for poll_execution.", serde_json::json!({"code": {"type": "string"}, "wait_ms_before_async": {"type": "integer", "minimum": 0}}), serde_json::json!(["code"]), false, true, false),
         tool("poll_execution", "Poll an execute run by execution_id: status running|done|failed|cancelled|timeout, result, error, logs, tool_calls.", serde_json::json!({"execution_id": {"type": "string"}}), serde_json::json!(["execution_id"]), true, false, true),
         tool("cancel_execution", "Cancel a running execute script by execution_id. A tool call already in flight is not interrupted.", serde_json::json!({"execution_id": {"type": "string"}}), serde_json::json!(["execution_id"]), false, true, true),
     ]);
-    // MCP Apps UI (ChatGPT): plan/task widget. Tools stay fully
-    // usable as text/structuredContent in clients that do not
-    // render UI (Gemini, Emi). openai/outputTemplate is the
-    // ChatGPT compatibility alias of _meta.ui.resourceUri.
-    if let Some(arr) = tools.as_array_mut() {
-        for tool in arr.iter_mut() {
-            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if name == "render_plan_task" {
-                if let Some(obj) = tool.as_object_mut() {
-                    obj.insert(
-                        "_meta".into(),
-                        serde_json::json!({
-                            "ui": {"resourceUri": PLAN_TASK_UI_URI, "visibility": ["model", "app"]},
-                            "openai/outputTemplate": PLAN_TASK_UI_URI,
-                            "openai/toolInvocation/invoking": "Đang cập nhật widget…",
-                            "openai/toolInvocation/invoked": "Widget đã cập nhật.",
-                        }),
-                    );
-                }
-            } else if matches!(name, "manage_plan" | "manage_task") {
-                if let Some(obj) = tool.as_object_mut() {
-                    obj.insert("_meta".into(), serde_json::json!({
-                        "openai/widgetAccessible": true,
-                    }));
-                }
-            }
-        }
-    }
+    // ChatGPT MCP Apps rendering is temporarily disabled. Keep runtime tracking/state in the backend so it can be re-enabled without redesigning execution tracking.
     tools
 }
 
-/// MCP Apps widget resource (ChatGPT plan/task card).
-pub const PLAN_TASK_UI_URI: &str = "ui://agent-hands/plan-task.html";
-const PLAN_TASK_HTML: &str = include_str!("../assets/plan-task.html");
-
-fn ui_resource_meta() -> serde_json::Value {
-    serde_json::json!({
-        "ui": {
-            // Self-contained widget: no external resources, no
-            // direct network; data only via the host bridge.
-            "csp": {"resourceDomains": [], "connectDomains": []},
-            "prefersBorder": true,
-        }
-    })
-}
-
+// ChatGPT MCP Apps resources are temporarily disabled.
 /// Tool names for the UI, derived from tool_definitions() so the MCP
 /// screen and history filter never drift from the real tools/list.
 pub fn tool_names() -> Vec<String> {
@@ -344,13 +305,7 @@ async fn mcp_post(
         }
         "resources/list" => Json(serde_json::json!({
             "jsonrpc":"2.0","id":id,
-            "result":{"resources":[{
-                "uri": PLAN_TASK_UI_URI,
-                "name": "agent-hands plan & tasks",
-                "description": "Live work-plan checklist and background-task status card (MCP Apps UI for ChatGPT).",
-                "mimeType": "text/html;profile=mcp-app",
-                "_meta": ui_resource_meta(),
-            }]}
+            "result":{"resources":[]}
         }))
         .into_response(),
         "resources/templates/list" => Json(serde_json::json!({
@@ -363,18 +318,7 @@ async fn mcp_post(
                 .and_then(|p| p.get("uri"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if uri == PLAN_TASK_UI_URI {
-                Json(serde_json::json!({
-                    "jsonrpc":"2.0","id":id,
-                    "result":{"contents":[{
-                        "uri": PLAN_TASK_UI_URI,
-                        "mimeType": "text/html;profile=mcp-app",
-                        "text": PLAN_TASK_HTML,
-                        "_meta": ui_resource_meta(),
-                    }]}
-                }))
-                .into_response()
-            } else {
+            {
                 Json(serde_json::json!({
                     "jsonrpc":"2.0","id":id,
                     "error":{"code":-32002,"message":format!("Resource not found: {uri}")}
@@ -570,7 +514,7 @@ fn sanitize_history_args(name: &str, args: &serde_json::Value) -> serde_json::Va
 fn build_instructions(device: &DeviceAgent) -> String {
     let cfg = device.config();
     let mut text = String::from(
-        "agent-hands gives you hands on the owner's machine: files and commands inside allowed roots, gated by the permission mode set in the app (sensitive actions may ask the owner to approve). Start with workspace_context or get_project_context; cwd-less calls land in the default project. Use manage_plan to show your plan, session_memory for scratch state, run_command with wait_ms_before_async for long commands, manage_task to drive background tasks. For required work, immediately wait on a promoted/running task with manage_task action=wait before replying; never report completion while it is running. Use execute (Rhai) to chain many tool calls in one round trip.\n",
+        "agent-hands gives you hands on the owner's machine: files and commands inside allowed roots, gated by the permission mode set in the app (sensitive actions may ask the owner to approve). Start with workspace_context or get_project_context; cwd-less calls land in the default project. ChatGPT Activity Phase and Plan widgets are temporarily disabled; use the normal structured tool results and text response while those UI experiments are paused. Create/update plan state only when it materially helps the work. For required background work, immediately call manage_task action=wait after run_task; wait defaults to 30s and returns the current output snapshot even on timeout, so do not poll status/output repeatedly. If wait returns wait_status=timeout, the task is still running; call wait again only when you need to continue waiting. Never report completion while it is running. Use execute (Rhai) to chain many tool calls in one round trip.\n",
     );
     if let Ok(Some(cwd)) = crate::projects::resolve_cwd_or_default(&cfg, None) {
         text.push_str(&format!("Default project folder: {}\n", cwd.display()));
@@ -1067,7 +1011,7 @@ mod tests {
     #[test]
     fn tool_names_match_definitions_for_ui() {
         let names = tool_names();
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 30);
         for expected in [
             "system_status",
             "list_projects",
@@ -1093,7 +1037,9 @@ mod tests {
             "batch_call",
             "get_file_link",
             "session_memory",
-            "manage_plan",
+            "create_plan",
+            "update_plan",
+            "get_plan",
             "execute",
             "poll_execution",
             "cancel_execution",
@@ -1115,6 +1061,18 @@ mod tests {
             assert!(
                 tool["annotations"]["destructiveHint"].is_boolean(),
                 "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn chatgpt_app_ui_is_temporarily_disabled() {
+        let tools = tool_definitions();
+        let arr = tools.as_array().unwrap();
+        for name in ["render_plan", "render_activity_phase", "activity_phase"] {
+            assert!(
+                arr.iter().all(|tool| tool["name"] != name),
+                "temporarily disabled UI tool leaked: {name}"
             );
         }
     }

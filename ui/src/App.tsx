@@ -1276,7 +1276,7 @@ function TasksPage({ desktop, onError }: { desktop: boolean; onError: (message: 
                     <td className="task-command-cell"><strong title={asText(job.command, job.id)}>{asText(job.command, job.id)}</strong><small title={asText(job.cwd)}>{asText(job.cwd)}</small></td>
                     <td><span className={statusClass(job.status)}>{asText(job.status)}</span></td>
                     <td>{job.exit_code ?? "—"}</td>
-                    <td className="cell-time" title={formatTimestampLong(job.started_at ?? job.started_time)}>{formatTimestamp(job.started_at ?? job.started_time)}</td>
+                    <td className="cell-time" title={formatTimestampLong(job.started_at ?? job.started_time)}>{formatRelative(job.started_at ?? job.started_time)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1383,11 +1383,12 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
       <section className="panel table-panel">
         <div className="table-scroll">
           <table>
-            <thead><tr><th>Time</th><th>Tool</th><th>Summary</th><th>Status</th><th>Duration</th></tr></thead>
+            <thead><tr><th>Time</th><th>Started at</th><th>Tool</th><th>Summary</th><th>Status</th><th>Duration</th></tr></thead>
             <tbody>
               {result?.items.map((item) => (
                 <tr key={item.id} className={selected?.id === item.id ? "row-selected" : ""} onClick={() => void choose(item)}>
                   <td className="cell-time" title={formatTimestampLong(item.ts ?? item.time)}>{formatTimestamp(item.ts ?? item.time)}</td>
+                  <td className="cell-time" title={formatTimestampLong(item.started_at)}>{formatRelative(item.started_at)}</td>
                   <td><code>{asText(item.tool)}</code></td>
                   <td>{asText(item.summary)}</td>
                   <td><span className={statusClass(item.status)}>{asText(item.status)}</span></td>

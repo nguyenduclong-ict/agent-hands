@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-hands — activity</title>
+<style>
+  :root{color-scheme:light dark;--text:#1b1b1b;--muted:#666;--border:#d8d8d3;--accent:#0f6cbd;--ok:#107c41;--danger:#b3261e;--bg:transparent;--panel:rgba(127,127,127,.06)}
+  @media (prefers-color-scheme:dark){:root{--text:#f0f0f0;--muted:#a8a8a8;--border:#3a3a3a;--accent:#4da3e8;--ok:#5fc98a;--danger:#ff8a80}}
+  *{box-sizing:border-box}
+  body{margin:0;padding:12px 14px 14px;min-height:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px;line-height:1.45;color:var(--text);background:var(--bg)}
+  #root{min-height:72px}
+  .feed{display:flex;flex-direction:column;gap:7px}
+  .card{border:1px solid var(--border);border-radius:10px;background:var(--panel);padding:9px 11px}
+  .empty{padding:18px 4px;color:var(--muted);text-align:center}
+  .top{display:flex;align-items:center;gap:9px;min-height:28px}
+  .icon{width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:rgba(127,127,127,.10);font-size:13px}
+  .title{font-weight:650;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .status{margin-left:auto;font-size:11px;font-weight:650}
+  .running{color:var(--accent)} .done{color:var(--ok)} .failed{color:var(--danger)}
+  .detail{margin:7px 0 0 31px;color:var(--muted);overflow-wrap:anywhere}
+  .meta{margin:5px 0 0 31px;color:var(--muted);font-size:11px}
+  .spinner{width:9px;height:9px;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div id="root"><div id="activity" class="feed"></div></div>
+<script>
+"use strict";
+let nextId=1;
+const pending=new Map();
+function send(msg){window.parent.postMessage(msg,"*");}
+function request(method,params){
+  const id=nextId++;
+  return new Promise((resolve,reject)=>{
+    pending.set(id,{resolve,reject});
+    send({jsonrpc:"2.0",id,method,params});
+    setTimeout(()=>{if(pending.delete(id))reject(new Error("timeout"));},15000);
+  });
+}
+async function callTool(name,args){
+  if(window.openai&&window.openai.callTool){
+    const r=await window.openai.callTool(name,args);
+    return (r&&(r.structuredContent||r))||{};
+  }
+  const r=await request("tools/call",{name,arguments:args});
+  return (r&&(r.structuredContent||r))||{};
+}
+function esc(s){return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+let refreshTimer=0;
+let rendered="";
+function render(data){
+  const events=Array.isArray(data&&data.events)?data.events:[];
+  if(!events.length){
+    const html="<div class='empty'>Chưa có hoạt động runtime.</div>";
+    if(html!==rendered){
+      rendered=html;
+      document.getElementById("activity").innerHTML=html;
+      scheduleSizeReport();
+    }
+    return;
+  }
+
+  const visible=events.slice(-12).reverse();
+  const html=visible.map(event=>{
+    const status=event.status==="failed"?"failed":event.status==="done"?"done":"running";
+    const icon=status==="running"?"<span class='spinner'></span>":status==="done"?"✓":"✕";
+    const statusText=status==="running"?"Đang thực hiện":status==="done"?"Hoàn tất":"Thất bại";
+    const label=esc(event.label||event.tool||"Activity");
+    const detail=event.detail?esc(event.detail):"";
+    const meta=event.started_at
+      ? ("Bắt đầu: "+esc(event.started_at)+(event.completed_at?" · Kết thúc: "+esc(event.completed_at):""))
+      : "";
+    return "<section class='card'>"
+      +"<div class='top'><span class='icon'>"+icon+"</span>"
+      +"<span class='title'>"+label+"</span>"
+      +"<span class='status "+status+"'>"+statusText+"</span></div>"
+      +(detail?"<div class='detail'>"+detail+"</div>":"")
+      +(meta?"<div class='meta'>"+meta+"</div>":"")
+      +"</section>";
+  }).join("");
+  if(html===rendered)return;
+  rendered=html;
+  document.getElementById("activity").innerHTML=html;
+  scheduleSizeReport();
+}
+async function refresh(){
+  try{
+    const data=await callTool("activity_phase",{action:"get"});
+    render(data);
+    const running=!!(data&&data.activity&&data.activity.status==="running")
+      || (Array.isArray(data&&data.events)&&data.events.some(event=>event&&event.status==="running"));
+    if(running) scheduleRefresh(800);
+  }catch(e){
+    // Keep the last rendered snapshot on transient host/bridge failures.
+  }
+}
+function scheduleRefresh(ms){
+  clearTimeout(refreshTimer);
+  refreshTimer=setTimeout(refresh,ms);
+}
+window.addEventListener("message",ev=>{
+  const msg=ev.data;
+  if(!msg||msg.jsonrpc!=="2.0")return;
+  if(msg.id!==undefined&&pending.has(msg.id)){
+    const p=pending.get(msg.id);pending.delete(msg.id);
+    if(msg.error)p.reject(new Error(msg.error.message||"error"));else p.resolve(msg.result);
+    return;
+  }
+  if(msg.method==="ui/notifications/tool-result"){
+    const r=msg.params||{};
+    render(r.structuredContent||r);
+  }
+});
+const MIN_HEIGHT=72;
+const RESIZE_STEP=8;
+let lastHeight=-1;
+let sizeTimer=0;
+function contentHeight(){
+  return Math.max(MIN_HEIGHT,Math.ceil(document.getElementById("root").getBoundingClientRect().height+28));
+}
+function reportSize(){
+  const hostMax=Number(window.openai?.maxHeight)||Infinity;
+  const height=Math.min(hostMax,contentHeight());
+  if(lastHeight>=0&&Math.abs(height-lastHeight)<RESIZE_STEP)return;
+  lastHeight=height;
+  send({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{width:Math.ceil(document.getElementById("root").getBoundingClientRect().width),height}});
+  if(window.openai&&typeof window.openai.notifyIntrinsicHeight==="function"){
+    try{window.openai.notifyIntrinsicHeight(height);}catch(e){}
+  }
+}
+function scheduleSizeReport(){
+  clearTimeout(sizeTimer);
+  sizeTimer=setTimeout(reportSize,80);
+}
+if(typeof ResizeObserver!=="undefined"){
+  const observer=new ResizeObserver(scheduleSizeReport);
+  observer.observe(document.getElementById("root"));
+}
+(function bootstrap(){
+  const api=window.openai;
+  if(api&&api.toolOutput)render(api.toolOutput);
+  request("ui/initialize",{protocolVersion:"2025-06-18",appInfo:{name:"agent-hands activity-phase",version:"1"},appCapabilities:{}})
+    .then(()=>send({jsonrpc:"2.0",method:"ui/notifications/initialized",params:{}}))
+    .catch(()=>{})
+    .finally(()=>scheduleRefresh(100));
+})();
+</script>
+</body>
+</html>

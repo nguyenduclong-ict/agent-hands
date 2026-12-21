@@ -790,8 +790,8 @@ async fn oauth_gemini_flow_and_new_tools() {
     assert!(outline.to_string().contains("alpha"), "{outline}");
     let plan = device
         .call_tool(
-            "manage_plan",
-            &serde_json::json!({"action":"set","goal":"ship","steps":[{"title":"code","status":"in_progress"}]}),
+            "create_plan",
+            &serde_json::json!({"goal":"ship","steps":[{"title":"code","status":"in_progress"}]}),
         )
         .await
         .unwrap();
@@ -799,6 +799,51 @@ async fn oauth_gemini_flow_and_new_tools() {
     assert!(device.state_snapshot()["plans"]
         .to_string()
         .contains("ship"));
+
+    // Background task lifecycle: wait defaults to 30s and a short wait timeout
+    // returns the current output snapshot without requiring status/output polling.
+    #[cfg(windows)]
+    let wait_command = "echo start & ping 127.0.0.1 -n 4 > nul & echo late";
+    #[cfg(not(windows))]
+    let wait_command = "echo start; sleep 3; echo late";
+    let task = device
+        .call_tool(
+            "run_task",
+            &serde_json::json!({"command": wait_command}),
+        )
+        .await
+        .unwrap();
+    let task_id = task["task_id"].as_str().unwrap().to_string();
+    let timed = device
+        .call_tool(
+            "manage_task",
+            &serde_json::json!({
+                "action":"wait",
+                "task_id":task_id,
+                "wait_timeout_secs":1,
+                "poll_interval_ms":100
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(timed["wait_status"], "timeout", "{timed}");
+    assert_eq!(timed["status"], "running", "{timed}");
+    assert!(timed["output"].as_str().unwrap_or("").contains("start"), "{timed}");
+    assert!(timed["next_offset"].as_u64().unwrap_or(0) > 0, "{timed}");
+    let completed = device
+        .call_tool(
+            "manage_task",
+            &serde_json::json!({
+                "action":"wait",
+                "task_id":task_id,
+                "wait_timeout_secs":5,
+                "poll_interval_ms":100
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed["status"], "done", "{completed}");
+    assert!(completed["output"].as_str().unwrap_or("").contains("late"), "{completed}");
 
     // Alias dispatch + promote + send_input (unix cat).
     let promoted = device
@@ -924,10 +969,8 @@ async fn oauth_gemini_flow_and_new_tools() {
     );
 }
 
-/// MCP Apps UI: resources/list+read serve the plan/task widget,
-/// tools/list carries _meta.ui on manage_plan/manage_task/
-/// system_status, and plain tool calls are unchanged for clients
-/// that never render UI.
+/// MCP Apps UI: resources/list+read serve the Plan widget; render_plan
+/// carries _meta.ui while runtime tools stay plain.
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_apps_ui_resources_and_meta() {
     let dir = tempfile::tempdir().unwrap();
@@ -971,21 +1014,24 @@ async fn mcp_apps_ui_resources_and_meta() {
         Some(&key),
         r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
     );
-    assert!(list.contains("ui://agent-hands/plan-task.html"), "{list}");
-    assert!(list.contains("text/html;profile=mcp-app"), "{list}");
+    let list_json = body_json(&list);
+    assert!(
+        list_json["result"]["resources"]
+            .as_array()
+            .map(|items| items.is_empty())
+            .unwrap_or(false),
+        "ChatGPT MCP App resources must be disabled: {list}"
+    );
 
-    let read = post_mcp(
+    let disabled_read = post_mcp(
         port,
         Some(&key),
-        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agent-hands/plan-task.html"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agent-hands/activity-phase.html"}}"#,
     );
-    assert!(read.contains("ui/notifications/tool-result"), "{read}");
-    assert!(read.contains("tools/call"), "{read}");
     assert!(
-        read.contains("ui/notifications/size-changed") && read.contains("ResizeObserver"),
-        "widget reports its height to the host: {read}"
+        disabled_read.contains("Resource not found"),
+        "disabled UI resource must not be served: {disabled_read}"
     );
-    assert!(!read.contains("https://cdn"), "widget must be self-contained: {read}");
 
     let missing = post_mcp(
         port,
@@ -1001,25 +1047,22 @@ async fn mcp_apps_ui_resources_and_meta() {
     );
     let tools_json = body_json(&tools);
     let arr = tools_json["result"]["tools"].as_array().unwrap();
-    for name in ["manage_plan", "manage_task", "system_status"] {
-        let tool = arr.iter().find(|t| t["name"] == name).unwrap();
-        assert_eq!(
-            tool["_meta"]["ui"]["resourceUri"], "ui://agent-hands/plan-task.html",
-            "{name} missing _meta.ui: {tool}"
-        );
-        assert_eq!(
-            tool["_meta"]["openai/outputTemplate"], "ui://agent-hands/plan-task.html",
-            "{name} missing outputTemplate alias: {tool}"
+    for name in ["render_plan", "render_activity_phase", "activity_phase"] {
+        assert!(
+            arr.iter().all(|tool| tool["name"] != name),
+            "temporarily disabled UI tool leaked: {name}"
         );
     }
     let plain = arr.iter().find(|t| t["name"] == "read_file").unwrap();
     assert!(plain.get("_meta").is_none(), "read_file must stay plain: {plain}");
+    assert!(arr.iter().all(|t| t["name"] != "manage_plan"));
+    assert!(arr.iter().all(|t| t["name"] != "render_plan_task"));
 
-    // Plain tool call unchanged: text + structuredContent, no UI needed.
+    // Create the plan; ChatGPT rendering is temporarily disabled.
     let set = post_mcp(
         port,
         Some(&key),
-        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"manage_plan","arguments":{"action":"set","goal":"ship widget","steps":[{"title":"build","status":"done"},{"title":"test","status":"in_progress"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"create_plan","arguments":{"goal":"ship widget","steps":[{"title":"build","status":"done"},{"title":"test","status":"in_progress"}]}}}"#,
     );
     let set_json = body_json(&set);
     assert_eq!(set_json["result"]["isError"], false, "{set}");
@@ -1027,6 +1070,8 @@ async fn mcp_apps_ui_resources_and_meta() {
         set_json["result"]["structuredContent"]["plan"]["goal"], "ship widget",
         "{set}"
     );
+
+    // Plan state remains available as structured data while its ChatGPT UI is disabled.
     assert!(
         set_json["result"]["content"][0]["text"].as_str().unwrap().contains("ship widget"),
         "{set}"

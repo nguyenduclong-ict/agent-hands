@@ -1,5 +1,5 @@
 //! Per-principal session scratchpad (`session_memory`) and checklist
-//! (`manage_plan`). Scope is the authenticated principal
+//! (`plan`). Scope is the authenticated principal
 //! (`oauth:<client_id>` or `api-key`), not the MCP session: Gemini
 //! opens a new MCP session per tool-call batch, so per-session state
 //! would vanish between batches. In-memory only, 2 h idle TTL.
@@ -14,11 +14,14 @@ pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_PLAN_STEPS: usize = 25;
 pub const MAX_PLAN_FINDINGS: usize = 25;
+pub const MAX_ACTIVITY_EVENTS: usize = 24;
 
 #[derive(Default)]
 struct Scope {
     memory: HashMap<String, serde_json::Value>,
     plan: Option<serde_json::Value>,
+    activity: Option<serde_json::Value>,
+    activity_events: Vec<serde_json::Value>,
     last_touch: Option<Instant>,
 }
 
@@ -58,6 +61,8 @@ impl SessionStore {
         {
             scope.memory.clear();
             scope.plan = None;
+            scope.activity = None;
+            scope.activity_events.clear();
         }
         scope.last_touch = Some(Instant::now());
         f(scope)
@@ -174,9 +179,9 @@ impl SessionStore {
         self.with_scope(principal, |scope| scope.memory.clear())
     }
 
-    /// manage_plan {action: set|get|clear, goal?, steps?, findings?}
+    /// plan {action: set|get|clear, goal?, steps?, findings?}
     /// steps: [{title|text, status: pending|in_progress|done|skipped|failed, note?}]
-    pub fn plan_tool(
+    pub fn set_plan(
         &self,
         principal: &str,
         args: &serde_json::Value,
@@ -207,7 +212,7 @@ impl SessionStore {
                     .cloned()
                     .unwrap_or_default();
                 if raw_steps.len() > MAX_PLAN_STEPS {
-                    return Err(format!("manage_plan allows at most {MAX_PLAN_STEPS} steps"));
+                    return Err(format!("plan allows at most {MAX_PLAN_STEPS} steps"));
                 }
                 let mut steps = Vec::new();
                 for step in &raw_steps {
@@ -256,9 +261,7 @@ impl SessionStore {
                     })
                     .unwrap_or_default();
                 if findings.len() > MAX_PLAN_FINDINGS {
-                    return Err(format!(
-                        "manage_plan allows at most {MAX_PLAN_FINDINGS} findings"
-                    ));
+                    return Err(format!("plan allows at most {MAX_PLAN_FINDINGS} findings"));
                 }
                 let plan = serde_json::json!({
                     "goal": goal,
@@ -271,8 +274,209 @@ impl SessionStore {
                     serde_json::json!({"plan": plan})
                 }))
             }
+            other => Err(format!("Unknown plan action: {other} (set|get|clear)")),
+        }
+    }
+
+    /// Create a new plan. Plan rendering is intentionally separate.
+    pub fn create_plan(
+        &self,
+        principal: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.set_plan(principal, &serde_json::json!({
+            "action": "set",
+            "goal": args.get("goal").cloned().unwrap_or(serde_json::Value::String(String::new())),
+            "steps": args.get("steps").cloned().unwrap_or_else(|| serde_json::json!([])),
+            "findings": args.get("findings").cloned().unwrap_or_else(|| serde_json::json!([])),
+        }))
+    }
+
+    /// Update the existing plan. The complete plan is authoritative.
+    pub fn update_plan(
+        &self,
+        principal: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let exists = self.with_scope(principal, |scope| scope.plan.is_some());
+        if !exists {
+            return Err("No active plan to update; call create_plan first".into());
+        }
+        self.set_plan(
+            principal,
+            &serde_json::json!({
+                "action": "set",
+                "goal": args.get("goal").cloned().unwrap_or(serde_json::Value::Null),
+                "steps": args.get("steps").cloned().unwrap_or_else(|| serde_json::json!([])),
+                "findings": args.get("findings").cloned().unwrap_or_else(|| serde_json::json!([])),
+            }),
+        )
+    }
+
+    pub fn get_plan(&self, principal: &str) -> serde_json::Value {
+        self.with_scope(principal, |scope| serde_json::json!({"plan": scope.plan}))
+    }
+
+    pub fn clear_plan(&self, principal: &str) -> serde_json::Value {
+        self.with_scope(principal, |scope| {
+            let cleared = scope.plan.take().is_some();
+            serde_json::json!({"cleared": cleared})
+        })
+    }
+
+    fn current_running_activity(scope: &Scope) -> Option<serde_json::Value> {
+        scope
+            .activity_events
+            .iter()
+            .rev()
+            .find(|event| event["status"] == "running")
+            .cloned()
+    }
+
+    fn trim_activity_events(scope: &mut Scope) {
+        if scope.activity_events.len() > MAX_ACTIVITY_EVENTS {
+            let keep_from = scope.activity_events.len() - MAX_ACTIVITY_EVENTS;
+            scope.activity_events.drain(0..keep_from);
+        }
+    }
+
+    /// Automatically record a runtime tool call for Activity Phase UI.
+    /// This is internal agent state; the model does not need to call a tool.
+    pub fn activity_tool_start(
+        &self,
+        principal: &str,
+        tool: &str,
+        label: &str,
+        detail: &str,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.with_scope(principal, |scope| {
+            let event = serde_json::json!({
+                "id": id,
+                "tool": tool,
+                "status": "running",
+                "label": label.chars().take(200).collect::<String>(),
+                "detail": detail.chars().take(500).collect::<String>(),
+                "started_at": crate::util::fmt_ts(crate::util::now_unix()),
+            });
+            scope.activity_events.push(event);
+            Self::trim_activity_events(scope);
+            scope.activity = Self::current_running_activity(scope);
+        });
+        id
+    }
+
+    /// Complete an automatically tracked runtime tool call.
+    pub fn activity_tool_finish(
+        &self,
+        principal: &str,
+        id: &str,
+        success: bool,
+        detail: &str,
+    ) {
+        self.with_scope(principal, |scope| {
+            if let Some(event) = scope
+                .activity_events
+                .iter_mut()
+                .find(|event| event["id"].as_str() == Some(id))
+            {
+                event["status"] = serde_json::Value::String(
+                    if success { "done" } else { "failed" }.into(),
+                );
+                if !detail.trim().is_empty() {
+                    event["detail"] = serde_json::Value::String(
+                        detail.chars().take(500).collect(),
+                    );
+                }
+                event["completed_at"] =
+                    serde_json::Value::String(crate::util::fmt_ts(crate::util::now_unix()));
+            }
+            scope.activity = Self::current_running_activity(scope);
+        });
+    }
+
+    /// Snapshot used by the Activity Phase widget.
+    pub fn activity_snapshot(&self, principal: &str) -> serde_json::Value {
+        self.with_scope(principal, |scope| {
+            serde_json::json!({
+                "activity": scope.activity,
+                "events": scope.activity_events,
+            })
+        })
+    }
+
+    /// Activity phase lifecycle. Tool calls remain runtime operations;
+    /// this state only describes the current high-level phase.
+    pub fn activity_phase(
+        &self,
+        principal: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("start");
+        match action {
+            "start" => {
+                let label = args
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if label.is_empty() || label.chars().count() > 200 {
+                    return Err("activity_phase label must be 1..=200 chars".into());
+                }
+                Ok(self.with_scope(principal, |scope| {
+                    let activity = serde_json::json!({
+                        "status": "running",
+                        "label": label,
+                        "detail": args.get("detail").and_then(|v| v.as_str()).unwrap_or(""),
+                        "started_at": crate::util::fmt_ts(crate::util::now_unix()),
+                    });
+                    scope.activity = Some(activity.clone());
+                    serde_json::json!({"activity": activity})
+                }))
+            }
+            "update" => Ok(self.with_scope(principal, |scope| {
+                let Some(current) = scope.activity.as_mut() else {
+                    return serde_json::json!({"activity": null});
+                };
+                if let Some(detail) = args.get("detail").and_then(|v| v.as_str()) {
+                    current["detail"] =
+                        serde_json::Value::String(detail.chars().take(500).collect());
+                }
+                serde_json::json!({"activity": current})
+            })),
+            "complete" | "fail" => Ok(self.with_scope(principal, |scope| {
+                let mut activity = scope.activity.clone().unwrap_or_else(|| {
+                    serde_json::json!({
+                        "label": ""
+                    })
+                });
+                activity["status"] = serde_json::Value::String(
+                    if action == "complete" {
+                        "done"
+                    } else {
+                        "failed"
+                    }
+                    .into(),
+                );
+                activity["detail"] = serde_json::Value::String(
+                    args.get("detail")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(500)
+                        .collect(),
+                );
+                activity["completed_at"] =
+                    serde_json::Value::String(crate::util::fmt_ts(crate::util::now_unix()));
+                scope.activity = None;
+                serde_json::json!({"activity": activity})
+            })),
+            "get" => Ok(self.activity_snapshot(principal)),
             other => Err(format!(
-                "Unknown manage_plan action: {other} (set|get|clear)"
+                "Unknown activity_phase action: {other} (start|update|complete|fail|get)"
             )),
         }
     }
@@ -361,10 +565,42 @@ mod tests {
     }
 
     #[test]
+    fn automatic_activity_tracking_keeps_completed_events_and_current_running() {
+        let store = SessionStore::new();
+        let first = store.activity_tool_start(
+            "oauth:a",
+            "read_file",
+            "Đang đọc file",
+            "server.rs",
+        );
+        let second = store.activity_tool_start(
+            "oauth:a",
+            "grep",
+            "Đang tìm kiếm",
+            "activity_phase",
+        );
+        let snapshot = store.activity_snapshot("oauth:a");
+        assert_eq!(snapshot["events"].as_array().unwrap().len(), 2);
+        assert_eq!(snapshot["activity"]["id"], second);
+        assert_eq!(snapshot["activity"]["status"], "running");
+
+        store.activity_tool_finish("oauth:a", &first, true, "Đã đọc file");
+        let snapshot = store.activity_snapshot("oauth:a");
+        assert_eq!(snapshot["events"].as_array().unwrap().len(), 2);
+        assert_eq!(snapshot["activity"]["id"], second);
+
+        store.activity_tool_finish("oauth:a", &second, true, "Đã tìm thấy 3 kết quả");
+        let snapshot = store.activity_snapshot("oauth:a");
+        assert!(snapshot["activity"].is_null());
+        assert_eq!(snapshot["events"][0]["status"], "done");
+        assert_eq!(snapshot["events"][1]["detail"], "Đã tìm thấy 3 kết quả");
+    }
+
+    #[test]
     fn plan_validation_and_snapshot() {
         let store = SessionStore::new();
         let plan = store
-            .plan_tool(
+            .set_plan(
                 "oauth:a",
                 &serde_json::json!({
                     "action":"set","goal":"Ship it",
@@ -375,7 +611,7 @@ mod tests {
             .unwrap();
         assert_eq!(plan["plan"]["steps"][1]["status"], "in_progress");
         assert!(store
-            .plan_tool(
+            .set_plan(
                 "oauth:a",
                 &serde_json::json!({"action":"set","steps":[{"title":"x","status":"bogus"}]})
             )
@@ -384,7 +620,7 @@ mod tests {
             .map(|i| serde_json::json!({"title": format!("s{i}")}))
             .collect();
         assert!(store
-            .plan_tool(
+            .set_plan(
                 "oauth:a",
                 &serde_json::json!({"action":"set","steps":too_many})
             )
@@ -393,7 +629,7 @@ mod tests {
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0]["principal"], "oauth:a");
         store
-            .plan_tool("oauth:a", &serde_json::json!({"action":"clear"}))
+            .set_plan("oauth:a", &serde_json::json!({"action":"clear"}))
             .unwrap();
         assert!(store.plans_snapshot().is_empty());
     }

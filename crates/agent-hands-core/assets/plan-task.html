@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>agent-hands — plan & tasks</title>
+<title>agent-hands — plan</title>
 <style>
   :root{color-scheme:light dark;--text:#1b1b1b;--muted:#5d5d5d;--border:#d8d8d3;--accent:#0f6cbd;--danger:#b3261e;--ok:#107c41;--warn:#8a6100;--bg:transparent;--panel:rgba(127,127,127,.06)}
   @media (prefers-color-scheme:dark){:root{--text:#f0f0f0;--muted:#a8a8a8;--border:#3a3a3a;--accent:#4da3e8;--danger:#ff8a80;--ok:#5fc98a;--warn:#e0b34c}}
@@ -58,8 +58,6 @@
   <button id="refresh" title="Làm mới" aria-label="Làm mới">↻</button></div>
   <div id="content">
     <div id="plan"></div>
-    <div id="tool-calls"></div>
-    <div id="tasks"></div>
   </div>
 </div>
 <script>
@@ -88,29 +86,14 @@ async function callTool(name, args){
 }
 function esc(s){return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
 const MARKS = {done:["✓","done"], in_progress:["▶","doing"], failed:["✗","failed"], skipped:["–","todo"], pending:["○","todo"]};
-let killArmed = null;
-let lastTasks = null;
 let lastPlan = null;
-let lastToolCalls = null;
-let lastToolCallTotal = 0;
-let lastTaskTotal = 0;
-let expandedToolCalls = false;
-let expandedTasks = false;
 let hasPaintedData = false;
 
 function persistWidgetState(){
   const api = window.openai;
   if (!api || typeof api.setWidgetState !== "function") return;
   try {
-    api.setWidgetState({
-      privateContent: {
-        plan: lastPlan,
-        tasks: lastTasks,
-        tool_calls: lastToolCalls,
-        tool_call_total: lastToolCallTotal,
-        total: lastTaskTotal,
-      }
-    });
+    api.setWidgetState({privateContent: {plan: lastPlan}});
   } catch(e){}
 }
 
@@ -118,7 +101,7 @@ function persistWidgetState(){
 // refreshes often repeat the same data; re-assigning innerHTML makes the host
 // re-measure the iframe (height jump → layout flicker), so identical data is
 // a no-op and unchanged sections are never rebuilt.
-const rendered = { plan: "", "tool-calls": "", tasks: "" };
+const rendered = { plan: "" };
 function setSection(id, html){
   if (rendered[id] === html) return false;
   rendered[id] = html;
@@ -148,97 +131,27 @@ function renderPlan(data){
   hasPaintedData = true;
   persistWidgetState();
 }
-function renderToolCalls(data){
-  const calls = Array.isArray(data && data.tool_calls) ? data.tool_calls : [];
-  lastToolCalls = calls;
-  lastToolCallTotal = Number(data && data.tool_call_total) || calls.length;
-  if (!lastToolCallTotal) {
-    setSection("tool-calls", "");
-    return;
-  }
-  const visible = expandedToolCalls ? calls : calls.slice(0,3);
-  const rows = visible.map(c=>{
-    const statusClass = c.status === "ok" ? "done" : "failed";
-    const summary = c.summary || c.detail || "";
-    return "<div class='task'><span class='status-"+statusClass+"'>"+(c.status==="ok"?"✓":"✗")+"</span>"
-      + "<span class='cmd' title='"+esc(summary)+"'>"+esc(c.tool)+" · "+esc(summary)+"</span>"
-      + "<span class='small muted'>"+esc(c.time||"")+"</span></div>";
-  }).join("");
-  const toggle = "<button class='section-toggle' data-toggle='tool-calls' title='"+(expandedToolCalls?"Thu gọn":"Xem tất cả")+"'>"+(expandedToolCalls?"⌃":"⌄")+"</button>";
-  const html = "<section class='section'><div class='section-header'><span>⚡</span><h3 class='section-title'>Tool Calls</h3><span class='section-count'>("+lastToolCallTotal+")</span><span class='section-spacer'></span>"+toggle+"</div><div class='list-scroll'>"+rows+"</div></section>";
-  setSection("tool-calls", html);
-}
-function renderTasks(data){
-  const tasks = (data && (data.tasks || data.jobs)) || [];
-  lastTasks = tasks;
-  lastTaskTotal = Number(data && data.total) || tasks.length;
-  if (!lastTaskTotal) {
-    setSection("tasks", "");
-    return;
-  }
-  hasPaintedData = true;
-  const running = tasks.filter(t=>t.status === "running");
-  const visible = expandedTasks ? tasks : running;
-  const rows = visible.map(t=>{
-      const id = t.task_id || t.job_id || t.id || "";
-      const kill = t.status === "running"
-        ? "<button class='danger' data-kill='"+esc(id)+"'>"+(killArmed===id?"Chắc chắn kill?":"Kill")+"</button>" : "";
-      return "<div class='task'><span class='status-"+esc(t.status)+"'>"+esc(t.status)+"</span>"
-        + "<span class='cmd' title='"+esc(t.command || t.label || id)+"'>"+esc(t.command || t.label || id)+"</span>" + kill + "</div>";
-    }).join("");
-  const body = visible.length ? rows : "<p class='muted small' style='padding:8px 0'>Không có task đang chạy.</p>";
-  const toggle = "<button class='section-toggle' data-toggle='tasks' title='"+(expandedTasks?"Thu gọn":"Xem tất cả")+"'>"+(expandedTasks?"⌃":"⌄")+"</button>";
-  const html = "<section class='section'><div class='section-header'><span>≡</span><h3 class='section-title'>Tasks</h3><span class='section-count'>("+lastTaskTotal+")</span><span class='section-spacer'></span>"+toggle+"</div><div class='list-scroll'>"+body+"</div></section>";
-  if (!setSection("tasks", html)) return;
-  persistWidgetState();
-  document.getElementById("tasks").querySelectorAll("[data-kill]").forEach(b=>b.onclick=async()=>{
-    const id = b.dataset.kill;
-    if (killArmed !== id) { killArmed = id; refresh(false); return; }
-    killArmed = null;
-    try { await callTool("manage_task", {action:"kill", task_id:id}); } catch(e){}
-    refresh(true);
-  });
-}
+// Tool calls and background tasks belong to Activity Phase, not the Plan UI.
+function renderToolCalls(){ return; }
+function renderTasks(){ return; }
 function renderResult(data){
   if (!data || typeof data !== "object") return;
-  hasPaintedData = true;
-  if ("plan" in data || "cleared" in data) renderPlan(data);
-  if (data.tasks || data.jobs || "total" in data) renderTasks(data);
-  if (data.tool_calls || "tool_call_total" in data) renderToolCalls(data);
-  if (data.device_name || data.agent_name) {
-    const machine = document.getElementById("machine");
-    const text = (data.device_name||data.agent_name) + " · " + (data.os||"") + " · RAM trống " +
-      Math.round((data.ram_available_mb||0)/1024) + " GB · tasks chạy: " + (data.running_tasks ?? data.running_jobs ?? 0);
-    if (machine.textContent !== text) machine.textContent = text;
+  if ("plan" in data || "cleared" in data) {
+    hasPaintedData = true;
+    renderPlan(data);
+    persistWidgetState();
+    scheduleSizeReport();
   }
-  persistWidgetState();
-  scheduleSizeReport();
 }
-// Load plan + tasks in parallel and paint once. The old code awaited them
-// one after another, so the card grew in two visible steps.
-function refresh(fetchAll){
-  if (fetchAll) {
-    return callTool("render_plan_task", {}).then(data=>{
-      renderPlan(data);
-      renderToolCalls(data);
-      renderTasks(data);
-      scheduleSizeReport();
-    }).catch(()=>{});
-  }
-  // re-render the kill-armed state from the last known tasks (no refetch)
-  if (lastTasks) renderTasks({tasks: lastTasks});
-  return Promise.resolve();
+function refresh(){
+  return callTool("render_plan", {}).then(data=>{
+    renderPlan(data);
+    hasPaintedData = true;
+    persistWidgetState();
+    scheduleSizeReport();
+  }).catch(()=>{});
 }
-document.getElementById("refresh").onclick = ()=>refresh(true);
-document.addEventListener("click", ev=>{
-  const button = ev.target.closest("[data-toggle]");
-  if (!button) return;
-  if (button.dataset.toggle === "tool-calls") expandedToolCalls = !expandedToolCalls;
-  if (button.dataset.toggle === "tasks") expandedTasks = !expandedTasks;
-  renderToolCalls({tool_calls:lastToolCalls, tool_call_total:lastToolCallTotal});
-  renderTasks({tasks:lastTasks, total:lastTaskTotal});
-  scheduleSizeReport();
-});
+document.getElementById("refresh").onclick = refresh;
 
 window.addEventListener("message", ev=>{
   const msg = ev.data;
@@ -288,20 +201,12 @@ if (typeof ResizeObserver !== "undefined") {
   observer.observe(document.getElementById("root"));
 }
 
-// Handshake, then pull current plan/tasks so the widget is useful
-// even when opened from system_status.
-// Paint cached/current data before the handshake completes. This prevents the
-// loading -> data transition from changing the card geometry on every remount.
+// Paint the cached authoritative plan before the host handshake completes.
 (function paintCachedState(){
   const api = window.openai;
   const state = api && api.widgetState;
   const cached = state && state.privateContent;
-  if (cached) {
-    if (cached.plan) renderPlan({plan: cached.plan});
-    if (cached.tasks) renderTasks({tasks: cached.tasks});
-    if (cached.tool_calls) renderToolCalls({tool_calls: cached.tool_calls, tool_call_total: cached.tool_call_total});
-    if (cached.total != null) renderTasks({tasks: cached.tasks || [], total: cached.total});
-  }
+  if (cached && cached.plan) renderPlan({plan: cached.plan});
   if (api && api.toolOutput) renderResult(api.toolOutput);
 })();
 
@@ -314,7 +219,7 @@ request("ui/initialize", {
   .finally(()=>{
     // The render tool already supplied authoritative data. Only bootstrap
     // from the data tools when this widget was opened without a snapshot.
-    if (!hasPaintedData) refresh(true);
+    if (!hasPaintedData) refresh();
   });
 </script>
 </body>

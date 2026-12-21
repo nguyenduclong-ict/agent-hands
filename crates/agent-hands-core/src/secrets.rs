@@ -6,7 +6,6 @@
 //! data dir. This fallback is DEV-ONLY and the UI/README say so plainly.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Secrets {
