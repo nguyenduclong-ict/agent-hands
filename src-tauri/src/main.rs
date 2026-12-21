@@ -180,13 +180,8 @@ fn set_default_project(state: State<AppState>, id: Option<String>) -> Result<(),
 }
 
 #[tauri::command]
-fn rotate_owner_password(state: State<AppState>) -> String {
-    state.device.rotate_owner_password()
-}
-
-#[tauri::command]
-fn dismiss_owner_password(state: State<AppState>) {
-    state.device.dismiss_owner_password()
+fn cancel_pairing(state: State<AppState>, id: String) {
+    state.device.cancel_pairing(&id)
 }
 
 #[tauri::command]
@@ -320,8 +315,7 @@ fn main() {
             remove_project,
             set_project_trust,
             set_default_project,
-            rotate_owner_password,
-            dismiss_owner_password,
+            cancel_pairing,
             revoke_oauth_client,
             create_manual_oauth_client,
             resolve_approval,

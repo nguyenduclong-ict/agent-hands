@@ -390,11 +390,8 @@ impl DeviceAgent {
         self.persist_config(&cfg)
     }
 
-    pub fn rotate_owner_password(&self) -> String {
-        self.oauth.rotate_owner_password()
-    }
-    pub fn dismiss_owner_password(&self) {
-        self.oauth.dismiss_owner_password();
+    pub fn cancel_pairing(&self, id: &str) {
+        self.oauth.cancel_pairing(id);
     }
     pub fn revoke_oauth_client(&self, client_id: &str) -> Result<(), String> {
         self.oauth.revoke_client(client_id)
@@ -616,7 +613,7 @@ impl DeviceAgent {
     /// Validation runs BEFORE the brute-force lock check: a correct
     /// API key / OAuth token always passes (and clears the bucket),
     /// even while locked — otherwise discovery probes from
-    /// Gemini/ChatGPT plus a couple of wrong owner passwords would
+    /// Gemini/ChatGPT plus a couple of wrong tokens would
     /// lock out the legitimate client too. Only a presented token
     /// that matches neither credential counts as a failure;
     /// missing/malformed Authorization (discovery probes) never
@@ -2229,8 +2226,7 @@ impl DeviceAgent {
                 } else {
                     format!("https://{}/mcp", cfg.hostname.trim())
                 },
-                "owner_password_once": self.oauth.owner_password_once(),
-                "owner_password_set": true,
+                "pending_pairings": self.oauth.pairings_snapshot(),
                 "clients": self.oauth.clients_snapshot(),
             },
             "plans": self.sessions.plans_snapshot(),

@@ -624,12 +624,15 @@ async fn oauth_authorize_get(
         .oauth
         .validate_authorize(&authorize_params(&params), &resource, &issuer)
     {
-        Ok(req) => (
-            StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            crate::oauth::authorize_page(&req, None),
-        )
-            .into_response(),
+        Ok(req) => {
+            let pairing_id = device.oauth.create_pairing(req.clone());
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                crate::oauth::authorize_page(&req, &pairing_id, None),
+            )
+                .into_response()
+        }
         Err(failure) => {
             record_oauth_failure(&device, "oauth_authorize_failure", &failure.history);
             if failure.status == 302 {
@@ -690,8 +693,9 @@ async fn oauth_authorize_post(
                 .into_response();
         }
     };
-    let password = form.get("owner_password").cloned().unwrap_or_default();
-    match device.oauth.approve(&req, &password) {
+    let pairing_id = form.get("pairing_id").cloned().unwrap_or_default();
+    let pairing_code = form.get("pairing_code").cloned().unwrap_or_default();
+    match device.oauth.approve(&req, &pairing_id, &pairing_code) {
         Ok(url) => (StatusCode::FOUND, [(axum::http::header::LOCATION, url)], "").into_response(),
         Err(e) => {
             record_oauth_failure(
@@ -705,7 +709,8 @@ async fn oauth_authorize_post(
                 [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
                 crate::oauth::authorize_page(
                     &req,
-                    Some("Sai owner password. Xem lại trong app agent-hands, tab Kết nối."),
+                    &pairing_id,
+                    Some("Mã ghép nối chưa đúng hoặc đã hết hạn. Xem mã trong app agent-hands, tab Kết nối; nếu mã đã bị hủy, hãy kết nối lại trong Gemini/ChatGPT."),
                 ),
             )
                 .into_response()

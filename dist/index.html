@@ -176,6 +176,7 @@
     </div>
     <div id="d-cloudflared"></div>
     <div id="d-approvals"></div>
+    <div id="d-pairings"></div>
     <div id="d-plans"></div>
     <h3>Điều khiển</h3>
     <div class="row">
@@ -256,14 +257,14 @@
     <div class="muted small">Dùng để tạo link xem file trong chat. Xoay key làm link cũ mất hiệu lực ngay.</div>
 
     <h3>Gemini web / ChatGPT (OAuth)</h3>
-    <div class="notice info"><b>Gemini:</b> thêm custom connector, dán MCP URL dưới đây, <b>để trống Client ID / Client Secret</b> — Gemini tự đăng ký (DCR). <b>ChatGPT:</b> vào chatgpt.com/plugins → Add custom MCP server, dán cùng MCP URL, chọn OAuth và để trống client credentials. Trang cho phép sẽ hỏi <b>owner password</b> ở dưới (không phải mật khẩu Google/OpenAI). Mỗi hostname chỉ gắn một connector Gemini; thêm connector thứ hai trên cùng hostname có thể gây lỗi 401.</div>
+    <div class="notice info"><b>Gemini:</b> thêm custom connector, dán MCP URL dưới đây, <b>để trống Client ID / Client Secret</b> — Gemini tự đăng ký (DCR). <b>ChatGPT:</b> vào chatgpt.com/plugins → Add custom MCP server, dán cùng MCP URL, chọn OAuth và để trống client credentials. Trang cho phép sẽ hỏi <b>mã ghép nối 6 số</b> hiện ở mục Yêu cầu kết nối đang chờ bên dưới (mã sống 5 phút, dùng một lần). Mỗi hostname chỉ gắn một connector Gemini; thêm connector thứ hai trên cùng hostname có thể gây lỗi 401.</div>
     <label>MCP URL cho Gemini / ChatGPT</label>
     <div class="row">
       <input type="text" id="g-mcp-url" class="grow mono" readonly>
       <button class="btn secondary" data-action="copy-gemini-url">Copy</button>
     </div>
-    <label>Owner password</label>
-    <div id="g-owner"></div>
+    <h3>Yêu cầu kết nối đang chờ</h3>
+    <div id="g-pairings"></div>
     <label>Project mặc định (client không gửi cwd, ví dụ Gemini/ChatGPT, sẽ làm việc ở đây)</label>
     <select id="g-default-project"></select>
     <h3>Client thủ công (Gemini)</h3>
@@ -453,7 +454,7 @@ const mockState = {
   ],
   global_mcp_servers:[{name:"playwright",transport:"stdio"}],
   default_project_id:"video-tools",
-  oauth:{mcp_url:"https://device1.example.com/mcp",owner_password_once:"ah-owner-MOCK-MOCK-MOCK",owner_password_set:true,
+  oauth:{mcp_url:"https://device1.example.com/mcp",pending_pairings:[{id:"ah-pair-MOCK",client_name:"Gemini (MOCK)",code:"482913",expires_in_secs:247}],
     clients:[{client_id:"gemini-mock-1",name:"Gemini (MOCK)",approved_at:1797700000,last_used_at:1797700800,redirect_uris:["https://oauth-redirect.googleusercontent.com/r/mock"]}]},
   plans:[{principal:"oauth:gemini-mock-1",plan:{goal:"Render tập mới (MOCK)",steps:[
     {title:"Đọc storyboard",status:"done",note:""},{title:"Render chunk 8/14",status:"in_progress",note:"GPU bận"},
@@ -576,8 +577,7 @@ async function call(cmd, args){
     if(cmd==="remove_project"){mockState.projects=mockState.projects.filter(p=>p.id!==args.id);return null;}
     if(cmd==="set_project_trust"){const p=mockState.projects.find(p=>p.id===args.id);if(p)p.trusted=args.trusted;return null;}
     if(cmd==="set_default_project"){mockState.default_project_id=args.id;return null;}
-    if(cmd==="rotate_owner_password"){mockState.oauth.owner_password_once="ah-owner-MOCK-NEW-MOCK";return mockState.oauth.owner_password_once;}
-    if(cmd==="dismiss_owner_password"){mockState.oauth.owner_password_once=null;return null;}
+    if(cmd==="cancel_pairing"){mockState.oauth.pending_pairings=mockState.oauth.pending_pairings.filter(p=>p.id!==args.id);return null;}
     if(cmd==="revoke_oauth_client"){mockState.oauth.clients=mockState.oauth.clients.filter(c=>c.client_id!==args.clientId);return null;}
     if(cmd==="create_manual_oauth_client"){
       const uri=(args.redirectUri||"").trim();
@@ -704,19 +704,19 @@ function renderProjects(s){
 }
 
 function renderOAuth(s){
-  const oauth=s.oauth||{mcp_url:"",owner_password_once:null,clients:[]};
+  const oauth=s.oauth||{mcp_url:"",pending_pairings:[],clients:[]};
   document.getElementById("g-mcp-url").value=oauth.mcp_url||"";
-  const owner=document.getElementById("g-owner");
-  if(oauth.owner_password_once){
-    owner.innerHTML='<div class="row"><input type="text" class="grow mono" readonly value="'+esc(oauth.owner_password_once)+'">'
-      +'<button class="btn secondary" data-action="copy-owner-password">Copy</button>'
-      +'<button class="btn secondary" data-action="dismiss-owner-password">Đã lưu, ẩn đi</button>'
-      +'<button class="btn danger" data-action="rotate-owner-password">Đổi</button></div>'
-      +'<div class="muted small">Mật khẩu chỉ hiện một lần. Lưu lại ngay; mất thì bấm Đổi để sinh mật khẩu mới (client/token đã cấp không bị thu hồi).</div>';
-  } else {
-    owner.innerHTML='<div class="row"><span class="muted">Đã đặt (chỉ lưu bản hash, không xem lại được). Mất mật khẩu thì bấm Đổi để sinh mới — client/token đã cấp không bị thu hồi.</span>'
-      +'<button class="btn danger" data-action="rotate-owner-password">Đổi</button></div>';
-  }
+  const pairings=oauth.pending_pairings||[];
+  const pairingHtml=pairings.length
+    ? pairings.map(p=>'<div class="card" style="margin-bottom:10px;border:2px solid #b58900;padding:12px;border-radius:8px;background:#fff8e1"><div class="row"><b>'+esc(p.client_name||"Ứng dụng AI")+'</b>'
+      +'<span class="muted small">đang chờ nhập mã · còn '+Math.floor(p.expires_in_secs/60)+':'+String(p.expires_in_secs%60).padStart(2,"0")+'</span><span class="spacer"></span>'
+      +'<button class="btn danger small" data-action="cancel-pairing" data-id="'+esc(p.id)+'">Hủy yêu cầu</button></div>'
+      +'<div class="mono" style="font-size:40px;letter-spacing:10px;font-weight:700;margin:8px 0">'+esc(p.code)+'</div>'
+      +'<div class="muted small">Nhập mã này vào trang cho phép kết nối của Gemini/ChatGPT. Mã dùng một lần, sai 5 lần sẽ bị hủy.</div></div>').join("")
+    : '<div class="muted">Chưa có yêu cầu nào. Khi Gemini/ChatGPT mở trang cho phép kết nối, mã 6 số sẽ hiện ở đây.</div>';
+  document.getElementById("g-pairings").innerHTML=pairingHtml;
+  document.getElementById("d-pairings").innerHTML=pairings.length
+    ? "<h3>Yêu cầu kết nối đang chờ</h3>"+pairingHtml : "";
   const sel=document.getElementById("g-default-project");
   if(document.activeElement!==sel){
     const registered=(s.projects||[]).filter(p=>p.registered);
@@ -1054,13 +1054,7 @@ document.addEventListener("click",e=>{
   else if(d.action==="project-remove") removeProject(d.id);
   else if(d.action==="project-register") addProject(d.path,"");
   else if(d.action==="copy-gemini-url") copyText(document.getElementById("g-mcp-url").value,"MCP URL");
-  else if(d.action==="copy-owner-password") copyText((state.oauth||{}).owner_password_once||"","owner password");
-  else if(d.action==="dismiss-owner-password") call("dismiss_owner_password").then(()=>refresh());
-  else if(d.action==="rotate-owner-password"){
-    if(confirm("Đổi owner password? Mật khẩu mới hiện một lần. Client/token OAuth đã cấp không bị thu hồi."))
-      call("rotate_owner_password").then(()=>{toast("Đã sinh owner password mới — lưu lại ngay");refresh();})
-      .catch(err=>toast("Lỗi: "+err));
-  }
+  else if(d.action==="cancel-pairing") call("cancel_pairing",{id:d.id}).then(()=>refresh());
   else if(d.action==="create-manual-client"){
     const uri=document.getElementById("g-manual-redirect").value.trim();
     if(!uri){toast("Dán redirect URI từ Gemini trước đã");return;}
