@@ -2011,38 +2011,12 @@ impl DeviceAgent {
                     .or_else(|| args.get("job_id"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
+                if !matches!(action.as_str(), "wait" | "send_input" | "kill") {
+                    return Err(format!(
+                        "Unsupported manage_task action: {action}. Use action=wait for task status/output; list, status, and output polling are not supported."
+                    ));
+                }
                 match action.as_str() {
-                    "list" => {
-                        let limit = args
-                            .get("limit")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(50)
-                            .clamp(1, 200) as usize;
-                        let offset =
-                            args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let status = args.get("status").and_then(|v| v.as_str());
-                        let (tasks, total) = self.jobs.list_page(limit, offset, status);
-                        let page_len = tasks.len();
-                        Ok(serde_json::json!({
-                            "tasks": tasks,
-                            "jobs": tasks,
-                            "total": total,
-                            "limit": limit,
-                            "offset": offset,
-                            "has_more": offset + page_len < total,
-                        }))
-                    }
-                    "status" => {
-                        let id = task_id.ok_or("Missing string argument: task_id")?;
-                        let rec = self
-                            .jobs
-                            .get(&id)
-                            .ok_or_else(|| format!("Unknown task_id: {id}"))?;
-                        let mut value = serde_json::to_value(&rec).map_err(|e| e.to_string())?;
-                        value["task_id"] = serde_json::json!(rec.id);
-                        value["job_id"] = serde_json::json!(rec.id);
-                        Ok(value)
-                    }
                     "wait" => {
                         let id = task_id.ok_or("Missing string argument: task_id")?;
                         let timeout_secs = args
@@ -2098,11 +2072,6 @@ impl DeviceAgent {
                             tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
                         }
                     }
-                    "output" => {
-                        let id = task_id.ok_or("Missing string argument: task_id")?;
-                        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-                        self.jobs.output(&id, offset)
-                    }
                     "send_input" => {
                         let id = task_id.ok_or("Missing string argument: task_id")?;
                         let input = get_str("input")?;
@@ -2143,7 +2112,7 @@ impl DeviceAgent {
                         }))
                     }
                     other => Err(format!(
-                        "Unknown manage_task action: {other} (list|status|wait|output|send_input|kill)"
+                        "Unknown manage_task action: {other} (wait|send_input|kill)"
                     )),
                 }
             }

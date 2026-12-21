@@ -68,6 +68,10 @@ jobs:
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
+            ### What's new in v0.6.9
+            - **Wait-only background task observation**: manage_task now exposes only wait, send_input, and kill. Task status/output polling via list, status, or output is rejected, preventing ChatGPT from repeatedly polling a running task instead of waiting server-side.
+            - **Invalid task IDs fail fast**: manage_task action=wait returns an explicit error for an unknown task ID.
+
             ### What's new in v0.6.8
             - **OAuth revoke confirmation**: Connected OAuth clients now require
               an explicit confirmation dialog before credentials are revoked.

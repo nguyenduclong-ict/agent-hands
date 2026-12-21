@@ -814,6 +814,33 @@ async fn oauth_gemini_flow_and_new_tools() {
         .await
         .unwrap();
     let task_id = task["task_id"].as_str().unwrap().to_string();
+
+    // Task observation is intentionally wait-only; legacy polling actions must fail.
+    for action in ["list", "status", "output"] {
+        let err = device
+            .call_tool(
+                "manage_task",
+                &serde_json::json!({"action": action, "task_id": task_id}),
+            )
+            .await
+            .expect_err("legacy polling action must be rejected");
+        assert!(err.to_string().contains("not supported"), "{err}");
+    }
+
+    // Unknown task IDs must fail instead of creating a polling loop.
+    let err = device
+        .call_tool(
+            "manage_task",
+            &serde_json::json!({
+                "action":"wait",
+                "task_id":"00000000-0000-0000-0000-000000000000",
+                "wait_timeout_secs":1
+            }),
+        )
+        .await
+        .expect_err("unknown task_id must fail");
+    assert!(err.to_string().contains("Unknown task_id"), "{err}");
+
     let timed = device
         .call_tool(
             "manage_task",
@@ -873,22 +900,21 @@ async fn oauth_gemini_flow_and_new_tools() {
             )
             .await
             .unwrap();
-        let mut out = String::new();
-        for _ in 0..40 {
-            let v = device
-                .call_tool(
-                    "manage_task",
-                    &serde_json::json!({"action":"output","job_id":task_id}),
-                )
-                .await
-                .unwrap();
-            out = v["output"].as_str().unwrap_or("").to_string();
-            if v["status"] != "running" {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert!(out.contains("ping-stdin"), "send_input echo: {out}");
+        let out = device
+            .call_tool(
+                "manage_task",
+                &serde_json::json!({
+                    "action":"wait",
+                    "task_id":task_id,
+                    "wait_timeout_secs":5,
+                    "poll_interval_ms":100
+                }),
+            )
+            .await
+            .unwrap();
+        let output = out["output"].as_str().unwrap_or("");
+        assert_eq!(out["status"], "done", "{out}");
+        assert!(output.contains("ping-stdin"), "send_input echo: {output}");
         let slow = device
             .call_tool(
                 "run_command",
