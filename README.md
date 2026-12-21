@@ -35,10 +35,8 @@ with tag-triggered CD releases.
 ## Connect Gemini web / ChatGPT
 
 1. In the app, tab **Kết nối → Gemini web / ChatGPT (OAuth)**: copy the MCP URL
-   (`https://<hostname>/mcp`) and note the **owner password** (shown
-   once when generated/rotated; only its hash is stored — if you lose
-   it, press **Đổi** to mint a new one; already-issued clients/tokens
-   are not revoked by rotating).
+   (`https://<hostname>/mcp`). There is no owner password: each
+   connect request shows a fresh 6-digit pairing code in the app.
 2. In Gemini, add a custom connector with that URL and **leave
    Client ID / Client Secret empty** — Gemini registers itself via
    DCR (RFC 7591), then redirects to this app's `/authorize` page.
@@ -47,8 +45,10 @@ with tag-triggered CD releases.
    client credentials empty — ChatGPT registers via DCR too and
    uses its stable redirect URI (this server returns the RFC 9207
    `iss` parameter ChatGPT requires for it).
-3. Enter the owner password there (it is *not* your Google/OpenAI
-   password). The client receives an access token (1 h) + rotating
+3. The app's tab **Kết nối → Yêu cầu kết nối đang chờ** now shows a
+   6-digit pairing code for that request (5-minute, single-use,
+   cancelled after 5 wrong entries); type it into the authorize
+   page. The client receives an access token (1 h) + rotating
    refresh token; revoke a client any time in tab Kết nối.
 4. Pick a **default project** in the same tab: Gemini/ChatGPT send
    no cwd, so cwd-less calls land in that project.
@@ -75,7 +75,7 @@ crates/agent-hands-core/  testable core, no GUI dependency
   diagnostics.rs OS/CPU/RAM/disk/GPU/cloudflared/ffmpeg/node probes
   config.rs      config.json (no secrets), validation, rename migration
   uploads.rs     resumable chunked binary uploads (SHA-256, atomic replace)
-  oauth.rs       OAuth 2.1: DCR, authorize (owner password), PKCE, refresh rotation
+  oauth.rs       OAuth 2.1: DCR, authorize (6-digit pairing code), PKCE, refresh rotation
   session.rs     session_memory + manage_plan, scoped per client principal
   outline.rs     code_outline deterministic symbol scanner
   execute.rs     Code Mode: Rhai sandbox, tools.* + gather + mem.*
@@ -103,8 +103,9 @@ wins, jobs left `running` at startup are marked `interrupted`.
   (`oauth-redirect{,-sandbox,-test}.googleusercontent.com`, `/r/` or
   `/a/` paths), PKCE S256 is mandatory, codes are single-use (burned
   on presentation), refresh tokens rotate and reuse revokes the whole
-  token family. Only SHA-256 hashes of secrets/codes/tokens and the
-  owner password are stored (`oauth.json`, atomic write, 0600).
+  token family. Only SHA-256 hashes of secrets/codes/tokens are
+  stored (`oauth.json`, atomic write, 0600); pairing codes are
+  RAM-only and never persisted.
 - API key + Cloudflare token: Windows Credential Manager on Windows;
   on Linux dev a `secrets.dev.json` with 0600 permissions, labelled DEV-ONLY
   in the UI. Secrets are never logged; history args are redacted.

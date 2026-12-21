@@ -487,7 +487,8 @@ async fn oauth_gemini_flow_and_new_tools() {
         "public client: {client}"
     );
 
-    // Authorize page + wrong owner password + approve.
+    // Authorize page creates a pairing; wrong code, then approve
+    // with the 6-digit code shown in the app snapshot.
     let verifier = "test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
     let challenge = agent_hands_core::oauth::pkce_challenge(verifier);
     let redirect = "https://oauth-redirect.googleusercontent.com/r/test";
@@ -496,24 +497,18 @@ async fn oauth_gemini_flow_and_new_tools() {
         agent_hands_core::oauth::percent_encode(redirect)
     );
     let page = http_req(port, "GET", &format!("/authorize?{authorize_qs}"), "", "");
-    assert!(page.contains("Owner password"), "{page}");
-    let owner = device.state_snapshot()["oauth"]["owner_password_once"]
-        .as_str()
-        .expect("owner password shown once")
-        .to_string();
-    let form = |password: &str| {
-        format!(
-            "client_id={client_id}&redirect_uri={}&code_challenge={challenge}&state=xyz&owner_password={}",
-            agent_hands_core::oauth::percent_encode(redirect),
-            agent_hands_core::oauth::percent_encode(password)
-        )
-    };
+    assert!(page.contains("Mã ghép nối"), "{page}");
+    let pairing_id = page.split("name=\"pairing_id\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let pairing_code = device.state_snapshot()["oauth"]["pending_pairings"][0]["code"].as_str().expect("pairing code in snapshot").to_string();
+    assert_eq!(pairing_code.len(), 6);
+    let wrong_code = if pairing_code == "000000" { "111111" } else { "000000" };
+    let form = |code: &str| format!("client_id={client_id}&redirect_uri={}&code_challenge={challenge}&state=xyz&pairing_id={pairing_id}&pairing_code={code}", agent_hands_core::oauth::percent_encode(redirect));
     let wrong = http_req(
         port,
         "POST",
         "/authorize",
         "Content-Type: application/x-www-form-urlencoded\r\n",
-        &form("wrong-password"),
+        &form(wrong_code),
     );
     assert!(wrong.contains("401"), "{wrong}");
     let approved = http_req(
@@ -521,7 +516,7 @@ async fn oauth_gemini_flow_and_new_tools() {
         "POST",
         "/authorize",
         "Content-Type: application/x-www-form-urlencoded\r\n",
-        &form(&owner),
+        &form(&pairing_code),
     );
     assert!(approved.contains("302"), "{approved}");
     let location = approved
@@ -675,12 +670,10 @@ async fn oauth_gemini_flow_and_new_tools() {
         agent_hands_core::oauth::percent_encode(manual_redirect)
     );
     let manual_page = http_req(port, "GET", &format!("/authorize?{manual_qs}"), "", "");
-    assert!(manual_page.contains("Owner password"), "{manual_page}");
-    let manual_form = format!(
-        "client_id={manual_id}&redirect_uri={}&code_challenge={challenge}&state=m1&owner_password={}",
-        agent_hands_core::oauth::percent_encode(manual_redirect),
-        agent_hands_core::oauth::percent_encode(&owner)
-    );
+    assert!(manual_page.contains("Mã ghép nối"), "{manual_page}");
+    let manual_pairing_id = manual_page.split("name=\"pairing_id\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let manual_pairing_code = device.state_snapshot()["oauth"]["pending_pairings"][0]["code"].as_str().unwrap().to_string();
+    let manual_form = format!("client_id={manual_id}&redirect_uri={}&code_challenge={challenge}&state=m1&pairing_id={manual_pairing_id}&pairing_code={manual_pairing_code}", agent_hands_core::oauth::percent_encode(manual_redirect));
     let manual_approved = http_req(
         port,
         "POST",
@@ -718,7 +711,7 @@ async fn oauth_gemini_flow_and_new_tools() {
     assert!(manual_list.contains("manage_task"), "{manual_list}");
 
     // OAuth failures land in history with sanitized reasons and
-    // never carry secret/code/token/password values.
+    // never carry secret/code/token/pairing-code values.
     let details: Vec<String> = device
         .history
         .list(200)
@@ -729,7 +722,7 @@ async fn oauth_gemini_flow_and_new_tools() {
     for expected in [
         "oauth_register_failure: invalid_redirect_uri host=evil.example.com path=/r/x",
         "oauth_register_failure: invalid_redirect_uri host=chatgpt.com path=/other",
-        "oauth_authorize_failure: access_denied wrong_owner_password",
+        "oauth_authorize_failure: access_denied pairing_code_wrong",
         "oauth_authorize_failure: unsupported_response_type",
         "oauth_token_failure: invalid_grant refresh_reuse_family_revoked",
     ] {
@@ -738,7 +731,7 @@ async fn oauth_gemini_flow_and_new_tools() {
             "missing history {expected}: {details:?}"
         );
     }
-    for secret in [&manual_secret, &owner, &manual_access, &code] {
+    for secret in [&manual_secret, &pairing_code, &manual_access, &code] {
         assert!(
             details.iter().all(|d| !d.contains(secret.as_str())),
             "secret value must never reach history: {details:?}"

@@ -197,7 +197,7 @@ boss duyệt.
   identifier Tauri giữ `com.muse.agent` để nâng cấp tại chỗ.
 - **Auth hai đường**: Bearer API key (client MCP thường) + OAuth 2.1
   cho Gemini web (discovery, DCR RFC 7591 chỉ redirect Google,
-  authorize bằng owner password riêng chỉ lưu hash, PKCE S256,
+  authorize bằng mã ghép nối 6 số mỗi lần connect (5 phút, dùng một lần, sai 5 lần hủy, chỉ ở RAM), PKCE S256,
   access 1h + refresh rotation/reuse thu hồi family, revoke trong
   UI). Principal `api-key`/`oauth:<client_id>` vào history.
 - **28 tool canonical** (danh sách đầy đủ trong README): thêm
