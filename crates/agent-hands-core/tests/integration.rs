@@ -1,0 +1,732 @@
+use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode};
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+fn http(port: u16, request: &str) -> String {
+    // Server binds asynchronously; retry connect briefly instead of
+    // racing it (flaky ConnectionRefused on CI).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut stream = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => break s,
+            Err(e) if std::time::Instant::now() < deadline => {
+                let _ = e;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => panic!("connect to test server failed: {e}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn post_mcp(port: u16, key: Option<&str>, payload: &str) -> String {
+    let auth = key
+        .map(|k| format!("Authorization: Bearer {k}\r\n"))
+        .unwrap_or_default();
+    http(
+        port,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_tools_list_and_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("hello.txt"), "xin chao boss").unwrap();
+
+    let device = DeviceAgent::new(dir.path().join("data"));
+    // Pick a free port.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    device
+        .save_permissions(
+            PermissionMode::Normal,
+            vec![root.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    device
+        .save_connection(
+            "test-device".into(),
+            port,
+            String::new(),
+            TunnelMode::BehindSharedTunnel,
+            "127.0.0.1".into(),
+        )
+        .await
+        .unwrap();
+    server::start(device.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // /health unauthenticated, minimal.
+    let health = http(
+        port,
+        &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(health.contains("\"ok\":true"), "{health}");
+    assert!(
+        !health.contains("ma_"),
+        "health must not leak key: {health}"
+    );
+
+    let key = device.reveal_api_key();
+
+    // No auth -> 401.
+    let unauth = post_mcp(
+        port,
+        None,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    );
+    assert!(unauth.contains("401"), "{unauth}");
+
+    // tools/list with auth.
+    let list = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    );
+    assert!(list.contains("system_status"), "{list}");
+    assert!(list.contains("run_task"), "{list}");
+    assert!(list.contains("execute"), "{list}");
+    assert!(
+        !list.contains("run_background"),
+        "alias must stay hidden: {list}"
+    );
+    assert!(list.contains("upload_begin"), "{list}");
+    assert!(list.contains("upload_complete"), "{list}");
+
+    // initialize exactly as Muse's custom-connector MCP client does:
+    // it rejects any negotiated protocol outside 2025-11-25/2025-06-18/2025-03-26.
+    let init = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"muse-custom-connector","version":"1"}}}"#,
+    );
+    assert!(init.contains("agent-hands"), "{init}");
+    assert!(
+        init.contains(r#""protocolVersion":"2025-11-25""#),
+        "initialize must negotiate a Muse-supported protocol: {init}"
+    );
+    assert!(init.contains(r#""capabilities":{"tools":{}}"#), "{init}");
+
+    // notifications/initialized must be accepted with 202 (no body needed).
+    let notified = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+    );
+    assert!(notified.contains("202"), "{notified}");
+
+    // tools/call read_file inside allowed root.
+    let call = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"hello.txt"}}}"#,
+    );
+    assert!(call.contains("xin chao boss"), "{call}");
+
+    // tools/call escaping allowed root is an error result, not a leak.
+    let escape = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc/passwd"}}}"#,
+    );
+    assert!(escape.contains("\"isError\":true"), "{escape}");
+    assert!(!escape.contains("root:"), "{escape}");
+
+    // Pause switch rejects tool calls.
+    device
+        .paused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let paused = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"system_status","arguments":{}}}"#,
+    );
+    assert!(paused.contains("PAUSED"), "{paused}");
+    device
+        .paused
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // Read-only mode blocks commands.
+    device
+        .save_permissions(
+            PermissionMode::ReadOnly,
+            vec![root.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    let ro = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"echo hi"}}}"#,
+    );
+    assert!(ro.contains("Read-only"), "{ro}");
+
+    // History recorded, secrets redacted. Snapshot carries only the
+    // total; rows/detail load paginated via history_page/detail.
+    let snapshot = device.state_snapshot();
+    assert!(snapshot["history_total"].as_u64().unwrap() > 0);
+    let history = serde_json::to_string(&device.history.list(50)).unwrap();
+    assert!(history.contains("read_file"), "{history}");
+    assert!(!history.contains(&key), "history leaked api key");
+    let _: Arc<DeviceAgent> = device;
+}
+
+/// Regression guard (v0.1.3): dynamically rendered UI buttons must not
+/// use inline event-handler attributes. Tauri v2 injects CSP hashes for
+/// inline scripts, which makes WebView2/Chromium ignore 'unsafe-inline'
+/// and silently block inline handlers — the cloudflared download button
+/// (and approval/job/history actions) did nothing on Windows.
+#[test]
+fn ui_has_no_inline_event_handlers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/index.html");
+    let html =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    for attr in ["onclick=\"", "onchange=\"", "oninput=\"", "onsubmit=\""] {
+        assert!(
+            !html.contains(attr),
+            "dist/index.html contains inline handler {attr} — use data-action + delegated listener"
+        );
+    }
+    assert!(
+        html.contains("data-action=\"download-cloudflared\""),
+        "download button must use delegated data-action"
+    );
+    assert!(
+        html.contains("addEventListener(\"click\""),
+        "delegated click listener missing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_endpoint_range_auth_and_rotate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(root.join("render")).unwrap();
+    let video: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(root.join("render/clip.mp4"), &video).unwrap();
+    std::fs::write(root.join("pic.png"), b"\x89PNG").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc", root.join("escape")).unwrap();
+
+    let device = DeviceAgent::new(dir.path().join("data"));
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    device
+        .save_permissions(
+            PermissionMode::Normal,
+            vec![root.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    device
+        .save_connection(
+            "test-device".into(),
+            port,
+            String::new(),
+            TunnelMode::BehindSharedTunnel,
+            "127.0.0.1".into(),
+        )
+        .await
+        .unwrap();
+    server::start(device.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let file_key = device.reveal_file_key();
+    assert!(file_key.starts_with("ah_"), "file key minted on first run");
+    assert_ne!(file_key, device.reveal_api_key());
+
+    let get = |path_qs: &str, range: Option<&str>| -> String {
+        let range_hdr = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
+        http(
+            port,
+            &format!(
+                "GET /file?{path_qs} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{range_hdr}Connection: close\r\n\r\n"
+            ),
+        )
+    };
+    let qs = format!("path=render/clip.mp4&key={file_key}");
+
+    // Full file + MIME + inline disposition.
+    let full = get(&qs, None);
+    assert!(full.contains("200"), "{:.200}", full);
+    assert!(full.contains("video/mp4"), "{:.300}", full);
+    assert!(
+        full.contains("content-disposition: inline"),
+        "{:.400}",
+        full.to_lowercase()
+    );
+
+    // Range head / middle / tail -> 206 + Content-Range.
+    for (range, expect) in [
+        ("bytes=0-9", "bytes 0-9/1000"),
+        ("bytes=400-499", "bytes 400-499/1000"),
+        ("bytes=990-", "bytes 990-999/1000"),
+        ("bytes=-10", "bytes 990-999/1000"),
+    ] {
+        let r = get(&qs, Some(range));
+        assert!(r.contains("206"), "{range}: {:.200}", r);
+        assert!(
+            r.to_lowercase()
+                .contains(&format!("content-range: {expect}")),
+            "{range}: {:.400}",
+            r
+        );
+    }
+    // Invalid range -> 416.
+    let bad = get(&qs, Some("bytes=5000-6000"));
+    assert!(bad.contains("416"), "{:.200}", bad);
+
+    // Wrong / missing key -> 401, MCP key does NOT work as file key.
+    assert!(get("path=render/clip.mp4&key=wrong", None).contains("401"));
+    assert!(get("path=render/clip.mp4", None).contains("401"));
+    let mcp_qs = format!("path=render/clip.mp4&key={}", device.reveal_api_key());
+    assert!(get(&mcp_qs, None).contains("401"));
+
+    // Outside roots, traversal, symlink escape, directory, missing -> 404.
+    for p in [
+        "../data/config.json",
+        "/etc/passwd",
+        "render",
+        "nope.mp4",
+        #[cfg(unix)]
+        "escape/passwd",
+    ] {
+        let r = get(&format!("path={p}&key={file_key}"), None);
+        assert!(r.contains("404"), "{p}: {:.200}", r);
+    }
+
+    // Image MIME.
+    let img = get(&format!("path=pic.png&key={file_key}"), None);
+    assert!(img.contains("image/png"), "{:.300}", img);
+
+    // get_file_link tool builds the URL; history never contains the key.
+    let link = device
+        .call_tool(
+            "get_file_link",
+            &serde_json::json!({"path": "render/clip.mp4"}),
+        )
+        .await
+        .unwrap();
+    assert!(link["url"].as_str().unwrap().contains(&file_key), "{link}");
+    assert_eq!(link["mime"], "video/mp4");
+    device.record_history_output(
+        "get_file_link",
+        serde_json::json!({"path": "render/clip.mp4"}),
+        1,
+        "ok",
+        "",
+        &link.to_string(),
+    );
+    let hist = device.state_snapshot()["history_total"].to_string();
+    let _ = hist;
+    let detail = device.history.list(5);
+    assert!(
+        !serde_json::to_string(&detail).unwrap().contains(&file_key),
+        "history leaked file key"
+    );
+
+    // Rotate: old link dies, new key works.
+    device.regenerate_file_key().unwrap();
+    assert!(get(&qs, None).contains("401"), "old link must die");
+    let new_qs = format!("path=render/clip.mp4&key={}", device.reveal_file_key());
+    assert!(get(&new_qs, None).contains("200"));
+}
+
+fn http_req(port: u16, method: &str, path: &str, headers: &str, body: &str) -> String {
+    http(
+        port,
+        &format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn body_json(response: &str) -> serde_json::Value {
+    let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("bad json {e}: {response}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_gemini_flow_and_new_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("AGENTS.md"), "# Project rules\nBe careful.").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn alpha() {}\nfn beta() {}\n").unwrap();
+    std::fs::write(root.join("hello.txt"), "hello agent-hands").unwrap();
+
+    let device = DeviceAgent::new(dir.path().join("data"));
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    device
+        .save_permissions(
+            PermissionMode::Full,
+            vec![root.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    device
+        .save_connection(
+            "test-device".into(),
+            port,
+            String::new(),
+            TunnelMode::BehindSharedTunnel,
+            "127.0.0.1".into(),
+        )
+        .await
+        .unwrap();
+    server::start(device.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // Discovery + 401 pointer + foreign Host.
+    let discovery = http_req(port, "GET", "/.well-known/oauth-protected-resource", "", "");
+    assert!(
+        discovery.contains("oauth-authorization-server") || discovery.contains("/mcp"),
+        "{discovery}"
+    );
+    let as_meta = http_req(
+        port,
+        "GET",
+        "/.well-known/oauth-authorization-server",
+        "",
+        "",
+    );
+    assert!(
+        as_meta.contains("/register") && as_meta.contains("S256"),
+        "{as_meta}"
+    );
+    let unauth = post_mcp(
+        port,
+        None,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    );
+    assert!(unauth.contains("401"), "{unauth}");
+    assert!(
+        unauth.to_lowercase().contains("www-authenticate") && unauth.contains("resource_metadata"),
+        "{unauth}"
+    );
+    let foreign = http(
+        port,
+        "GET /health HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+    );
+    // /health is host-agnostic liveness; /mcp is not.
+    let foreign_mcp = http(
+        port,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: evil.example.com\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    );
+    assert!(foreign_mcp.contains("403"), "{foreign_mcp}");
+    let _ = foreign;
+
+    // DCR: bad redirect rejected, Google redirect + public client ok.
+    let bad = http_req(
+        port,
+        "POST",
+        "/register",
+        "Content-Type: application/json\r\n",
+        r#"{"redirect_uris":["https://evil.example.com/r/x"],"token_endpoint_auth_method":"none"}"#,
+    );
+    assert!(bad.contains("400"), "{bad}");
+    let registered = http_req(
+        port,
+        "POST",
+        "/register",
+        "Content-Type: application/json\r\n",
+        r#"{"redirect_uris":["https://oauth-redirect.googleusercontent.com/r/test"],"token_endpoint_auth_method":"none","client_name":"Gemini"}"#,
+    );
+    assert!(registered.contains("201"), "{registered}");
+    let client = body_json(&registered);
+    let client_id = client["client_id"].as_str().unwrap().to_string();
+    assert!(
+        client.get("client_secret").is_none(),
+        "public client: {client}"
+    );
+
+    // Authorize page + wrong owner password + approve.
+    let verifier = "test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
+    let challenge = agent_hands_core::oauth::pkce_challenge(verifier);
+    let redirect = "https://oauth-redirect.googleusercontent.com/r/test";
+    let authorize_qs = format!(
+        "response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=xyz",
+        agent_hands_core::oauth::percent_encode(redirect)
+    );
+    let page = http_req(port, "GET", &format!("/authorize?{authorize_qs}"), "", "");
+    assert!(page.contains("Owner password"), "{page}");
+    let owner = device.state_snapshot()["oauth"]["owner_password_once"]
+        .as_str()
+        .expect("owner password shown once")
+        .to_string();
+    let form = |password: &str| {
+        format!(
+            "client_id={client_id}&redirect_uri={}&code_challenge={challenge}&state=xyz&owner_password={}",
+            agent_hands_core::oauth::percent_encode(redirect),
+            agent_hands_core::oauth::percent_encode(password)
+        )
+    };
+    let wrong = http_req(
+        port,
+        "POST",
+        "/authorize",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &form("wrong-password"),
+    );
+    assert!(wrong.contains("401"), "{wrong}");
+    let approved = http_req(
+        port,
+        "POST",
+        "/authorize",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &form(&owner),
+    );
+    assert!(approved.contains("302"), "{approved}");
+    let location = approved
+        .lines()
+        .find(|l| l.to_lowercase().starts_with("location:"))
+        .unwrap()
+        .to_string();
+    assert!(location.contains("state=xyz"), "{location}");
+    let code = location
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Token exchange (public client, PKCE) + tools/list via OAuth.
+    let token_body = format!(
+        "grant_type=authorization_code&client_id={client_id}&code={code}&redirect_uri={}&code_verifier={verifier}",
+        agent_hands_core::oauth::percent_encode(redirect)
+    );
+    let token_resp = http_req(
+        port,
+        "POST",
+        "/token",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &token_body,
+    );
+    let tokens = body_json(&token_resp);
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+    let list = post_mcp(
+        port,
+        Some(&access),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    );
+    assert!(
+        list.contains("manage_task") && list.contains("execute"),
+        "{list}"
+    );
+    assert!(!list.contains("run_background"), "alias hidden: {list}");
+
+    // Principal isolation: OAuth session_memory vs API-key scope.
+    let set = post_mcp(
+        port,
+        Some(&access),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_memory","arguments":{"action":"set","key":"k","value":"oauth-value"}}}"#,
+    );
+    assert!(set.contains("stored"), "{set}");
+    let api_get = device
+        .call_tool(
+            "session_memory",
+            &serde_json::json!({"action":"get","key":"k"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        api_get["found"], false,
+        "api-key scope must not see oauth value"
+    );
+
+    // Refresh rotation; reuse revokes the family.
+    let refresh_body =
+        format!("grant_type=refresh_token&client_id={client_id}&refresh_token={refresh}");
+    let rotated = body_json(&http_req(
+        port,
+        "POST",
+        "/token",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &refresh_body,
+    ));
+    assert!(rotated["access_token"].is_string(), "{rotated}");
+    let reuse = http_req(
+        port,
+        "POST",
+        "/token",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &refresh_body,
+    );
+    assert!(reuse.contains("invalid_grant"), "{reuse}");
+    let revoked_access = rotated["access_token"].as_str().unwrap();
+    let after_revoke = post_mcp(
+        port,
+        Some(revoked_access),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+    );
+    assert!(after_revoke.contains("401"), "{after_revoke}");
+
+    // New tools through device dispatch.
+    let ws = device
+        .call_tool("workspace_context", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(ws.to_string().contains("Project rules"), "{ws}");
+    let outline = device
+        .call_tool("code_outline", &serde_json::json!({"path":"src/lib.rs"}))
+        .await
+        .unwrap();
+    assert!(outline.to_string().contains("alpha"), "{outline}");
+    let plan = device
+        .call_tool(
+            "manage_plan",
+            &serde_json::json!({"action":"set","goal":"ship","steps":[{"title":"code","status":"in_progress"}]}),
+        )
+        .await
+        .unwrap();
+    assert!(plan.to_string().contains("ship"), "{plan}");
+    assert!(device.state_snapshot()["plans"]
+        .to_string()
+        .contains("ship"));
+
+    // Alias dispatch + promote + send_input (unix cat).
+    let promoted = device
+        .call_tool(
+            "run_command",
+            &serde_json::json!({"command":"echo promoted-done","wait_ms_before_async":5000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(promoted["promoted"], false, "{promoted}");
+    assert!(promoted["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("promoted-done"));
+    #[cfg(unix)]
+    {
+        let task = device
+            .call_tool("run_background", &serde_json::json!({"command":"cat"}))
+            .await
+            .unwrap();
+        let task_id = task["task_id"].as_str().unwrap().to_string();
+        assert_eq!(task["job_id"], task_id);
+        device
+            .call_tool(
+                "manage_task",
+                &serde_json::json!({"action":"send_input","task_id":task_id,"input":"ping-stdin\n","close_stdin":true}),
+            )
+            .await
+            .unwrap();
+        let mut out = String::new();
+        for _ in 0..40 {
+            let v = device
+                .call_tool(
+                    "manage_task",
+                    &serde_json::json!({"action":"output","job_id":task_id}),
+                )
+                .await
+                .unwrap();
+            out = v["output"].as_str().unwrap_or("").to_string();
+            if v["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(out.contains("ping-stdin"), "send_input echo: {out}");
+        let slow = device
+            .call_tool(
+                "run_command",
+                &serde_json::json!({"command":"sleep 2; echo late","wait_ms_before_async":100,"timeout_secs":10}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slow["promoted"], true, "{slow}");
+        device
+            .call_tool("kill_job", &serde_json::json!({"job_id": slow["task_id"]}))
+            .await
+            .unwrap();
+    }
+
+    // Execute: tools + gather same-file writes serialize, mem shared.
+    let exec = device
+        .call_tool(
+            "execute",
+            &serde_json::json!({"code": r#"
+                let r = tools.read_file(#{path: "hello.txt"});
+                mem.set("greeting", r.content);
+                let both = tools.gather([
+                    #{tool: "write_file", arguments: #{path: "race.txt", content: "first"}},
+                    #{tool: "write_file", arguments: #{path: "race.txt", content: "second"}},
+                ]);
+                #{greeting: mem.get("greeting"), ok: both[0].ok && both[1].ok}
+            "#}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec["status"], "done", "{exec}");
+    assert_eq!(exec["result"]["greeting"], "hello agent-hands");
+    assert_eq!(exec["result"]["ok"], true);
+    let race = std::fs::read_to_string(root.join("race.txt")).unwrap();
+    assert!(race == "first" || race == "second", "{race}");
+    let escape = device
+        .call_tool(
+            "execute",
+            &serde_json::json!({"code": r#"tools.read_file(#{path: "/etc/passwd"})"#}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(escape["status"], "failed", "{escape}");
+
+    // Destructive tool inside execute still needs UI approval.
+    device
+        .save_permissions(
+            PermissionMode::Normal,
+            vec![root.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    std::fs::write(root.join("victim.txt"), "keep me").unwrap();
+    let device2 = device.clone();
+    let handle = tokio::spawn(async move {
+        device2
+            .call_tool(
+                "execute",
+                &serde_json::json!({"code": r#"tools.run_command(#{command: "rm -rf victim.txt"})"#, "wait_ms_before_async": 20000}),
+            )
+            .await
+    });
+    let mut approval_id = String::new();
+    for _ in 0..100 {
+        let pending = device.pending_approvals();
+        if let Some(first) = pending.first() {
+            approval_id = first.id.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!approval_id.is_empty(), "execute must surface approval");
+    device.resolve_approval(&approval_id, false).unwrap();
+    let denied = handle.await.unwrap().unwrap();
+    assert_eq!(denied["status"], "failed", "{denied}");
+    assert!(
+        root.join("victim.txt").exists(),
+        "denied command must not run"
+    );
+}

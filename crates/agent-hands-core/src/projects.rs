@@ -172,6 +172,7 @@ pub fn list_projects(cfg: &Config) -> serde_json::Value {
     serde_json::json!({
         "projects": out,
         "allowed_roots": cfg.allowed_roots,
+        "default_project_id": cfg.default_project_id,
     })
 }
 
@@ -253,4 +254,23 @@ pub fn project_for_cwd<'a>(cfg: &'a Config, cwd: &Path) -> Option<&'a Project> {
             .map(|root| cwd.starts_with(&root))
             .unwrap_or(false)
     })
+}
+
+/// Resolve cwd with the configured default project as fallback:
+/// explicit cwd wins; absent cwd lands in `default_project_id`
+/// project; a stale default id falls
+/// back to None (historical first allowed root) instead of erroring.
+pub fn resolve_cwd_or_default(cfg: &Config, cwd: Option<&str>) -> Result<Option<PathBuf>, String> {
+    if cwd.map(str::trim).filter(|c| !c.is_empty()).is_some() {
+        return resolve_cwd(cfg, cwd);
+    }
+    // Only a configured default redirects cwd-less calls; without
+    // one the historical first-allowed-root behavior stands.
+    let default_id = cfg.default_project_id.clone();
+    if let Some(id) = default_id {
+        if cfg.projects.iter().any(|p| p.id == id) {
+            return resolve_cwd(cfg, Some(&id));
+        }
+    }
+    Ok(None)
 }

@@ -46,7 +46,7 @@ pub fn generate_api_key() -> String {
 /// Read-only GET /file key; distinct prefix so a leaked key is
 /// recognisable as file-read-only, not full MCP control.
 pub fn generate_file_key() -> String {
-    generate_key("mf_")
+    generate_key("ah_")
 }
 
 fn generate_key(prefix: &str) -> String {
@@ -179,7 +179,7 @@ pub fn truncate_output(s: String, cap: usize) -> (String, bool) {
     let dropped = s.len() - end;
     (
         format!(
-            "{}\n…[truncated {dropped} bytes by muse-device-agent output cap]",
+            "{}\n…[truncated {dropped} bytes by agent-hands output cap]",
             &s[..end]
         ),
         true,
@@ -263,7 +263,7 @@ where
             .build()
         {
             Ok(rt) => rt.block_on(fut),
-            Err(e) => eprintln!("muse-device-agent: cannot build fallback runtime: {e}"),
+            Err(e) => eprintln!("agent-hands: cannot build fallback runtime: {e}"),
         }
     });
 }

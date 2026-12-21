@@ -1,14 +1,14 @@
 [package]
-name = "muse-device-agent"
-version = "0.4.2"
+name = "agent-hands"
+version = "0.5.0"
 edition = "2021"
-description = "muse-device-agent — resident MCP device agent for Emi's local-vm"
+description = "agent-hands — resident MCP device agent for Emi's local-vm"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-muse-device-agent-core = { path = "../crates/muse-device-agent-core" }
+agent-hands-core = { path = "../crates/agent-hands-core" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"

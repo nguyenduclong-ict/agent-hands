@@ -416,9 +416,7 @@ impl CloudflaredManager {
         let asset = current_asset();
         let mut status = CloudflaredStatus::new(
             "downloading",
-            format!(
-                "Đang tải cloudflared {CLOUDFLARED_VERSION} chính thức từ GitHub…"
-            ),
+            format!("Đang tải cloudflared {CLOUDFLARED_VERSION} chính thức từ GitHub…"),
         );
         if let Some(asset) = &asset {
             status.total_bytes = asset.size;
@@ -455,10 +453,8 @@ impl CloudflaredManager {
         match result {
             Ok(_) => inner.download_state = None,
             Err(e) => {
-                let mut status = CloudflaredStatus::new(
-                    "error",
-                    format!("Tải cloudflared thất bại: {e}"),
-                );
+                let mut status =
+                    CloudflaredStatus::new("error", format!("Tải cloudflared thất bại: {e}"));
                 if let Some(prev) = &inner.download_state {
                     status.downloaded_bytes = prev.downloaded_bytes;
                     status.total_bytes = prev.total_bytes;
@@ -494,17 +490,12 @@ impl CloudflaredManager {
     /// Install `asset` using an injected fetcher (unit tests pass a
     /// local fixture; production passes `fetch_reqwest`). The fetcher
     /// streams the asset bytes to `part_path`, reporting progress.
-    pub fn install_asset<F>(
-        &self,
-        asset: &CloudflaredAsset,
-        fetch: F,
-    ) -> Result<PathBuf, String>
+    pub fn install_asset<F>(&self, asset: &CloudflaredAsset, fetch: F) -> Result<PathBuf, String>
     where
         F: FnOnce(&str, &Path, &mut dyn FnMut(u64, u64)) -> Result<(), String>,
     {
-        std::fs::create_dir_all(&self.bin_dir).map_err(|e| {
-            format!("không tạo được thư mục {}: {e}", self.bin_dir.display())
-        })?;
+        std::fs::create_dir_all(&self.bin_dir)
+            .map_err(|e| format!("không tạo được thư mục {}: {e}", self.bin_dir.display()))?;
         // `.part` file first: a killed/failed download never leaves
         // a truncated binary that looks installed. Keep the .exe
         // suffix on Windows so `--version` can run on the temp file.
@@ -545,11 +536,7 @@ impl CloudflaredManager {
             std::fs::create_dir_all(&extract_dir)
                 .map_err(|e| format!("không tạo được thư mục giải nén: {e}"))?;
             let mut tar_cmd = std::process::Command::new("tar");
-            tar_cmd
-                .arg("-xzf")
-                .arg(&part)
-                .arg("-C")
-                .arg(&extract_dir);
+            tar_cmd.arg("-xzf").arg(&part).arg("-C").arg(&extract_dir);
             crate::util::no_window_std(&mut tar_cmd);
             let status = tar_cmd
                 .status()
@@ -587,8 +574,8 @@ impl CloudflaredManager {
 
         // Record the installed binary's hash so later launches can
         // tell this verified copy from a stale/tampered one.
-        let installed_hash = sha256_file(&dest)
-            .map_err(|e| format!("không hash được cloudflared vừa cài: {e}"))?;
+        let installed_hash =
+            sha256_file(&dest).map_err(|e| format!("không hash được cloudflared vừa cài: {e}"))?;
         std::fs::write(sidecar_path(&self.bin_dir), format!("{installed_hash}\n"))
             .map_err(|e| format!("không ghi được sidecar xác thực cloudflared: {e}"))?;
         Ok(dest)
@@ -619,11 +606,7 @@ fn move_into_place(from: &Path, dest: &Path) -> Result<(), String> {
 /// reqwest (same client as muse-coding-agent; proxy-from-env and
 /// OS trust store), reporting progress. HTTP/network errors are
 /// plain and specific.
-fn fetch_reqwest(
-    url: &str,
-    part: &Path,
-    progress: &mut dyn FnMut(u64, u64),
-) -> Result<(), String> {
+fn fetch_reqwest(url: &str, part: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(900))
@@ -691,9 +674,9 @@ mod tests {
         let win = cloudflared_asset("windows", "x86_64").unwrap();
         assert_eq!(win.asset, "cloudflared-windows-amd64.exe");
         assert!(win.url.contains(CLOUDFLARED_VERSION));
-        assert!(win.url.starts_with(
-            "https://github.com/cloudflare/cloudflared/releases/download/"
-        ));
+        assert!(win
+            .url
+            .starts_with("https://github.com/cloudflare/cloudflared/releases/download/"));
         assert_eq!(win.sha256.len(), 64);
         assert_eq!(
             cloudflared_asset("linux", "x86_64").unwrap().asset,
@@ -754,7 +737,11 @@ mod tests {
         // hash differs from the pinned official asset.
         let sidecar = std::fs::read_to_string(sidecar_path(manager.bin_dir())).unwrap();
         assert_eq!(sidecar.trim(), sha256_hex(&bytes));
-        assert!(local_copy_trusted(&sha256_hex(&bytes), Some(&sidecar), &asset));
+        assert!(local_copy_trusted(
+            &sha256_hex(&bytes),
+            Some(&sidecar),
+            &asset
+        ));
         #[cfg(unix)]
         assert!(binary_version(&dest).unwrap().contains("9999.0.0"));
     }
@@ -844,7 +831,7 @@ mod tests {
 
     /// Real end-to-end download from the official GitHub release.
     /// Ignored by default (network + ~40 MB); run explicitly:
-    /// `cargo test -p muse-device-agent-core real_download -- --ignored --nocapture`
+    /// `cargo test -p agent-hands-core real_download -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_download_official_release() {

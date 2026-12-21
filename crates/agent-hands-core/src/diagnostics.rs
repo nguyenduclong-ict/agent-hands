@@ -70,7 +70,10 @@ fn dedupe_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
         if d.as_os_str().is_empty() {
             continue;
         }
-        let key = d.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        let key = d
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase();
         if !seen.contains(&key) {
             seen.push(key);
             out.push(d);
@@ -279,7 +282,8 @@ fn adapter_names() -> Option<String> {
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let class = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+            let class =
+                "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
             let mut names: Vec<String> = Vec::new();
             for i in 0..16 {
                 let subkey = format!("{class}\\{i:04}");
@@ -550,8 +554,7 @@ mod winapi {
             let mut free_to_caller: u64 = 0;
             let mut total: u64 = 0;
             let mut free: u64 = 0;
-            if GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_to_caller, &mut total, &mut free) != 0
-            {
+            if GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_to_caller, &mut total, &mut free) != 0 {
                 Some(free_to_caller / (1024 * 1024))
             } else {
                 None

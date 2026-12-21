@@ -22,6 +22,13 @@ pub struct HistoryEntry {
     /// time. Empty for entries recorded before this field existed.
     #[serde(default)]
     pub output: String,
+    /// Who called: "api-key" or "oauth:<client_id>".
+    #[serde(default = "default_principal")]
+    pub principal: String,
+}
+
+fn default_principal() -> String {
+    "api-key".into()
 }
 
 /// Per-entry stored-output cap (bytes, head+tail kept).
@@ -203,6 +210,7 @@ mod tests {
             status: "ok".into(),
             detail: String::new(),
             output: big,
+            principal: "api-key".into(),
         });
         let listed = h.list(10);
         assert_eq!(listed.len(), 1);
@@ -237,6 +245,7 @@ mod tests {
                 status: if i % 10 == 0 { "error" } else { "ok" }.into(),
                 detail: String::new(),
                 output: format!("output-{i}"),
+                principal: "oauth:test-client".into(),
             });
         }
         // Page 0: 50 light rows, newest first, no output field.

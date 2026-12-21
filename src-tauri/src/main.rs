@@ -1,7 +1,7 @@
 // Prevents additional console window on Windows in release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use muse_device_agent_core::{server, DeviceAgent, PermissionMode, TunnelMode};
+use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -94,7 +94,7 @@ fn start_tunnel(state: State<AppState>) -> Result<(), String> {
 /// 15s, so run it off the UI thread).
 #[tauri::command]
 async fn refresh_env() -> Result<String, String> {
-    tokio::task::spawn_blocking(muse_device_agent_core::shell_env::harvest)
+    tokio::task::spawn_blocking(agent_hands_core::shell_env::harvest)
         .await
         .map_err(|e| e.to_string())?
 }
@@ -140,6 +140,26 @@ fn remove_project(state: State<AppState>, id: String) -> Result<(), String> {
 #[tauri::command]
 fn set_project_trust(state: State<AppState>, id: String, trusted: bool) -> Result<(), String> {
     state.device.set_project_trust(&id, trusted)
+}
+
+#[tauri::command]
+fn set_default_project(state: State<AppState>, id: Option<String>) -> Result<(), String> {
+    state.device.set_default_project(id.as_deref())
+}
+
+#[tauri::command]
+fn rotate_owner_password(state: State<AppState>) -> String {
+    state.device.rotate_owner_password()
+}
+
+#[tauri::command]
+fn dismiss_owner_password(state: State<AppState>) {
+    state.device.dismiss_owner_password()
+}
+
+#[tauri::command]
+fn revoke_oauth_client(state: State<AppState>, client_id: String) -> Result<(), String> {
+    state.device.revoke_oauth_client(&client_id)
 }
 
 #[tauri::command]
@@ -223,7 +243,7 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 fn main() {
-    let device = DeviceAgent::new(muse_device_agent_core::config::data_dir());
+    let device = DeviceAgent::new(agent_hands_core::config::data_dir());
     let device_for_setup = device.clone();
 
     tauri::Builder::default()
@@ -257,6 +277,10 @@ fn main() {
             add_project,
             remove_project,
             set_project_trust,
+            set_default_project,
+            rotate_owner_password,
+            dismiss_owner_password,
+            revoke_oauth_client,
             resolve_approval,
             kill_job,
             get_job_output,
@@ -277,14 +301,13 @@ fn main() {
             // Tray icon: Pause/Resume, Show, Quit.
             let pause_item =
                 MenuItem::with_id(app, "pause", "Pause / Resume MCP", true, None::<&str>)?;
-            let show_item =
-                MenuItem::with_id(app, "show", "Show muse-device-agent", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(app, "show", "Show agent-hands", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&pause_item, &show_item, &quit_item])?;
             let device_for_tray = device_for_setup.clone();
             let mut tray = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
-                .tooltip("muse-device-agent")
+                .tooltip("agent-hands")
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "pause" => {
                         let current = device_for_tray.paused.load(Ordering::SeqCst);
@@ -320,5 +343,5 @@ fn main() {
             }
         })
         .run(tauri::generate_context!())
-        .expect("error while running muse-device-agent");
+        .expect("error while running agent-hands");
 }

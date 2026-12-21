@@ -102,13 +102,18 @@ pub struct Config {
     pub approval_timeout_secs: u64,
     #[serde(default)]
     pub projects: Vec<Project>,
+    /// Project a client lands in when it passes no cwd (Gemini web
+    /// has no params.cwd). None = first registered project, then
+    /// the historical first allowed root.
+    #[serde(default)]
+    pub default_project_id: Option<String>,
 }
 
 fn default_true() -> bool {
     true
 }
 fn default_device_name() -> String {
-    "muse-device-1".into()
+    "agent-hands-1".into()
 }
 fn default_bind() -> String {
     "127.0.0.1".into()
@@ -121,15 +126,16 @@ fn default_approval_timeout() -> u64 {
 }
 pub fn default_workspace() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let legacy = home.join("muse-agent-workspace");
     // Compatibility: an existing pre-rename workspace stays the
     // default root so files/projects there remain reachable; only
-    // fresh installs get the new muse-device-agent-workspace.
-    if legacy.is_dir() {
-        legacy
-    } else {
-        home.join("muse-device-agent-workspace")
+    // fresh installs get the new agent-hands-workspace.
+    for legacy in ["muse-device-agent-workspace", "muse-agent-workspace"] {
+        let dir = home.join(legacy);
+        if dir.is_dir() {
+            return dir;
+        }
     }
+    home.join("agent-hands-workspace")
 }
 fn default_roots() -> Vec<String> {
     vec![default_workspace().to_string_lossy().into_owned()]
@@ -148,6 +154,7 @@ impl Default for Config {
             allowed_roots: default_roots(),
             approval_timeout_secs: default_approval_timeout(),
             projects: Vec::new(),
+            default_project_id: None,
         }
     }
 }
@@ -217,34 +224,40 @@ impl Config {
 }
 
 pub fn data_dir() -> PathBuf {
-    // New env var wins; the pre-rename one is still honored.
-    for var in ["MUSE_DEVICE_AGENT_DATA_DIR", "MUSE_AGENT_DATA_DIR"] {
+    // New env var wins; the pre-rename ones are still honored.
+    for var in [
+        "AGENT_HANDS_DATA_DIR",
+        "MUSE_DEVICE_AGENT_DATA_DIR",
+        "MUSE_AGENT_DATA_DIR",
+    ] {
         if let Ok(dir) = std::env::var(var) {
             if !dir.trim().is_empty() {
                 return PathBuf::from(dir);
             }
         }
     }
-    // %LOCALAPPDATA%\muse-device-agent-data on Windows. The -data
+    // %LOCALAPPDATA%\agent-hands-data on Windows. The -data
     // suffix keeps it clear of the NSIS install dir
-    // (%LOCALAPPDATA%\muse-device-agent), whose uninstall/upgrade
+    // (%LOCALAPPDATA%\agent-hands), whose uninstall/upgrade
     // must never wipe settings (boss lost settings that way, v0.1.3).
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("muse-device-agent-data")
+        .join("agent-hands-data")
 }
 
-/// One-time migration into the muse-device-agent data dir from the
+/// One-time migration into the agent-hands data dir from the
 /// pre-rename dirs, newest first:
-///   %LOCALAPPDATA%\muse-agent-data  (v0.1.5)
-///   %LOCALAPPDATA%\muse-agent       (pre-v0.1.5, collided with install dir)
+///   %LOCALAPPDATA%\muse-device-agent-data  (v0.2-v0.4)
+///   %LOCALAPPDATA%\muse-agent-data         (v0.1.5)
+///   %LOCALAPPDATA%\muse-agent              (pre-v0.1.5, collided with install dir)
 /// Copies config/history/jobs/uploads/cloudflared if the new dir has
 /// no config yet, so settings, tunnel config and operation history
 /// survive the rename. Best-effort; never deletes the legacy copy.
 /// Secrets live in Windows Credential Manager and are migrated by
 /// the secrets module (legacy service name fallback).
 pub fn migrate_legacy_data_dir(new_dir: &std::path::Path) {
-    if std::env::var_os("MUSE_DEVICE_AGENT_DATA_DIR").is_some()
+    if std::env::var_os("AGENT_HANDS_DATA_DIR").is_some()
+        || std::env::var_os("MUSE_DEVICE_AGENT_DATA_DIR").is_some()
         || std::env::var_os("MUSE_AGENT_DATA_DIR").is_some()
     {
         return;
@@ -257,7 +270,11 @@ pub fn migrate_legacy_data_dir(new_dir: &std::path::Path) {
     };
     migrate_from_candidates(
         new_dir,
-        &[base.join("muse-agent-data"), base.join("muse-agent")],
+        &[
+            base.join("muse-device-agent-data"),
+            base.join("muse-agent-data"),
+            base.join("muse-agent"),
+        ],
     );
 }
 
@@ -277,13 +294,14 @@ fn migrate_from_candidates(new_dir: &std::path::Path, candidates: &[PathBuf]) {
         "history.jsonl",
         "jobs.jsonl",
         "secrets.dev.json",
+        "oauth.json",
     ] {
         let src = legacy.join(file);
         if src.exists() {
             let _ = std::fs::copy(&src, new_dir.join(file));
         }
     }
-    for sub in ["bin", "logs", "uploads"] {
+    for sub in ["bin", "logs", "uploads", "edits"] {
         copy_dir_files(&legacy.join(sub), &new_dir.join(sub));
     }
 }
@@ -332,13 +350,18 @@ mod tests {
         )
         .unwrap();
         std::fs::write(legacy.join("uploads").join("up1.json"), "{}").unwrap();
-        let new_dir = base.path().join("muse-device-agent-data");
+        std::fs::write(legacy.join("oauth.json"), "{\"clients\":[]}").unwrap();
+        std::fs::create_dir_all(legacy.join("edits")).unwrap();
+        std::fs::write(legacy.join("edits").join("e1.json"), "{}").unwrap();
+        let new_dir = base.path().join("agent-hands-data");
         migrate_from_candidates(&new_dir, &[legacy.clone()]);
         let cfg = Config::load(&new_dir.join("config.json"));
         assert_eq!(cfg.device_name, "gpu-vm-1");
         assert_eq!(cfg.hostname, "gpuvm1.example.com");
         assert!(new_dir.join("history.jsonl").exists());
         assert!(new_dir.join("uploads").join("up1.json").exists());
+        assert!(new_dir.join("oauth.json").exists());
+        assert!(new_dir.join("edits").join("e1.json").exists());
         // Legacy copy is left in place, and a second run is a no-op.
         assert!(legacy.join("config.json").exists());
         migrate_from_candidates(&new_dir, &[legacy]);
