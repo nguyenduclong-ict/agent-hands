@@ -61,12 +61,42 @@ jobs:
           releaseBody: |
             ## agent-hands — local MCP hands for AI agents
 
-            This release makes the pairing code easy to copy, and rewrites
-            the README for people using the app instead of developing it.
+            This release fixes five UI annoyances, gives connectors a proper
+            icon and steadies the ChatGPT plan/task widget's height.
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
-            ### What's new in v0.6.5
+            ### What's new in v0.6.6
+            - **Status colours**: `ok` / `done` are green, `auth_failure` red,
+              `running` / `pending` amber — both `ok` and `auth_failure` used
+              to fall through to neutral grey.
+            - **One-line timestamps**: the Time and Started columns no longer
+              wrap onto two lines (the full local time with zone stays in the
+              tooltip).
+            - **Tables scroll in place**: Tool History and Tasks scroll inside
+              their own panel with a sticky header, so the toolbar and
+              pagination stay visible instead of being pushed off-screen.
+            - **Aligned headers**: the sidebar brand row is exactly the same
+              56 px as the top bar; the sidebar also hides its labels correctly
+              on narrow windows.
+            - **Test connection result dialog**: instead of only a toast you
+              get a per-step result (tunnel mode, local /health, local
+              tools/list auth, public hostname tools/list) with pass/fail
+              marks, the failing detail, and a Test again button.
+            - **Connector icon & metadata**: serverInfo.icons now lists 32,
+              128 and 256 px icons (new /icon-128.png and /icon-256.png) and
+              the title is shortened to "agent-hands"; OAuth authorization
+              server metadata gains logo_uri, protected-resource metadata
+              gains resource_name.
+            - **Stable plan/task widget**: sections re-render only when their
+              data really changes; the initial plan + tasks load in parallel
+              (one paint instead of two); content is capped at 520 px with its
+              own scroll, 14/16 px body padding and a 300 px minimum; fixed
+              row heights, clamped text and a reserved Kill button width; the
+              widget reports ui/notifications/size-changed (120 ms debounce,
+              ignores <16 px changes, 300–640 px bounds).
+
+            ### Also in this line (v0.6.5)
             - **Copy pairing code**: every row under Connections → AI clients →
               Pending pairings now has a **Copy code** button. One click
               copies the 6-digit code and the button briefly confirms
