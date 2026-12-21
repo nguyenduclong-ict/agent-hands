@@ -242,6 +242,12 @@ fn cleanup_orphans(binary: &Path, app_bin_dir: &Path, exclude_pid: Option<u32>) 
 #[cfg(windows)]
 struct KillOnCloseJob(*mut std::ffi::c_void);
 
+// The job handle is only ever closed on drop; Win32 handles are
+// thread-safe to close from any thread, and the supervisor future
+// holds the job across `child.wait().await`.
+#[cfg(windows)]
+unsafe impl Send for KillOnCloseJob {}
+
 #[cfg(windows)]
 impl Drop for KillOnCloseJob {
     fn drop(&mut self) {
