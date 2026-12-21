@@ -416,6 +416,26 @@ async fn oauth_gemini_flow_and_new_tools() {
             || as_meta.contains(r#""authorization_response_iss_parameter_supported": true"#),
         "RFC 9207 advertised: {as_meta}"
     );
+    // Discovery aliases clients may derive on their own: RFC 9728
+    // path-suffixed variants + OIDC fallback. Same metadata as the
+    // canonical routes.
+    let pr_alias = http_req(
+        port,
+        "GET",
+        "/.well-known/oauth-protected-resource/mcp",
+        "",
+        "",
+    );
+    assert!(pr_alias.contains("200"), "{pr_alias}");
+    assert_eq!(body_json(&pr_alias), body_json(&discovery));
+    for alias in [
+        "/.well-known/oauth-authorization-server/mcp",
+        "/.well-known/openid-configuration",
+    ] {
+        let resp = http_req(port, "GET", alias, "", "");
+        assert!(resp.contains("200"), "{alias}: {resp}");
+        assert_eq!(body_json(&resp), body_json(&as_meta), "{alias}");
+    }
     let unauth = post_mcp(
         port,
         None,

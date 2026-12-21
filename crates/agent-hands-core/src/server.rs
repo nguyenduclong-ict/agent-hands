@@ -842,8 +842,24 @@ pub fn router(device: Arc<DeviceAgent>) -> Router {
             "/.well-known/oauth-protected-resource",
             get(oauth_protected_resource),
         )
+        // RFC 9728 path-suffixed variant clients derive from the
+        // resource URL https://host/mcp.
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth_protected_resource),
+        )
         .route(
             "/.well-known/oauth-authorization-server",
+            get(oauth_authorization_server),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            get(oauth_authorization_server),
+        )
+        // Some clients fall back to OIDC discovery; serve the same
+        // authorization-server metadata.
+        .route(
+            "/.well-known/openid-configuration",
             get(oauth_authorization_server),
         )
         .route("/register", post(oauth_register))
