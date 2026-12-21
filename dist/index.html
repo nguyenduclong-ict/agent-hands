@@ -475,7 +475,7 @@ const mockState = {
     {title:"QA khung hình",status:"pending",note:""}],findings:["Flicker 0 spike ở chunk 1-7"]}}],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", file_key_masked:"••••••••f9e8", history_total:5, paused:false,
   server_status:"listening on 127.0.0.1:8765",
-  tunnel:{state:"running",detail:"cloudflared running (protocol http2)",protocol:"http2",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
+  tunnel:{state:"running",detail:"cloudflared running (protocol http2)",protocol:"http2",restarts:0,pid:9312,duplicate_processes:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
   uptime_secs:3725, last_call_time:"2026-12-19 12:41:03 UTC", running_jobs:1,
   history:[
     {id:"1",time:"2026-12-19 12:41:03 UTC",tool:"run_task",args:{command:"npm run render:full",cwd:"D:\\projects\\seventh-chair"},duration_ms:42,status:"ok",detail:"",output:"{\n  \"job_id\": \"job-1\",\n  \"status\": \"running\",\n  \"pid\": 4212\n}"},
@@ -816,7 +816,9 @@ function render(){
   document.getElementById("d-server").textContent=s.server_status;
   document.getElementById("d-server-hint").textContent=s.bind_beyond_localhost?("Bind "+s.bind_address+" (ngoài localhost) — Firewall chỉ cho IP gateway"):"Chỉ nghe 127.0.0.1, ra ngoài qua Cloudflare Tunnel";
   document.getElementById("d-tunnel").textContent=s.tunnel_mode==="behind-shared-tunnel"?"Behind shared tunnel (không chạy cloudflared)":s.tunnel.state+(s.tunnel.restarts?` (restart ${s.tunnel.restarts} lần)`:"");
-  document.getElementById("d-tunnel-detail").textContent=s.tunnel.detail||"";
+  document.getElementById("d-tunnel-detail").textContent=(s.tunnel.detail||"")
+    +(s.tunnel.pid?` · PID ${s.tunnel.pid}`:"")
+    +(s.tunnel.duplicate_processes?` · ⚠ ${s.tunnel.duplicate_processes} cloudflared trùng binary đang chạy (replica mồ côi) — restart tunnel để dọn`:"");
   document.getElementById("d-hostname").textContent=s.hostname||"(chưa đặt)";
   document.getElementById("d-endpoint").textContent=s.hostname?`https://${s.hostname}/mcp`:"Đặt hostname ở tab Kết nối";
   document.getElementById("d-mode").textContent=s.permission_mode;
@@ -1310,7 +1312,7 @@ document.getElementById("btn-refresh-env").onclick=async()=>{
 document.getElementById("btn-copy-diag").onclick=()=>{
   const d=state.diagnostics;
   copyText(JSON.stringify({version:state.version,device_name:state.device_name,server_status:state.server_status,
-    tunnel_state:state.tunnel.state,permission_mode:state.permission_mode,diagnostics:d},null,2),"báo cáo chẩn đoán");
+    tunnel_state:state.tunnel.state,tunnel_pid:state.tunnel.pid||null,tunnel_duplicate_processes:state.tunnel.duplicate_processes||0,permission_mode:state.permission_mode,diagnostics:d},null,2),"báo cáo chẩn đoán");
 };
 
 (async()=>{
