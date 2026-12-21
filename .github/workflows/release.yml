@@ -61,28 +61,32 @@ jobs:
           releaseBody: |
             ## agent-hands — local MCP hands for AI agents
 
-            This release completes the React desktop application and adds
-            richer project, permission, connection and operations management.
+            This release refreshes the desktop UI and fixes time display and
+            project listing behaviour.
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
             ### What's included
-            - **Six desktop sections**: Dashboard, Connections, Projects,
-              Tasks, Tool History and Settings.
-            - **Operational analytics**: persisted tool-call and task
-              summaries, activity charts, history filtering, pagination
-              and detailed records.
-            - **Project controls**: register projects, select the default,
-              trust/re-trust MCP servers and configure per-project
-              permission overrides.
-            - **Permission enforcement**: project overrides remain bounded
-              by the global permission mode; policy checks apply to direct
-              calls, MCP calls and batch execution.
-            - **Connection management**: listener and tunnel settings,
-              API-key rotation, pairing and OAuth-client controls.
-            - **Security and diagnostics**: safer MCP trust confirmation,
-              redacted diagnostic output, approval timeout settings and
-              explicit MCP server health probes.
+            - **Orca-style redesign**: near-black graphite surfaces, hairline
+              borders, sky-cyan accent, 12px radius and a more readable type
+              scale (Inter / JetBrains Mono). Light theme stays in sync.
+            - **Tool-call detail modal**: clicking a Tool History row opens a
+              centered, keyboard-accessible dialog with a metric strip,
+              collapsible Arguments / Output / Error sections, copy buttons
+              and a Metadata grid.
+            - **Local-time timestamps**: History, Tasks and Diagnostics show
+              times in the machine's own timezone instead of UTC.
+            - **Numbered pagination**: Tasks and Tool History have page
+              numbers with ellipsis and a page-size selector
+              (10 / 20 / 50 / 100, default 20).
+            - **No Refresh buttons**: the snapshot reloads when the window
+              regains focus or becomes visible, and polls every 30 seconds
+              while on the Dashboard.
+            - **Projects list is exactly what you registered**: adding a
+              folder no longer surfaces its subfolders as read-only
+              "discovered" entries; `list_projects` (UI and MCP tool) returns
+              registered projects only. Paths inside allowed roots remain
+              accessible.
 
             ### Platform
             This automated release publishes the **Windows x64 NSIS
