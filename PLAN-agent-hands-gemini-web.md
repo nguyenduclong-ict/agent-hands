@@ -5,10 +5,16 @@
   duy nhất (`feat/agent-hands-full`), Phase 4 trong PR chỉ chuẩn bị
   release; merge/tag/release/rename GitHub/cài GPU-VM-1/cập nhật
   connector chờ Đại ca duyệt PR + screenshot rồi làm một đợt.
-- Trạng thái: **code Phase 0–3 + chuẩn bị Phase 4 xong trong PR,
-  test xanh trên Linux** (chi tiết số test trong PR). Chưa kiểm
-  chứng: tài khoản Gemini của Đại ca, hostname test, Gemini DCR
-  thật qua tunnel, Windows NSIS/Credential Manager/autostart.
+- Trạng thái: **đã release v0.5.0 ngày 2026-12-21** — Đại ca duyệt
+  PR #5 10:47, merge commit `2ce48a0`, repo đổi tên
+  `nguyenduclong-ict/agent-hands` (URL cũ redirect), tag `v0.5.0`,
+  workflow Release success 18m4s, asset
+  `agent-hands_0.5.0_x64-setup.exe` 4,966,451 bytes, SHA-256
+  `a6d29d4b35322faac2485cd8a40c7cbbaba7f695af056dbb18940f13a219fba2`
+  (NSIS thật, FileVersion/ProductVersion 0.5.0). Chưa kiểm chứng:
+  cài/nâng cấp trên GPU-VM-1 (Đại ca tự cài), tài khoản Gemini/
+  ChatGPT của Đại ca, DCR thật qua tunnel, Credential Manager/
+  autostart sau rename.
 - Baseline của mình: `main` @ `290054e`, v0.4.2, 22 tools, checkout `~/workspace/muse-agent`,
   repo `nguyenduclong-ict/muse-device-agent`, đang chạy thật trên GPU-VM-1.
 - Tham chiếu: https://github.com/luckfu/gemini-hands @ `7ebd83f` (README, 17 tools).
@@ -237,8 +243,11 @@ Sau Phase 3: **28 tool**.
 
 ### Phase 4 — Release + chuyển giao
 
-- [ ] Bump v0.5.0, tag release (CD tag-only như cũ), Đại ca cài trên GPU-VM-1,
-      verify live: `/health` service=agent-hands, tools/list đủ 28, Emi regression
+- [x] Bump v0.5.0, merge PR #5 (`2ce48a0`), rename GitHub repo
+      `nguyenduclong-ict/agent-hands`, tag `v0.5.0`, CD release success
+      (18m4s), installer NSIS đã tải về kiểm chứng size/SHA-256/version.
+- [ ] Đại ca cài trên GPU-VM-1, verify live: `/health`
+      service=agent-hands, tools/list đủ 28, Emi regression
       (đọc file, edit, run_task, get_file_link mở được video), Gemini web connector
       chuyển sang hostname production, dùng thử 1 việc thật.
 - [ ] Cập nhật phía Emi: connector doc + `client.py` allowlist tên tool mới,
@@ -292,5 +301,6 @@ chỉ thiếu 2 chỗ, đã patch:
 1. ~~Duyệt plan~~ — đã duyệt 09:46, lệnh full 4 phase một đợt 09:50.
 2. Xác nhận tài khoản Gemini web thêm được custom connector + chốt
    hostname test/production (chưa xác nhận).
-3. Duyệt PR + screenshot, rồi mới: merge → rename GitHub repo →
-   tag/release v0.5.0 → cài GPU-VM-1 → cập nhật connector phía Emi.
+3. ~~Duyệt PR + screenshot~~ — đã duyệt 10:47; merge → rename
+   GitHub repo → tag/release v0.5.0 đã xong 21/12. Còn: cài
+   GPU-VM-1 → cập nhật connector phía Emi.
