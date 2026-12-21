@@ -259,6 +259,7 @@ impl DeviceAgent {
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty())
             .collect();
+        cfg.ensure_agents_root();
         cfg.validate()?;
         for root in &cfg.allowed_roots {
             let _ = std::fs::create_dir_all(root);
@@ -376,6 +377,7 @@ impl DeviceAgent {
                     .push(default_ws.to_string_lossy().into_owned());
             }
         }
+        cfg.ensure_agents_root();
         self.persist_config(&cfg)
     }
 

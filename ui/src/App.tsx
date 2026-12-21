@@ -96,7 +96,16 @@ type SettingsTab = "general" | "permissions" | "diagnostics";
 type ConnectionTab = "network" | "clients";
 
 const DEFAULT_PAGE_SIZE = 20;
-const DASHBOARD_POLL_MS = 30_000;
+// Background snapshot poll per page (ms). Connections polls quickly so
+// pending OAuth pairings, pairing expiry countdowns and client approvals show
+// up as soon as an AI client starts connecting — no manual refresh or app
+// restart needed. Settings polls for the approval queue; the Dashboard keeps a
+// slow heartbeat.
+const POLL_INTERVAL_MS: Partial<Record<Page, number>> = {
+  connections: 2_500,
+  settings: 5_000,
+  dashboard: 30_000,
+};
 
 const navigation: { id: Page; label: string; icon: LucideIcon }[] = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -688,7 +697,13 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
               <p className="muted-note">This Bearer key is shared by API-key clients. Regenerating it immediately invalidates the previous key.</p>
             </section>
             <section className="panel">
-              <div className="panel-heading"><div><h2>Pending pairings</h2><p>Codes waiting for owner approval in the connected client flow.</p></div><span className="count-pill">{pairings.length}</span></div>
+              <div className="panel-heading">
+                <div><h2>Pending pairings</h2><p>Codes waiting for owner approval in the connected client flow.</p></div>
+                <div className="panel-meta">
+                  <span className="live-tag" title="Updates automatically while this page is open"><span className="live-dot" />Live</span>
+                  <span className="count-pill">{pairings.length}</span>
+                </div>
+              </div>
               {pairings.length ? pairings.map((pairing, index) => {
                 const id = asText(pairing.id, String(index));
                 return <div className="simple-list-row" key={id}>
@@ -1452,7 +1467,7 @@ export default function App() {
   }, [refresh]);
 
   // Keep the snapshot fresh without an explicit Refresh control: reload whenever
-  // the window regains focus/visibility and on a slow poll while on the Dashboard.
+  // the window regains focus/visibility and on a per-page poll while mounted.
   useEffect(() => {
     if (!desktop) return;
     const reloadQuietly = () => {
@@ -1468,10 +1483,12 @@ export default function App() {
   }, [desktop, refresh]);
 
   useEffect(() => {
-    if (!desktop || page !== "dashboard") return;
+    if (!desktop) return;
+    const interval = POLL_INTERVAL_MS[page];
+    if (!interval) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh({ quiet: true });
-    }, DASHBOARD_POLL_MS);
+    }, interval);
     return () => window.clearInterval(timer);
   }, [desktop, page, refresh]);
 

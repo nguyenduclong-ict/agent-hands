@@ -529,6 +529,31 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   font-variant-numeric: tabular-nums;
 }
 
+.panel-meta { display: flex; align-items: center; gap: 8px; flex: none; }
+
+/* "Live" indicator for panels that poll the snapshot (pending pairings). */
+.live-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--success);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  animation: live-pulse 1.8s ease-in-out infinite;
+}
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 var(--success-bg); }
+  50% { opacity: 0.45; box-shadow: 0 0 0 3px var(--success-bg); }
+}
+
 /* ── Charts ──────────────────────────────────────────────────────────────── */
 .chart-panel { min-width: 0; min-height: 270px; }
 .chart-panel .panel-heading { align-items: center; }

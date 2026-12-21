@@ -193,8 +193,33 @@ pub fn default_workspace() -> PathBuf {
     }
     home.join("agent-hands-workspace")
 }
+
+/// Shared agent definitions (`~/.agents`: global skills, commands and MCP
+/// config) live outside the workspace but are always readable and writable.
+pub fn agents_home_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".agents"))
+}
+
+/// Compare roots the way the filesystem does: Windows paths are
+/// case-insensitive and may mix `/` and `\`.
+fn same_root(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| {
+        let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+        if cfg!(windows) {
+            trimmed.replace('/', "\\").to_lowercase()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    norm(a) == norm(b)
+}
+
 fn default_roots() -> Vec<String> {
-    vec![default_workspace().to_string_lossy().into_owned()]
+    let mut roots = vec![default_workspace().to_string_lossy().into_owned()];
+    if let Some(dir) = agents_home_dir() {
+        roots.push(dir.to_string_lossy().into_owned());
+    }
+    roots
 }
 
 impl Default for Config {
@@ -217,6 +242,20 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Ensure `~/.agents` is in `allowed_roots`. Applied on every load so
+    /// existing installations pick it up without touching their other
+    /// roots, and after any write that replaces the list.
+    pub fn ensure_agents_root(&mut self) {
+        let Some(dir) = agents_home_dir() else {
+            return;
+        };
+        let display = dir.to_string_lossy().into_owned();
+        if self.allowed_roots.iter().any(|r| same_root(r, &display)) {
+            return;
+        }
+        self.allowed_roots.push(display);
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.device_name.trim().is_empty() {
             return Err("Device name must not be empty".into());
@@ -270,10 +309,12 @@ impl Config {
     }
 
     pub fn load(path: &std::path::Path) -> Config {
-        std::fs::read_to_string(path)
+        let mut cfg: Config = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        cfg.ensure_agents_root();
+        cfg
     }
 
     pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
@@ -395,6 +436,50 @@ mod tests {
         let saved = serde_json::to_string(&cfg).unwrap();
         assert!(saved.contains(r#""device_name":"gpu-vm-1""#), "{saved}");
         assert!(!saved.contains("agent_name"), "{saved}");
+    }
+
+    #[test]
+    fn agents_home_is_always_an_allowed_root() {
+        let Some(agents) = agents_home_dir() else {
+            return;
+        };
+        let agents_str = agents.to_string_lossy().into_owned();
+
+        // Fresh configs include it next to the workspace.
+        let fresh = Config::default();
+        assert!(fresh
+            .allowed_roots
+            .iter()
+            .any(|r| same_root(r, &agents_str)));
+
+        // A config saved before this change gains it on load, keeping the
+        // owner's roots in their original order.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"allowed_roots":["C:\\work"]}"#).unwrap();
+        let mut cfg = Config::load(&path);
+        assert_eq!(cfg.allowed_roots[0], "C:\\work");
+        assert_eq!(
+            cfg.allowed_roots
+                .iter()
+                .filter(|r| same_root(r, &agents_str))
+                .count(),
+            1
+        );
+
+        // Idempotent, and tolerant of a trailing separator / case variant
+        // (Windows) so it never grows a duplicate entry.
+        let before = cfg.allowed_roots.len();
+        cfg.ensure_agents_root();
+        assert_eq!(cfg.allowed_roots.len(), before);
+        assert!(same_root(&agents_str, &format!("{agents_str}/")));
+        if cfg!(windows) {
+            assert!(same_root(
+                &agents_str,
+                &agents_str.replace('\\', "/").to_uppercase()
+            ));
+        }
+        assert_eq!(cfg.allowed_roots[0], "C:\\work");
     }
 
     #[test]
