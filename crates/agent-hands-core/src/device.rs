@@ -1889,6 +1889,51 @@ impl DeviceAgent {
                         value["job_id"] = serde_json::json!(rec.id);
                         Ok(value)
                     }
+                    "wait" => {
+                        let id = task_id.ok_or("Missing string argument: task_id")?;
+                        let timeout_secs = args
+                            .get("wait_timeout_secs")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(600)
+                            .clamp(1, 3_600);
+                        let poll_ms = args
+                            .get("poll_interval_ms")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1_000)
+                            .clamp(100, 10_000);
+                        let deadline = tokio::time::Instant::now()
+                            + std::time::Duration::from_secs(timeout_secs);
+                        loop {
+                            let rec = self
+                                .jobs
+                                .get(&id)
+                                .ok_or_else(|| format!("Unknown task_id: {id}"))?;
+                            if matches!(
+                                rec.status.as_str(),
+                                "done" | "failed" | "killed" | "interrupted"
+                            ) {
+                                return Ok(serde_json::json!({
+                                    "task_id": rec.id,
+                                    "job_id": rec.id,
+                                    "status": rec.status,
+                                    "exit_code": rec.exit_code,
+                                    "finished_at": rec.finished_at,
+                                    "detail": rec.detail,
+                                }));
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                return Ok(serde_json::json!({
+                                    "task_id": rec.id,
+                                    "job_id": rec.id,
+                                    "status": rec.status,
+                                    "wait_status": "timeout",
+                                    "wait_timeout_secs": timeout_secs,
+                                    "detail": rec.detail,
+                                }));
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
+                        }
+                    }
                     "output" => {
                         let id = task_id.ok_or("Missing string argument: task_id")?;
                         let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1934,7 +1979,7 @@ impl DeviceAgent {
                         }))
                     }
                     other => Err(format!(
-                        "Unknown manage_task action: {other} (list|status|output|send_input|kill)"
+                        "Unknown manage_task action: {other} (list|status|wait|output|send_input|kill)"
                     )),
                 }
             }
@@ -1983,6 +2028,35 @@ impl DeviceAgent {
             }
             "session_memory" => self.sessions.memory_tool(principal, args),
             "manage_plan" => self.sessions.plan_tool(principal, args),
+            "render_plan_task" => {
+                let plan_result = self.sessions.plan_tool(
+                    principal,
+                    &serde_json::json!({"action": "get"}),
+                )?;
+                let (tasks, total) = self.jobs.list_page(200, 0, None);
+                let tool_calls = self
+                    .history
+                    .list(500)
+                    .into_iter()
+                    .filter(|entry| entry.principal == principal)
+                    .collect::<Vec<_>>();
+                let tool_call_total = tool_calls.len();
+                let running_tasks = tasks
+                    .iter()
+                    .filter(|task| task.status == "running")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({
+                    "plan": plan_result.get("plan").cloned().unwrap_or(serde_json::Value::Null),
+                    "tasks": tasks,
+                    "jobs": tasks,
+                    "total": total,
+                    "running_tasks": running_tasks,
+                    "running_total": running_tasks.len(),
+                    "tool_calls": tool_calls,
+                    "tool_call_total": tool_call_total,
+                }))
+            }
             "execute" => {
                 let code = get_str("code")?;
                 let device = self.clone();

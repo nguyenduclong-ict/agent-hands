@@ -112,8 +112,12 @@ plus a `deprecated alias:` detail. Downstream MCP proxy tools
 ## Tasks, memory, plan, outline
 
 - `run_task {command, cwd?, timeout_secs?, idempotency_key?}` starts
-  a background task; `manage_task {action: list|status|output|
-  send_input|kill, task_id|job_id}` drives it. `send_input` writes
+  a background task; `manage_task {action: list|status|wait|output|
+  send_input|kill, task_id|job_id}` drives it. For required work,
+  call `manage_task {action:"wait", task_id}` immediately after
+  `run_task`; `wait` blocks until terminal status
+  (`done|failed|killed|interrupted`) or its wait timeout. Never
+  report required work as complete while the task is still running. `send_input` writes
   to the task's stdin (≤64 KB, `close_stdin` for EOF) — interactive
   CLIs work. Responses carry both `task_id` and `job_id` for one
   release. `run_command` with `wait_ms_before_async` (or

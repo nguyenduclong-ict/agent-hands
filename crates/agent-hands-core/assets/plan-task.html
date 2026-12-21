@@ -8,16 +8,21 @@
   :root{color-scheme:light dark;--text:#1b1b1b;--muted:#5d5d5d;--border:#d8d8d3;--accent:#0f6cbd;--danger:#b3261e;--ok:#107c41;--warn:#8a6100;--bg:transparent;--panel:rgba(127,127,127,.06)}
   @media (prefers-color-scheme:dark){:root{--text:#f0f0f0;--muted:#a8a8a8;--border:#3a3a3a;--accent:#4da3e8;--danger:#ff8a80;--ok:#5fc98a;--warn:#e0b34c}}
   *{box-sizing:border-box}
-  html{scrollbar-gutter:stable}
-  /* min-height keeps the card from collapsing to a sliver while the first
-     paint is still loading; padding gives the card breathing room top/bottom. */
-  body{margin:0;padding:14px 16px 16px;min-height:300px;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px;line-height:1.5;color:var(--text);background:var(--bg)}
-  /* One fixed cap, no viewport units: the host sizes the iframe from our
-     content height, so any vh-based limit would feed back on itself. */
-  #content{max-height:520px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable}
-  h2{font-size:14px;margin:0 0 2px}
-  h3{font-size:12px;margin:14px 0 6px;color:var(--muted);font-weight:600}
-  .goal{font-weight:600;margin:2px 0 8px}
+  /* Inline ChatGPT cards should let the host own scrolling. Nested scroll
+     regions make the card feel like a second app inside the conversation. */
+  body{margin:0;padding:14px 16px 16px;min-height:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px;line-height:1.5;color:var(--text);background:var(--bg)}
+  #content{overflow:visible}
+  #root{min-height:180px}
+  h2{font-size:14px;margin:0}
+  h3{font-size:13px;margin:0}
+  .section{margin-top:12px;border:1px solid var(--border);border-radius:9px;overflow:hidden;background:var(--panel)}
+  .section-header{display:flex;align-items:center;gap:8px;min-height:38px;padding:7px 10px}
+  .section-title{font-weight:650}
+  .section-count{color:var(--muted);font-weight:600}
+  .section-spacer{flex:1;min-width:8px}
+  .section-toggle{border:0;padding:3px 5px;min-width:24px;background:transparent;color:var(--muted)}
+  .section-toggle:hover{border-color:transparent;color:var(--text)}
+  .goal{font-weight:600;margin:2px 10px 8px}
   .muted{color:var(--muted)} .small{font-size:12px}
   ul.steps{list-style:none;margin:0;padding:0}
   /* Fixed minimum row height + a two-line clamp: rows no longer change
@@ -27,7 +32,12 @@
   .mark{flex:0 0 16px;text-align:center}
   .done{color:var(--ok)} .doing{color:var(--accent)} .failed{color:var(--danger)} .todo{color:var(--muted)}
   .note{color:var(--muted);font-size:12px}
-  .task{display:flex;gap:8px;min-height:36px;align-items:baseline;padding:5px 0;border-bottom:1px solid var(--border);flex-wrap:nowrap}
+  .list-scroll{max-height:260px;overflow-y:auto;overflow-x:hidden;padding:0 10px 4px}
+  .list-scroll::-webkit-scrollbar{width:5px}
+  .list-scroll::-webkit-scrollbar-track{background:transparent}
+  .list-scroll::-webkit-scrollbar-thumb{background:var(--border);border-radius:999px}
+  .list-scroll{scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+  .task{display:flex;gap:8px;min-height:36px;align-items:baseline;padding:7px 0;border-bottom:1px solid var(--border);flex-wrap:nowrap}
   .task .cmd{font-family:ui-monospace,Consolas,monospace;font-size:12px;flex:1 1 200px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .status-running{color:var(--ok);font-weight:600}.status-failed,.status-killed{color:var(--danger)}.status-done{color:var(--muted)}
   pre{background:var(--panel);border:1px solid var(--border);border-radius:4px;padding:8px;overflow:auto;max-height:180px;white-space:pre-wrap;word-break:break-word;font-size:12px;margin:6px 0}
@@ -37,18 +47,19 @@
   /* Reserve room for the armed label ("Chắc chắn kill?") so the button does
      not change width when it is toggled. */
   .task button{min-width:104px;text-align:center}
-  .bar{display:flex;gap:8px;align-items:center;margin-bottom:4px}
-  .bar .spacer{flex:1}
+  .bar{display:flex;gap:8px;align-items:center;min-height:30px;margin-bottom:8px;padding-top:2px}
+  #refresh{width:30px;height:30px;padding:0;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;font-size:16px;line-height:1}
+  .bar .spacer{flex:1;min-width:12px}
 </style>
 </head>
 <body>
 <div id="root">
   <div class="bar"><h2>agent-hands</h2><span class="muted small" id="machine"></span><span class="spacer"></span>
-  <button id="refresh">Làm mới</button></div>
+  <button id="refresh" title="Làm mới" aria-label="Làm mới">↻</button></div>
   <div id="content">
-    <div id="plan"><p class="muted">Đang tải plan…</p></div>
+    <div id="plan"></div>
+    <div id="tool-calls"></div>
     <div id="tasks"></div>
-    <div id="log"></div>
   </div>
 </div>
 <script>
@@ -79,12 +90,35 @@ function esc(s){return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt
 const MARKS = {done:["✓","done"], in_progress:["▶","doing"], failed:["✗","failed"], skipped:["–","todo"], pending:["○","todo"]};
 let killArmed = null;
 let lastTasks = null;
+let lastPlan = null;
+let lastToolCalls = null;
+let lastToolCallTotal = 0;
+let lastTaskTotal = 0;
+let expandedToolCalls = false;
+let expandedTasks = false;
+let hasPaintedData = false;
+
+function persistWidgetState(){
+  const api = window.openai;
+  if (!api || typeof api.setWidgetState !== "function") return;
+  try {
+    api.setWidgetState({
+      privateContent: {
+        plan: lastPlan,
+        tasks: lastTasks,
+        tool_calls: lastToolCalls,
+        tool_call_total: lastToolCallTotal,
+        total: lastTaskTotal,
+      }
+    });
+  } catch(e){}
+}
 
 // Keep the last rendered HTML per section. Tool-result notifications and
 // refreshes often repeat the same data; re-assigning innerHTML makes the host
 // re-measure the iframe (height jump → layout flicker), so identical data is
 // a no-op and unchanged sections are never rebuilt.
-const rendered = { plan: "", tasks: "", log: "" };
+const rendered = { plan: "", "tool-calls": "", tasks: "" };
 function setSection(id, html){
   if (rendered[id] === html) return false;
   rendered[id] = html;
@@ -94,42 +128,69 @@ function setSection(id, html){
 
 function renderPlan(data){
   const plan = data && data.plan;
+  lastPlan = plan || null;
   if (!plan || !(plan.steps||[]).length) {
-    setSection("plan", "<h3>Kế hoạch</h3><p class='muted'>Chưa có plan. Model gọi manage_plan set để hiện checklist tại đây.</p>");
+    setSection("plan", "");
     return;
   }
   const done = plan.steps.filter(s=>s.status==="done").length;
-  const html = "<h3>Kế hoạch ("+done+"/"+plan.steps.length+")</h3>"
-    + (plan.goal ? "<div class='goal'>"+esc(plan.goal)+"</div>" : "")
+  const body = "<div class='goal'>"+(plan.goal ? esc(plan.goal) : "")+"</div>"
     + "<ul class='steps'>" + plan.steps.map(s=>{
         const m = MARKS[s.status] || MARKS.pending;
         return "<li><span class='mark "+m[1]+"'>"+m[0]+"</span><span>"+esc(s.title)
           + (s.note ? " <span class='note'>— "+esc(s.note)+"</span>" : "") + "</span></li>";
       }).join("") + "</ul>"
     + ((plan.findings||[]).length
-        ? "<h3>Ghi nhận</h3><ul class='steps'>" + plan.findings.map(f=>"<li><span class='mark todo'>•</span><span>"+esc(f)+"</span></li>").join("") + "</ul>"
+        ? "<h3 style='padding:8px 10px 4px'>Ghi nhận</h3><ul class='steps' style='padding:0 10px'>" + plan.findings.map(f=>"<li><span class='mark todo'>•</span><span>"+esc(f)+"</span></li>").join("") + "</ul>"
         : "");
+  const html = "<section class='section'><div class='section-header'><span>📋</span><h3 class='section-title'>Kế hoạch</h3><span class='section-count'>("+done+"/"+plan.steps.length+")</span></div>"+body+"</section>";
   setSection("plan", html);
+  hasPaintedData = true;
+  persistWidgetState();
+}
+function renderToolCalls(data){
+  const calls = Array.isArray(data && data.tool_calls) ? data.tool_calls : [];
+  lastToolCalls = calls;
+  lastToolCallTotal = Number(data && data.tool_call_total) || calls.length;
+  if (!lastToolCallTotal) {
+    setSection("tool-calls", "");
+    return;
+  }
+  const visible = expandedToolCalls ? calls : calls.slice(0,3);
+  const rows = visible.map(c=>{
+    const statusClass = c.status === "ok" ? "done" : "failed";
+    const summary = c.summary || c.detail || "";
+    return "<div class='task'><span class='status-"+statusClass+"'>"+(c.status==="ok"?"✓":"✗")+"</span>"
+      + "<span class='cmd' title='"+esc(summary)+"'>"+esc(c.tool)+" · "+esc(summary)+"</span>"
+      + "<span class='small muted'>"+esc(c.time||"")+"</span></div>";
+  }).join("");
+  const toggle = "<button class='section-toggle' data-toggle='tool-calls' title='"+(expandedToolCalls?"Thu gọn":"Xem tất cả")+"'>"+(expandedToolCalls?"⌃":"⌄")+"</button>";
+  const html = "<section class='section'><div class='section-header'><span>⚡</span><h3 class='section-title'>Tool Calls</h3><span class='section-count'>("+lastToolCallTotal+")</span><span class='section-spacer'></span>"+toggle+"</div><div class='list-scroll'>"+rows+"</div></section>";
+  setSection("tool-calls", html);
 }
 function renderTasks(data){
-  const tasks = (data && (data.tasks || data.jobs)) || null;
-  if (!tasks) { lastTasks = null; setSection("tasks", ""); return; }
+  const tasks = (data && (data.tasks || data.jobs)) || [];
   lastTasks = tasks;
-  let html;
-  if (!tasks.length) {
-    html = "<h3>Tasks</h3><p class='muted'>Không có task nền nào.</p>";
-  } else {
-    html = "<h3>Tasks ("+tasks.length+")</h3>" + tasks.slice(0,10).map(t=>{
+  lastTaskTotal = Number(data && data.total) || tasks.length;
+  if (!lastTaskTotal) {
+    setSection("tasks", "");
+    return;
+  }
+  hasPaintedData = true;
+  const running = tasks.filter(t=>t.status === "running");
+  const visible = expandedTasks ? tasks : running;
+  const rows = visible.map(t=>{
       const id = t.task_id || t.job_id || t.id || "";
       const kill = t.status === "running"
         ? "<button class='danger' data-kill='"+esc(id)+"'>"+(killArmed===id?"Chắc chắn kill?":"Kill")+"</button>" : "";
       return "<div class='task'><span class='status-"+esc(t.status)+"'>"+esc(t.status)+"</span>"
         + "<span class='cmd' title='"+esc(t.command || t.label || id)+"'>"+esc(t.command || t.label || id)+"</span>" + kill + "</div>";
     }).join("");
-  }
-  // Only when the HTML really changed do we rebuild the node and re-bind
-  // handlers (a skipped rebuild keeps the existing listeners).
+  const body = visible.length ? rows : "<p class='muted small' style='padding:8px 0'>Không có task đang chạy.</p>";
+  const toggle = "<button class='section-toggle' data-toggle='tasks' title='"+(expandedTasks?"Thu gọn":"Xem tất cả")+"'>"+(expandedTasks?"⌃":"⌄")+"</button>";
+  const html = "<section class='section'><div class='section-header'><span>≡</span><h3 class='section-title'>Tasks</h3><span class='section-count'>("+lastTaskTotal+")</span><span class='section-spacer'></span>"+toggle+"</div><div class='list-scroll'>"+body+"</div></section>";
   if (!setSection("tasks", html)) return;
+  persistWidgetState();
   document.getElementById("tasks").querySelectorAll("[data-kill]").forEach(b=>b.onclick=async()=>{
     const id = b.dataset.kill;
     if (killArmed !== id) { killArmed = id; refresh(false); return; }
@@ -140,42 +201,44 @@ function renderTasks(data){
 }
 function renderResult(data){
   if (!data || typeof data !== "object") return;
+  hasPaintedData = true;
   if ("plan" in data || "cleared" in data) renderPlan(data);
-  if (data.tasks || data.jobs) renderTasks(data);
+  if (data.tasks || data.jobs || "total" in data) renderTasks(data);
+  if (data.tool_calls || "tool_call_total" in data) renderToolCalls(data);
   if (data.device_name || data.agent_name) {
     const machine = document.getElementById("machine");
     const text = (data.device_name||data.agent_name) + " · " + (data.os||"") + " · RAM trống " +
       Math.round((data.ram_available_mb||0)/1024) + " GB · tasks chạy: " + (data.running_tasks ?? data.running_jobs ?? 0);
     if (machine.textContent !== text) machine.textContent = text;
   }
-  if (typeof data.output === "string" && data.output) {
-    const tail = data.output.slice(-4000);
-    setSection("log", "<h3>Log task</h3><pre>"+esc(tail)+"</pre>");
-  }
-  if (data.task_id && data.status && !data.tasks) {
-    setSection("log", "<h3>Task "+esc(data.task_id)+"</h3><p>Trạng thái: <b class='status-"+esc(data.status)+"'>"+esc(data.status)+"</b></p>"
-      + (data.command ? "<pre>"+esc(data.command)+"</pre>" : ""));
-  }
+  persistWidgetState();
   scheduleSizeReport();
 }
 // Load plan + tasks in parallel and paint once. The old code awaited them
 // one after another, so the card grew in two visible steps.
 function refresh(fetchAll){
   if (fetchAll) {
-    return Promise.allSettled([
-      callTool("manage_plan", {action:"get"}),
-      callTool("manage_task", {action:"list", limit:10}),
-    ]).then(([plan, tasks])=>{
-      if (plan.status === "fulfilled") renderPlan(plan.value);
-      if (tasks.status === "fulfilled") renderTasks(tasks.value);
+    return callTool("render_plan_task", {}).then(data=>{
+      renderPlan(data);
+      renderToolCalls(data);
+      renderTasks(data);
       scheduleSizeReport();
-    });
+    }).catch(()=>{});
   }
   // re-render the kill-armed state from the last known tasks (no refetch)
   if (lastTasks) renderTasks({tasks: lastTasks});
   return Promise.resolve();
 }
 document.getElementById("refresh").onclick = ()=>refresh(true);
+document.addEventListener("click", ev=>{
+  const button = ev.target.closest("[data-toggle]");
+  if (!button) return;
+  if (button.dataset.toggle === "tool-calls") expandedToolCalls = !expandedToolCalls;
+  if (button.dataset.toggle === "tasks") expandedTasks = !expandedTasks;
+  renderToolCalls({tool_calls:lastToolCalls, tool_call_total:lastToolCallTotal});
+  renderTasks({tasks:lastTasks, total:lastTaskTotal});
+  scheduleSizeReport();
+});
 
 window.addEventListener("message", ev=>{
   const msg = ev.data;
@@ -195,9 +258,8 @@ window.addEventListener("message", ev=>{
 // The host sizes the iframe from what we report (ui/notifications/size-changed,
 // MCP Apps). Debounce, ignore <16 px changes, and measure #root (content)
 // rather than the document (which reflects whatever height the host picked).
-const MIN_HEIGHT = 300;
-const MAX_REPORTED_HEIGHT = 640;
-const RESIZE_STEP = 16;
+const MIN_HEIGHT = 180;
+const RESIZE_STEP = 8;
 let lastReportedHeight = -1;
 let resizeTimer = 0;
 function contentHeight(){
@@ -207,7 +269,8 @@ function contentHeight(){
   return Math.max(MIN_HEIGHT, Math.ceil(root.getBoundingClientRect().height + pad));
 }
 function reportSize(){
-  const height = Math.min(MAX_REPORTED_HEIGHT, contentHeight());
+  const hostMax = Number(window.openai?.maxHeight) || Infinity;
+  const height = Math.min(hostMax, contentHeight());
   if (lastReportedHeight >= 0 && Math.abs(height - lastReportedHeight) < RESIZE_STEP) return;
   lastReportedHeight = height;
   send({jsonrpc:"2.0", method:"ui/notifications/size-changed",
@@ -227,6 +290,21 @@ if (typeof ResizeObserver !== "undefined") {
 
 // Handshake, then pull current plan/tasks so the widget is useful
 // even when opened from system_status.
+// Paint cached/current data before the handshake completes. This prevents the
+// loading -> data transition from changing the card geometry on every remount.
+(function paintCachedState(){
+  const api = window.openai;
+  const state = api && api.widgetState;
+  const cached = state && state.privateContent;
+  if (cached) {
+    if (cached.plan) renderPlan({plan: cached.plan});
+    if (cached.tasks) renderTasks({tasks: cached.tasks});
+    if (cached.tool_calls) renderToolCalls({tool_calls: cached.tool_calls, tool_call_total: cached.tool_call_total});
+    if (cached.total != null) renderTasks({tasks: cached.tasks || [], total: cached.total});
+  }
+  if (api && api.toolOutput) renderResult(api.toolOutput);
+})();
+
 request("ui/initialize", {
   protocolVersion: "2025-06-18",
   appInfo: {name: "agent-hands plan-task", version: "1"},
@@ -234,8 +312,9 @@ request("ui/initialize", {
 }).then(()=>{ send({jsonrpc:"2.0", method:"ui/notifications/initialized", params:{}}); })
   .catch(()=>{})
   .finally(()=>{
-    if (window.openai && window.openai.toolOutput) renderResult(window.openai.toolOutput);
-    refresh(true);
+    // The render tool already supplied authoritative data. Only bootstrap
+    // from the data tools when this widget was opened without a snapshot.
+    if (!hasPaintedData) refresh(true);
   });
 </script>
 </body>

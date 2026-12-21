@@ -61,12 +61,31 @@ jobs:
           releaseBody: |
             ## agent-hands — local MCP hands for AI agents
 
-            This release fixes five UI annoyances, gives connectors a proper
-            icon and steadies the ChatGPT plan/task widget's height.
+            This release improves the ChatGPT plan/task widget, adds a
+            confirmation step before OAuth client revocation, and removes
+            horizontal overflow from the Tasks screen.
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
-            ### What's new in v0.6.6
+            ### What's new in v0.6.7
+            - **OAuth revoke confirmation**: Connected OAuth clients now require
+              an explicit confirmation dialog before credentials are revoked.
+            - **Stable ChatGPT widget sections**: Plan, Tool Calls and Tasks
+              are shown only when data exists; Tool Calls show the 3 newest
+              entries by default and Tasks show running tasks by default, with
+              expandable scrollable lists for the full history.
+            - **Compact widget refresh**: the refresh action is now an icon-only
+              control with a tooltip, keeping the widget header compact.
+            - **Tasks table without horizontal scrolling**: long commands wrap
+              and clamp to two lines, while status, exit code and start time
+              use fixed columns; the full command/path remains available on
+              hover and in Task details.
+            - **Custom compact scrollbars**: long Tool Calls and Tasks lists
+              use a small vertical scrollbar without introducing a second
+              horizontal scrollbar.
+            - **Background task monitoring**: long-running agent tasks are
+              monitored through their task lifecycle instead of leaving the
+              conversation waiting on an unobserved background operation.
             - **Status colours**: `ok` / `done` are green, `auth_failure` red,
               `running` / `pending` amber — both `ok` and `auth_failure` used
               to fall through to neutral grey.

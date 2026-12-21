@@ -92,6 +92,8 @@ import {
   revokeOAuthClient,
   saveConnection,
 } from "./lib/tauri";
+import { confirmAction, registerConfirmHandler, type ConfirmOptions } from "./lib/confirm";
+import ConfirmDialog from "./components/ConfirmDialog";
 
 const DashboardCharts = lazy(() => import("./components/DashboardCharts"));
 const Pagination = lazy(() => import("./components/Pagination"));
@@ -693,8 +695,14 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
     if (saved) setTunnelTokenValue("");
   };
 
-  const removeTunnelToken = () => {
-    if (!window.confirm("Delete the Cloudflare tunnel token? The tunnel will stop and the public endpoint will be unavailable.")) return;
+  const removeTunnelToken = async () => {
+    const ok = await confirmAction({
+      title: "Delete tunnel token?",
+      message: "Delete the Cloudflare tunnel token? The tunnel will stop and the public endpoint will be unavailable.",
+      confirmLabel: "Delete token",
+      tone: "danger",
+    });
+    if (!ok) return;
     void performConnectionAction("delete-token", deleteTunnelToken, "Tunnel token removed.");
   };
 
@@ -710,7 +718,13 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
   };
 
   const rotateSharedKey = async () => {
-    if (!window.confirm("Regenerate the shared Bearer API key? All clients using the current key will immediately lose access.")) return;
+    const ok = await confirmAction({
+      title: "Regenerate the Bearer API key?",
+      message: "Regenerate the shared Bearer API key? All clients using the current key will immediately lose access.",
+      confirmLabel: "Regenerate key",
+      tone: "danger",
+    });
+    if (!ok) return;
     setActionBusy("rotate-api-key");
     try {
       setRevealedApiKey(await regenerateApiKey());
@@ -721,6 +735,19 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
     } finally {
       setActionBusy(null);
     }
+  };
+
+  // Revoking a connected client is destructive: ask in the in-app dialog
+  // first (window.confirm does not block inside Tauri).
+  const revokeClient = async (id: string, name: string) => {
+    const ok = await confirmAction({
+      title: "Revoke OAuth client?",
+      message: `Revoke "${name}"?\n\nAll of its authorization codes, access tokens and refresh tokens will stop working immediately. The client will need to connect again.`,
+      confirmLabel: "Revoke client",
+      tone: "danger",
+    });
+    if (!ok) return;
+    await performConnectionAction(`revoke-${id}`, () => revokeOAuthClient(id), "OAuth client revoked.");
   };
 
   const copySecret = async (secret: string) => {
@@ -829,7 +856,7 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
               <button className="button" onClick={() => void saveTunnelToken()} disabled={!!busy || !!actionBusy || !tunnelToken.trim() || tunnelMode === "behind-shared-tunnel"}>
                 {actionBusy === "set-token" ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />} Save token
               </button>
-              <button className="button" onClick={removeTunnelToken} disabled={!!busy || !!actionBusy || !snapshot?.has_token || tunnelMode === "behind-shared-tunnel"}>
+              <button className="button" onClick={() => void removeTunnelToken()} disabled={!!busy || !!actionBusy || !snapshot?.has_token || tunnelMode === "behind-shared-tunnel"}>
                 <Trash2 size={14} /> Delete token
               </button>
             </div>
@@ -956,7 +983,7 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
                 <ShieldCheck size={16} />
                 <div><strong>{asText(client.name ?? client.client_name, "OAuth client")}</strong><span>{id} · {client.manual ? "Manual client" : "Dynamic registration"} · {client.approved ? "Approved" : "Not approved"}</span></div>
                 <span className={statusClass(client.approved ? "active" : "pending")}>{client.approved ? "Approved" : "Pending"}</span>
-                <button className="button danger-button" onClick={() => { if (window.confirm(`Revoke OAuth client ${id}? All of its access and refresh tokens will stop working.`)) void performConnectionAction(`revoke-${id}`, () => revokeOAuthClient(id), "OAuth client revoked."); }} disabled={!!actionBusy}><Trash2 size={14} /> Revoke</button>
+                <button className="button danger-button" onClick={() => void revokeClient(id, asText(client.name ?? client.client_name, "OAuth client"))} disabled={!!actionBusy}><Trash2 size={14} /> Revoke</button>
               </div>;
             }) : <div className="empty-inline"><CircleHelp size={18} />No OAuth clients registered.</div>}
           </section>
@@ -1013,9 +1040,10 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
     }
   };
 
-  const toggleTrust = (project: ProjectRecord) => {
+  const toggleTrust = async (project: ProjectRecord) => {
     const nextTrust = !project.trusted || Boolean(project.mcp_config_changed);
     const serverDetails = asArray<{ name: string; transport: string; command?: string | null }>(project.mcp_server_details);
+    let ok: boolean;
     if (nextTrust) {
       const serverList = serverDetails.length
         ? serverDetails.map((server) => `• ${server.name} · ${server.transport}${server.command ? ` · ${server.command}` : ""}`).join("\n")
@@ -1023,21 +1051,32 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
       const reason = project.mcp_config_changed
         ? "The trusted MCP configuration changed since the last approval. Re-trusting approves this new configuration."
         : "Trusting this project allows its declared MCP servers to be launched and execute tools when an agent uses them.";
-      if (!window.confirm(
-        `Trust MCP configuration for "${asText(project.name, project.id)}"?\n\n${reason}\n\nDeclared servers:\n${serverList}\n\nNever trust a project whose MCP configuration you have not reviewed.`
-      )) return;
-    } else if (!window.confirm(
-      `Revoke MCP trust for "${asText(project.name, project.id)}"? Project-scoped MCP servers will no longer be available to agents.`
-    )) {
-      return;
+      ok = await confirmAction({
+        title: project.mcp_config_changed ? "Re-trust changed MCP configuration?" : "Trust project MCP servers?",
+        message: `Trust MCP configuration for "${asText(project.name, project.id)}"?\n\n${reason}\n\nDeclared servers:\n${serverList}\n\nNever trust a project whose MCP configuration you have not reviewed.`,
+        confirmLabel: project.mcp_config_changed ? "Re-trust configuration" : "Trust MCP config",
+        tone: "danger",
+      });
+    } else {
+      ok = await confirmAction({
+        title: "Revoke MCP trust?",
+        message: `Revoke MCP trust for "${asText(project.name, project.id)}"? Project-scoped MCP servers will no longer be available to agents.`,
+        confirmLabel: "Revoke trust",
+        tone: "danger",
+      });
     }
+    if (!ok) return;
     onTrust(project, nextTrust);
   };
 
-  const removeSelected = (project: ProjectRecord) => {
-    if (window.confirm(`Remove "${asText(project.name, project.id)}" from agent-hands? This removes the registration only; it does not delete project files.`)) {
-      onRemove(project);
-    }
+  const removeSelected = async (project: ProjectRecord) => {
+    const ok = await confirmAction({
+      title: "Remove project?",
+      message: `Remove "${asText(project.name, project.id)}" from agent-hands? This removes the registration only; it does not delete project files.`,
+      confirmLabel: "Remove project",
+      tone: "danger",
+    });
+    if (ok) onRemove(project);
   };
   useEffect(() => {
     if (selected && projects.some((project) => project.id === selected)) return;
@@ -1073,13 +1112,13 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
                 <div><span>Default project</span><strong>{snapshot?.default_project_id === active.id ? "Yes" : "No"}</strong></div>
               </div>
               <div className="panel-actions">
-                <button className="button" onClick={() => toggleTrust(active)} disabled={!!busy}>
+                <button className="button" onClick={() => void toggleTrust(active)} disabled={!!busy}>
                   <Shield size={15} /> {active.mcp_config_changed ? "Review & re-trust" : active.trusted ? "Revoke trust" : "Trust MCP config"}
                 </button>
                 <button className="button" onClick={() => onDefault(active)} disabled={!!busy || snapshot?.default_project_id === active.id}>
                   Set as default
                 </button>
-                <button className="button danger-button" onClick={() => removeSelected(active)} disabled={!!busy}>
+                <button className="button danger-button" onClick={() => void removeSelected(active)} disabled={!!busy}>
                   <Trash2 size={14} /> Remove
                 </button>
               </div>
@@ -1227,13 +1266,14 @@ function TasksPage({ desktop, onError }: { desktop: boolean; onError: (message: 
       </div>
       <div className="split-view">
         <section className="panel table-panel">
-          <div className="table-scroll">
-            <table>
+          <div className="table-scroll tasks-table-scroll">
+            <table className="tasks-table">
+              <colgroup><col className="tasks-col-command" /><col className="tasks-col-status" /><col className="tasks-col-exit" /><col className="tasks-col-started" /></colgroup>
               <thead><tr><th>Task</th><th>Status</th><th>Exit code</th><th>Started</th></tr></thead>
               <tbody>
                 {result?.items.map((job) => (
                   <tr key={job.id} className={selected?.id === job.id ? "row-selected" : ""} onClick={() => void choose(job)}>
-                    <td><strong>{asText(job.command, job.id)}</strong><small>{asText(job.cwd)}</small></td>
+                    <td className="task-command-cell"><strong title={asText(job.command, job.id)}>{asText(job.command, job.id)}</strong><small title={asText(job.cwd)}>{asText(job.cwd)}</small></td>
                     <td><span className={statusClass(job.status)}>{asText(job.status)}</span></td>
                     <td>{job.exit_code ?? "—"}</td>
                     <td className="cell-time" title={formatTimestampLong(job.started_at ?? job.started_time)}>{formatTimestamp(job.started_at ?? job.started_time)}</td>
@@ -1457,7 +1497,13 @@ function SettingsPage({ snapshot, desktop, onSnapshot, onError, initialTab }: {
   };
 
   const rotateFileKey = async () => {
-    if (!window.confirm("Regenerate the file-link key? Existing file-link URLs and integrations using the previous key will stop working.")) return;
+    const ok = await confirmAction({
+      title: "Regenerate the file-link key?",
+      message: "Regenerate the file-link key? Existing file-link URLs and integrations using the previous key will stop working.",
+      confirmLabel: "Regenerate key",
+      tone: "danger",
+    });
+    if (!ok) return;
     setFileKeyBusy(true);
     try {
       setRevealedFileKey(await regenerateFileKey());
@@ -1704,6 +1750,28 @@ export default function App() {
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   const [testOpen, setTestOpen] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmOptions | null>(null);
+  const confirmResolve = useRef<((ok: boolean) => void) | null>(null);
+
+  // window.confirm() does not block inside the Tauri WebView (it resolves
+  // immediately), so every destructive action asks through this dialog.
+  useEffect(() => {
+    registerConfirmHandler((options) => new Promise<boolean>((resolve) => {
+      confirmResolve.current?.(false);
+      confirmResolve.current = resolve;
+      setConfirmRequest(options);
+    }));
+    return () => registerConfirmHandler(null);
+  }, []);
+
+  const answerConfirm = useCallback((ok: boolean) => {
+    const resolve = confirmResolve.current;
+    confirmResolve.current = null;
+    setConfirmRequest(null);
+    resolve?.(ok);
+  }, []);
+  const cancelConfirm = useCallback(() => answerConfirm(false), [answerConfirm]);
+  const acceptConfirm = useCallback(() => answerConfirm(true), [answerConfirm]);
 
   const notify = useCallback((message: string) => {
     setToast(message);
@@ -1882,6 +1950,9 @@ export default function App() {
             onClose={closeTest}
           />
         </Suspense>
+      ) : null}
+      {confirmRequest ? (
+        <ConfirmDialog request={confirmRequest} onCancel={cancelConfirm} onConfirm={acceptConfirm} />
       ) : null}
       {toast ? <div className="toast-message"><CheckCircle2 size={15} />{toast}</div> : null}
     </div>
