@@ -1,13 +1,13 @@
 # agent-hands v0.5
 
-**Local MCP hands for AI agents** (Gemini web, Muse, Emi, …): a resident
+**Local MCP hands for AI agents** (Gemini web, ChatGPT, Muse, Emi, …): a resident
 desktop app that gives an AI agent hands on this machine — files,
 commands, background tasks and Code Mode inside allowed project
 folders, gated by permission modes and UI approvals, reachable
 through a Cloudflare Tunnel. Boss approved `SPEC.md` on 2026-12-19.
 Renamed **muse-agent → muse-device-agent** on 2026-12-20 (v0.2),
 then **muse-device-agent → agent-hands** on 2026-12-21 (v0.5)
-together with OAuth for Gemini web, 28 tools and `execute` Code
+together with OAuth for Gemini web + ChatGPT, 28 tools and `execute` Code
 Mode; settings, secrets, history and jobs migrate automatically
 (see "Rename migration" below).
 
@@ -23,17 +23,18 @@ MCP server (axum + tokio, Streamable HTTP) bound to **127.0.0.1 only**
 by default, exposed through a Cloudflare Tunnel. Two auth paths run
 side by side:
 
-- **OAuth 2.1** (discovery + Dynamic Client Registration + PKCE) for
-  Gemini web custom connectors — no API key to paste.
+- **OAuth 2.1** (discovery + Dynamic Client Registration + PKCE +
+  RFC 9207 `iss`) for Gemini web custom connectors and ChatGPT
+  plugins — no API key to paste.
 - **Bearer API key** for ordinary MCP clients (Emi's connector).
 
 Defaults: permission mode **Normal**, **one agent per machine,
 multiple machines sharing one tunnel via a gateway**, private repo
 with tag-triggered CD releases.
 
-## Connect Gemini web
+## Connect Gemini web / ChatGPT
 
-1. In the app, tab **Kết nối → Gemini web (OAuth)**: copy the MCP URL
+1. In the app, tab **Kết nối → Gemini web / ChatGPT (OAuth)**: copy the MCP URL
    (`https://<hostname>/mcp`) and note the **owner password** (shown
    once when generated/rotated; only its hash is stored — if you lose
    it, press **Đổi** to mint a new one; already-issued clients/tokens
@@ -41,11 +42,16 @@ with tag-triggered CD releases.
 2. In Gemini, add a custom connector with that URL and **leave
    Client ID / Client Secret empty** — Gemini registers itself via
    DCR (RFC 7591), then redirects to this app's `/authorize` page.
-3. Enter the owner password there (it is *not* your Google
-   password). Gemini receives an access token (1 h) + rotating
+   In ChatGPT, go to **chatgpt.com/plugins → Add custom MCP
+   server**, paste the same URL, choose **OAuth** and leave the
+   client credentials empty — ChatGPT registers via DCR too and
+   uses its stable redirect URI (this server returns the RFC 9207
+   `iss` parameter ChatGPT requires for it).
+3. Enter the owner password there (it is *not* your Google/OpenAI
+   password). The client receives an access token (1 h) + rotating
    refresh token; revoke a client any time in tab Kết nối.
-4. Pick a **default project** in the same tab: Gemini sends no cwd,
-   so cwd-less calls land in that project.
+4. Pick a **default project** in the same tab: Gemini/ChatGPT send
+   no cwd, so cwd-less calls land in that project.
 5. One connector per hostname: Google binds connectors by hostname,
    and a second connector on the same host can cause 401s. Use a
    distinct hostname per machine/connector.

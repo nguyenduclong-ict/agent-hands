@@ -247,16 +247,16 @@
     </div>
     <div class="muted small">Dùng để tạo link xem file trong chat. Xoay key làm link cũ mất hiệu lực ngay.</div>
 
-    <h3>Gemini web (OAuth)</h3>
-    <div class="notice info">Trong Gemini: thêm custom connector, dán MCP URL dưới đây và <b>để trống Client ID / Client Secret</b> — Gemini tự đăng ký (DCR). Trang cho phép sẽ hỏi <b>owner password</b> ở dưới (không phải mật khẩu Google). Mỗi hostname chỉ gắn một connector Gemini; thêm connector thứ hai trên cùng hostname có thể gây lỗi 401.</div>
-    <label>MCP URL cho Gemini</label>
+    <h3>Gemini web / ChatGPT (OAuth)</h3>
+    <div class="notice info"><b>Gemini:</b> thêm custom connector, dán MCP URL dưới đây, <b>để trống Client ID / Client Secret</b> — Gemini tự đăng ký (DCR). <b>ChatGPT:</b> vào chatgpt.com/plugins → Add custom MCP server, dán cùng MCP URL, chọn OAuth và để trống client credentials. Trang cho phép sẽ hỏi <b>owner password</b> ở dưới (không phải mật khẩu Google/OpenAI). Mỗi hostname chỉ gắn một connector Gemini; thêm connector thứ hai trên cùng hostname có thể gây lỗi 401.</div>
+    <label>MCP URL cho Gemini / ChatGPT</label>
     <div class="row">
       <input type="text" id="g-mcp-url" class="grow mono" readonly>
       <button class="btn secondary" data-action="copy-gemini-url">Copy</button>
     </div>
     <label>Owner password</label>
     <div id="g-owner"></div>
-    <label>Project mặc định (client không gửi cwd, ví dụ Gemini, sẽ làm việc ở đây)</label>
+    <label>Project mặc định (client không gửi cwd, ví dụ Gemini/ChatGPT, sẽ làm việc ở đây)</label>
     <select id="g-default-project"></select>
     <h3>OAuth client đã kết nối</h3>
     <div id="g-clients"></div>
@@ -706,7 +706,7 @@ function renderOAuth(s){
       +'<button class="btn danger small" data-action="revoke-oauth" data-id="'+esc(c.client_id)+'">Thu hồi</button></div>'
       +'<div class="muted small">Duyệt lúc '+(c.approved_at?esc(fmtLocal(c.approved_at)):"chưa duyệt")
       +' · dùng gần nhất '+(c.last_used_at?esc(fmtLocal(c.last_used_at)):"—")+'</div></div>').join("")
-    : '<div class="muted">Chưa có OAuth client nào. Thêm connector trong Gemini để bắt đầu.</div>';
+    : '<div class="muted">Chưa có OAuth client nào. Thêm connector trong Gemini/ChatGPT để bắt đầu.</div>';
 }
 function renderPlans(s){
   const plans=s.plans||[];

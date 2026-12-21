@@ -249,6 +249,28 @@ Sau Phase 3: **28 tool**.
       owner password, lưu ý 1 connector/hostname) + cắm client MCP thường bằng API key.
 - [ ] Release kế (v0.5.1+): xóa alias tên tool cũ sau khi rà log không còn ai gọi.
 
+### Bổ sung 21/12 10:15 — ChatGPT plugin (cùng PR #5, một đợt release)
+
+Đại ca duyệt bổ sung hỗ trợ ChatGPT vào PR #5, gộp một đợt v0.5.0.
+ChatGPT plugin dùng cùng MCP + OAuth 2.1 (discovery/DCR/PKCE đã có);
+chỉ thiếu 2 chỗ, đã patch:
+
+- [x] Redirect allowlist DCR thêm ChatGPT:
+      `https://chatgpt.com/connector_platform_oauth_redirect` (exact)
+      và `https://chatgpt.com/connector/oauth/{callback_id}` (một
+      segment, không query/fragment/userinfo); host/path khác reject.
+      Allowlist Google cho Gemini giữ nguyên.
+- [x] Issuer identification RFC 9207: metadata quảng bá
+      `authorization_response_iss_parameter_supported: true`; mọi
+      authorization response redirect (code và error) kèm
+      `iss=<issuer khớp metadata>` — điều kiện để ChatGPT dùng
+      redirect ổn định. Không làm CIMD (DCR được OpenAI hỗ trợ).
+- [x] UI tab Kết nối + README ghi cả Gemini và ChatGPT
+      (chatgpt.com/plugins → Add custom MCP server → OAuth, để
+      trống client credentials); screenshot connection cập nhật.
+- [ ] Chưa kiểm chứng: ChatGPT thật qua tunnel, tài khoản/plugin
+      của Đại ca, Cloudflare có chặn egress OpenAI hay không.
+
 ## Rủi ro / điểm cần để mắt
 
 - **OAuth là bề mặt tấn công mới** trên hostname public: DCR mở cho ai cũng đăng ký

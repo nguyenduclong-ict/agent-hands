@@ -1,7 +1,7 @@
 //! MCP Streamable-HTTP server (agent-hands).
 //! POST /mcp JSON-RPC (initialize, ping, tools/list, tools/call),
 //! GET /health, GET /file, GET /projects, plus OAuth 2.1 for
-//! Gemini web: discovery, DCR /register, /authorize, /token.
+//! Gemini web + ChatGPT plugins: discovery, DCR, /authorize, /token.
 //! Bearer auth (API key or OAuth access token), Host validation.
 
 use crate::device::{DeviceAgent, VERSION};
@@ -145,7 +145,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         })
 }
 
-/// 401/429 with the RFC 9728 pointer OAuth clients (Gemini) need to
+/// 401/429 with the RFC 9728 pointer OAuth clients (Gemini/ChatGPT) need to
 /// discover the authorization server.
 fn auth_error(device: &DeviceAgent, headers: &HeaderMap, code: u16) -> axum::response::Response {
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED);
@@ -511,7 +511,7 @@ fn build_instructions(device: &DeviceAgent) -> String {
     text
 }
 
-// ---- OAuth 2.1 (Gemini web custom connector) -------------------------
+// ---- OAuth 2.1 (Gemini web connector + ChatGPT plugin) --------------
 
 async fn oauth_protected_resource(
     State(device): State<Arc<DeviceAgent>>,
@@ -540,6 +540,7 @@ async fn oauth_authorization_server(
     let origin = origin(&device, &headers);
     Json(serde_json::json!({
         "issuer": origin,
+        "authorization_response_iss_parameter_supported": true,
         "authorization_endpoint": format!("{origin}/authorize"),
         "token_endpoint": format!("{origin}/token"),
         "registration_endpoint": format!("{origin}/register"),
@@ -584,10 +585,11 @@ async fn oauth_authorize_get(
     if !host_allowed(&device, &headers) {
         return (StatusCode::FORBIDDEN, "Host header not allowed").into_response();
     }
-    let resource = format!("{}/mcp", origin(&device, &headers));
+    let issuer = origin(&device, &headers);
+    let resource = format!("{issuer}/mcp");
     match device
         .oauth
-        .validate_authorize(&authorize_params(&params), &resource)
+        .validate_authorize(&authorize_params(&params), &resource, &issuer)
     {
         Ok(req) => (
             StatusCode::OK,
@@ -624,8 +626,9 @@ async fn oauth_authorize_post(
     if let Some(challenge) = form.get("code_challenge") {
         params.insert("code_challenge".into(), challenge.clone());
     }
-    let resource = format!("{}/mcp", origin(&device, &headers));
-    let req = match device.oauth.validate_authorize(&params, &resource) {
+    let issuer = origin(&device, &headers);
+    let resource = format!("{issuer}/mcp");
+    let req = match device.oauth.validate_authorize(&params, &resource, &issuer) {
         Ok(req) => req,
         Err((302, url)) => {
             return (StatusCode::FOUND, [(axum::http::header::LOCATION, url)], "").into_response()

@@ -411,6 +411,11 @@ async fn oauth_gemini_flow_and_new_tools() {
         as_meta.contains("/register") && as_meta.contains("S256"),
         "{as_meta}"
     );
+    assert!(
+        as_meta.contains(r#""authorization_response_iss_parameter_supported":true"#)
+            || as_meta.contains(r#""authorization_response_iss_parameter_supported": true"#),
+        "RFC 9207 advertised: {as_meta}"
+    );
     let unauth = post_mcp(
         port,
         None,
@@ -502,6 +507,52 @@ async fn oauth_gemini_flow_and_new_tools() {
         .unwrap()
         .to_string();
     assert!(location.contains("state=xyz"), "{location}");
+    assert!(
+        location.contains(&format!(
+            "iss={}",
+            agent_hands_core::oauth::percent_encode(&format!("http://127.0.0.1:{port}"))
+        )),
+        "RFC 9207 iss matches metadata issuer: {location}"
+    );
+
+    // ChatGPT plugin: stable redirect registers via DCR; a
+    // request-layer authorize error redirects back with iss.
+    let chatgpt = http_req(
+        port,
+        "POST",
+        "/register",
+        "Content-Type: application/json\r\n",
+        r#"{"redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"token_endpoint_auth_method":"none","client_name":"ChatGPT"}"#,
+    );
+    assert!(chatgpt.contains("201"), "{chatgpt}");
+    let chatgpt_id = body_json(&chatgpt)["client_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bad_chatgpt = http_req(
+        port,
+        "POST",
+        "/register",
+        "Content-Type: application/json\r\n",
+        r#"{"redirect_uris":["https://chatgpt.com/other"],"token_endpoint_auth_method":"none"}"#,
+    );
+    assert!(bad_chatgpt.contains("400"), "{bad_chatgpt}");
+    let err_qs = format!(
+        "response_type=token&client_id={chatgpt_id}&redirect_uri={}&state=c1",
+        agent_hands_core::oauth::percent_encode(
+            "https://chatgpt.com/connector_platform_oauth_redirect"
+        )
+    );
+    let err_resp = http_req(port, "GET", &format!("/authorize?{err_qs}"), "", "");
+    assert!(err_resp.contains("302"), "{err_resp}");
+    assert!(
+        err_resp.contains("error=unsupported_response_type")
+            && err_resp.contains(&format!(
+                "iss={}",
+                agent_hands_core::oauth::percent_encode(&format!("http://127.0.0.1:{port}"))
+            )),
+        "iss on ChatGPT error redirect: {err_resp}"
+    );
     let code = location
         .split("code=")
         .nth(1)
