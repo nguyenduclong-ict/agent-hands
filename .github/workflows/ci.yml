@@ -1,0 +1,41 @@
+name: Warm cache
+
+# Cache warmer only — not a test gate (local tests recorded in the PR
+# remain the gate). Release runs on tags, and GitHub Actions caches
+# are isolated per ref: a cache written on tag v0.5.0 is invisible to
+# tag v0.5.1, so every release rebuilt all dependencies from scratch
+# (sccache 0% hits, ~18 min). Caches written on the default branch
+# are readable from every ref, so this workflow builds the same
+# release profile on main after each merge, and release.yml restores
+# it via the identical rust-cache shared-key below.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-cache
+  cancel-in-progress: true
+
+jobs:
+  warm-cache-windows:
+    name: Warm Windows release cache
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      # Same package, profile and target the release build compiles
+      # before NSIS packaging, so the cached dependency artifacts
+      # match what a tag release needs.
+      - run: cargo build --release -p agent-hands --target x86_64-pc-windows-msvc
