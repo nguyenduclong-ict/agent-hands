@@ -520,6 +520,37 @@ function Dashboard({
   );
 }
 
+/** Copies a pending pairing's 6-digit code and confirms for a moment. */
+function PairingCodeCopy({ code, onNotify }: { code: string; onNotify: (message: string) => void }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      onNotify("Pairing code copied.");
+    } catch {
+      onNotify("Clipboard access is unavailable; select and copy the code.");
+    }
+  };
+  return (
+    <button
+      type="button"
+      className={`button pairing-copy ${copied ? "copied" : ""}`}
+      title="Copy pairing code"
+      aria-label={`Copy pairing code ${code}`}
+      onClick={() => void copy()}
+    >
+      {copied ? <Check size={14} /> : <Copy size={14} />}
+      {copied ? "Copied" : "Copy code"}
+    </button>
+  );
+}
+
 function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError }: {
   snapshot: StateSnapshot | null;
   onTunnel: () => void;
@@ -772,9 +803,11 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
               </div>
               {pairings.length ? pairings.map((pairing, index) => {
                 const id = asText(pairing.id, String(index));
+                const code = asText(pairing.code, "");
                 return <div className="simple-list-row" key={id}>
                   <ShieldCheck size={16} />
                   <div><strong>{asText(pairing.client_name, "AI client")}</strong><span>Code: <strong className="pairing-code">{asText(pairing.code)}</strong> · expires in {asText(pairing.expires_in_secs, "—")}s</span></div>
+                  {code ? <PairingCodeCopy code={code} onNotify={onError} /> : null}
                   <button className="icon-button" title="Cancel pairing" aria-label="Cancel pairing" disabled={!!actionBusy} onClick={() => void performConnectionAction(`cancel-${id}`, () => cancelPairing(id), "Pairing cancelled.")}><X size={15} /></button>
                 </div>;
               }) : <div className="empty-inline"><CircleHelp size={18} />No pending pairings.</div>}

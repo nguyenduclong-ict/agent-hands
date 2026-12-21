@@ -1401,6 +1401,11 @@ tbody tr:hover { background: var(--surface-2); }
 
 .pairing-code { font-family: var(--font-mono); font-size: 12.5px; font-weight: 600; letter-spacing: 0.1em; color: var(--text); }
 
+/* Copy button beside a pending pairing code: compact, with a success state. */
+.pairing-copy { min-height: 30px; padding: 0 10px; font-size: 12px; flex: none; }
+.pairing-copy.copied { color: var(--success); border-color: rgba(52, 211, 153, 0.35); background: var(--success-bg); }
+.pairing-copy.copied svg { color: var(--success); }
+
 .permission-summary { display: grid; gap: 3px; padding: 12px 0 2px; }
 .permission-summary span { color: var(--subtle); font-size: 12px; }
 .permission-summary strong { color: var(--text); font-size: 14px; font-weight: 600; }
