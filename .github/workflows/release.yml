@@ -61,12 +61,29 @@ jobs:
           releaseBody: |
             ## agent-hands — local MCP hands for AI agents
 
-            This release fixes UI issues reported in v0.6.2 and makes the
-            Tasks and Tool History lists update live.
+            This release adds the Grok web connector and lets the owner
+            approve an OAuth redirect origin without a rebuild.
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
-            ### What's new in v0.6.3
+            ### What's new in v0.6.4
+            - **Grok custom MCP connector**: `grok.com/connectors → New
+              Connector → Custom`, paste the MCP URL, leave the client
+              credentials empty. Grok registers via DCR and exchanges the
+              code at its own callback, which is now built in. (Requires a
+              publicly reachable URL — the Cloudflare tunnel.)
+            - **Owner-approved redirect origins**: a client whose callback is
+              not built in is no longer a dead end. Connections → AI clients
+              lists the blocked attempt (host + path, all offenders of a
+              registration) and lets you allow that exact origin or the whole
+              host with one click; an editor manages the list, with a Grok
+              quick-add. Matching stays strict: https, exact host, no
+              wildcards, no userinfo/query/fragment; loopback
+              (`localhost:3000`) is accepted over http for local development.
+              Allowing an origin never approves a client — the 6-digit
+              pairing code is still required.
+
+            ### Also in this line (v0.6.3)
             - **Tool History without the Principal column**: the table is now
               Time · Tool · Summary · Status · Duration. The principal filter
               and the principal in the detail modal stay.
@@ -79,7 +96,7 @@ jobs:
               focus. New tool calls and task status/output changes appear
               automatically without a manual refresh.
 
-            ### Also in this line
+            ### Earlier in this line
             - v0.6.2: `~/.agents` is always an allowed root (read + write);
               pending OAuth pairings update live on Connections → AI clients.
             - v0.6.1: Orca-style dark/light redesign; centered tool-call detail
