@@ -35,7 +35,7 @@ pub fn tool_definitions() -> serde_json::Value {
             },
         })
     };
-    serde_json::json!([
+    let mut tools = serde_json::json!([
         tool("system_status", "Machine status: OS, CPU, RAM, disk, GPU, uptime, running tasks, permission mode, default project", serde_json::json!({}), serde_json::json!([]), true, false, true),
         tool("list_projects", "List project folders: registered projects plus folders discovered inside allowed roots, with default_project_id. Pass a project id/path as cwd to other tools; cwd-less calls land in the default project.", serde_json::json!({}), serde_json::json!([]), true, false, true),
         tool("get_project_context", "Start work in a project in one read-only call: instruction files, skill/agent/command metadata, MCP servers at the cwd, environment. cwd = project id/name/path (argument or params.cwd); absent = default project.", serde_json::json!({"cwd": {"type": "string"}}), serde_json::json!([]), true, false, true),
@@ -64,7 +64,43 @@ pub fn tool_definitions() -> serde_json::Value {
         tool("execute", "Code Mode: run a Rhai script that calls tools in-process. Syntax: let r = tools.read_file(#{path: \"a.txt\"}); tools.gather([#{tool:\"grep\",arguments:#{query:\"TODO\"}}]) runs ≤8 calls in parallel (results [{ok,result|error}] in order); mem.get/set/has/delete/keys/clear share session_memory; log(x) records output; the final expression is the result. No import/fs/network/clock outside tools.*. Every tool call passes the same guard + permission approval as a normal call. Caps: 64 tool calls, 120 s, 6 concurrent. Waits wait_ms_before_async (default 30000) then returns {execution_id,status:running} for poll_execution.", serde_json::json!({"code": {"type": "string"}, "wait_ms_before_async": {"type": "integer", "minimum": 0}}), serde_json::json!(["code"]), false, true, false),
         tool("poll_execution", "Poll an execute run by execution_id: status running|done|failed|cancelled|timeout, result, error, logs, tool_calls.", serde_json::json!({"execution_id": {"type": "string"}}), serde_json::json!(["execution_id"]), true, false, true),
         tool("cancel_execution", "Cancel a running execute script by execution_id. A tool call already in flight is not interrupted.", serde_json::json!({"execution_id": {"type": "string"}}), serde_json::json!(["execution_id"]), false, true, true),
-    ])
+    ]);
+    // MCP Apps UI (ChatGPT): plan/task widget. Tools stay fully
+    // usable as text/structuredContent in clients that do not
+    // render UI (Gemini, Emi). openai/outputTemplate is the
+    // ChatGPT compatibility alias of _meta.ui.resourceUri.
+    if let Some(arr) = tools.as_array_mut() {
+        for tool in arr.iter_mut() {
+            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(name, "manage_plan" | "manage_task" | "system_status") {
+                if let Some(obj) = tool.as_object_mut() {
+                    obj.insert(
+                        "_meta".into(),
+                        serde_json::json!({
+                            "ui": {"resourceUri": PLAN_TASK_UI_URI, "visibility": ["model", "app"]},
+                            "openai/outputTemplate": PLAN_TASK_UI_URI,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    tools
+}
+
+/// MCP Apps widget resource (ChatGPT plan/task card).
+pub const PLAN_TASK_UI_URI: &str = "ui://agent-hands/plan-task.html";
+const PLAN_TASK_HTML: &str = include_str!("../assets/plan-task.html");
+
+fn ui_resource_meta() -> serde_json::Value {
+    serde_json::json!({
+        "ui": {
+            // Self-contained widget: no external resources, no
+            // direct network; data only via the host bridge.
+            "csp": {"resourceDomains": [], "connectDomains": []},
+            "prefersBorder": true,
+        }
+    })
 }
 
 /// Tool names for the UI, derived from tool_definitions() so the MCP
@@ -256,7 +292,7 @@ async fn mcp_post(
                 "jsonrpc":"2.0","id":id,
                 "result":{
                     "protocolVersion":negotiate_protocol(requested),
-                    "capabilities":{"tools":{}},
+                    "capabilities":{"tools":{},"resources":{}},
                     "serverInfo":{
                         "name":"agent-hands",
                         "title":"agent-hands — local MCP hands for AI agents",
@@ -291,6 +327,46 @@ async fn mcp_post(
                     "error":{"code":-32602,"message":e}
                 }))
                 .into_response(),
+            }
+        }
+        "resources/list" => Json(serde_json::json!({
+            "jsonrpc":"2.0","id":id,
+            "result":{"resources":[{
+                "uri": PLAN_TASK_UI_URI,
+                "name": "agent-hands plan & tasks",
+                "description": "Live work-plan checklist and background-task status card (MCP Apps UI for ChatGPT).",
+                "mimeType": "text/html;profile=mcp-app",
+                "_meta": ui_resource_meta(),
+            }]}
+        }))
+        .into_response(),
+        "resources/templates/list" => Json(serde_json::json!({
+            "jsonrpc":"2.0","id":id,"result":{"resourceTemplates":[]}
+        }))
+        .into_response(),
+        "resources/read" => {
+            let uri = req
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if uri == PLAN_TASK_UI_URI {
+                Json(serde_json::json!({
+                    "jsonrpc":"2.0","id":id,
+                    "result":{"contents":[{
+                        "uri": PLAN_TASK_UI_URI,
+                        "mimeType": "text/html;profile=mcp-app",
+                        "text": PLAN_TASK_HTML,
+                        "_meta": ui_resource_meta(),
+                    }]}
+                }))
+                .into_response()
+            } else {
+                Json(serde_json::json!({
+                    "jsonrpc":"2.0","id":id,
+                    "error":{"code":-32002,"message":format!("Resource not found: {uri}")}
+                }))
+                .into_response()
             }
         }
         "tools/call" => {

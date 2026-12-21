@@ -1434,6 +1434,7 @@ mod tests {
         assert_eq!(form["c"], "/r/x");
     }
 
+
     #[test]
     fn full_flow_public_client_and_refresh_reuse() {
         let (_dir, store) = store();

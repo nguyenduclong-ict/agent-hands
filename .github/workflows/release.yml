@@ -1,10 +1,15 @@
 name: Release
 
-# CD only (boss standing rule: NO CI on push/PR, and no check+test
-# job on release either — removed 2026-12-20 to save time; local
-# tests recorded in the PR are the gate). This workflow runs on
-# version tags and manual dispatch and only builds/publishes the
-# Windows release.
+# CD only (no check+test job on release — removed 2026-12-20 to
+# save time; local tests recorded in the PR are the gate). This
+# workflow runs on version tags and manual dispatch and only
+# builds/publishes the Windows release. Dependency cache comes from
+# the warm-cache workflow on main (ci.yml): Actions caches are
+# isolated per ref, so a tag run cannot reuse a previous tag's
+# cache, but it can read the default branch's cache via the shared
+# rust-cache key below. sccache was removed 2026-12-21: on tag runs
+# it scored 0% hits while spending ~164 s writing a cache no later
+# run could read.
 on:
   push:
     tags: ["v*"]
@@ -17,14 +22,15 @@ jobs:
   build-windows:
     name: Build Windows (.exe / NSIS) + Release
     runs-on: windows-latest
-    env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: mozilla-actions/sccache-action@v0.0.9
+        with:
+          # Must match ci.yml exactly so the tag run restores the
+          # cache warmed on main (rust-cache's default key includes
+          # the job id, which differs between the two workflows).
+          shared-key: windows-release
       - uses: actions/setup-node@v4
         with:
           node-version: 20
