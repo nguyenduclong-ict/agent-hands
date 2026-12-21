@@ -120,7 +120,7 @@ async fn health_tools_list_and_call() {
         init.contains(r#""protocolVersion":"2025-11-25""#),
         "initialize must negotiate a Muse-supported protocol: {init}"
     );
-    assert!(init.contains(r#""capabilities":{"tools":{}}"#), "{init}");
+    assert!(init.contains(r#""capabilities":{"resources":{},"tools":{}}"#), "{init}");
 
     // notifications/initialized must be accepted with 202 (no body needed).
     let notified = post_mcp(
@@ -889,5 +889,110 @@ async fn oauth_gemini_flow_and_new_tools() {
     assert!(
         root.join("victim.txt").exists(),
         "denied command must not run"
+    );
+}
+
+/// MCP Apps UI: resources/list+read serve the plan/task widget,
+/// tools/list carries _meta.ui on manage_plan/manage_task/
+/// system_status, and plain tool calls are unchanged for clients
+/// that never render UI.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_apps_ui_resources_and_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    let device = DeviceAgent::new(dir.path().join("data"));
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    device
+        .save_permissions(
+            PermissionMode::Normal,
+            vec![root.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    device
+        .save_connection(
+            "test-device".into(),
+            port,
+            String::new(),
+            TunnelMode::BehindSharedTunnel,
+            TunnelProtocol::Http2,
+            "127.0.0.1".into(),
+        )
+        .await
+        .unwrap();
+    server::start(device.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let key = device.reveal_api_key();
+
+    let init = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+    );
+    assert!(init.contains(r#""resources":{}"#), "{init}");
+
+    let list = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+    );
+    assert!(list.contains("ui://agent-hands/plan-task.html"), "{list}");
+    assert!(list.contains("text/html;profile=mcp-app"), "{list}");
+
+    let read = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agent-hands/plan-task.html"}}"#,
+    );
+    assert!(read.contains("ui/notifications/tool-result"), "{read}");
+    assert!(read.contains("tools/call"), "{read}");
+    assert!(!read.contains("https://cdn"), "widget must be self-contained: {read}");
+
+    let missing = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"ui://agent-hands/nope.html"}}"#,
+    );
+    assert!(missing.contains("Resource not found"), "{missing}");
+
+    let tools = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#,
+    );
+    let tools_json = body_json(&tools);
+    let arr = tools_json["result"]["tools"].as_array().unwrap();
+    for name in ["manage_plan", "manage_task", "system_status"] {
+        let tool = arr.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(
+            tool["_meta"]["ui"]["resourceUri"], "ui://agent-hands/plan-task.html",
+            "{name} missing _meta.ui: {tool}"
+        );
+        assert_eq!(
+            tool["_meta"]["openai/outputTemplate"], "ui://agent-hands/plan-task.html",
+            "{name} missing outputTemplate alias: {tool}"
+        );
+    }
+    let plain = arr.iter().find(|t| t["name"] == "read_file").unwrap();
+    assert!(plain.get("_meta").is_none(), "read_file must stay plain: {plain}");
+
+    // Plain tool call unchanged: text + structuredContent, no UI needed.
+    let set = post_mcp(
+        port,
+        Some(&key),
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"manage_plan","arguments":{"action":"set","goal":"ship widget","steps":[{"title":"build","status":"done"},{"title":"test","status":"in_progress"}]}}}"#,
+    );
+    let set_json = body_json(&set);
+    assert_eq!(set_json["result"]["isError"], false, "{set}");
+    assert_eq!(
+        set_json["result"]["structuredContent"]["plan"]["goal"], "ship widget",
+        "{set}"
+    );
+    assert!(
+        set_json["result"]["content"][0]["text"].as_str().unwrap().contains("ship widget"),
+        "{set}"
     );
 }

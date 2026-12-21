@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-hands — plan & tasks</title>
+<style>
+  :root{color-scheme:light dark;--text:#1b1b1b;--muted:#5d5d5d;--border:#d8d8d3;--accent:#0f6cbd;--danger:#b3261e;--ok:#107c41;--warn:#8a6100;--bg:transparent;--panel:rgba(127,127,127,.06)}
+  @media (prefers-color-scheme:dark){:root{--text:#f0f0f0;--muted:#a8a8a8;--border:#3a3a3a;--accent:#4da3e8;--danger:#ff8a80;--ok:#5fc98a;--warn:#e0b34c}}
+  *{box-sizing:border-box}
+  body{margin:0;padding:12px 14px;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px;line-height:1.5;color:var(--text);background:var(--bg)}
+  h2{font-size:14px;margin:0 0 2px}
+  h3{font-size:12px;margin:14px 0 6px;color:var(--muted);font-weight:600}
+  .goal{font-weight:600;margin:2px 0 8px}
+  .muted{color:var(--muted)} .small{font-size:12px}
+  ul.steps{list-style:none;margin:0;padding:0}
+  ul.steps li{display:flex;gap:8px;padding:4px 0;border-bottom:1px solid var(--border);align-items:baseline}
+  .mark{flex:0 0 16px;text-align:center}
+  .done{color:var(--ok)} .doing{color:var(--accent)} .failed{color:var(--danger)} .todo{color:var(--muted)}
+  .note{color:var(--muted);font-size:12px}
+  .task{display:flex;gap:8px;align-items:baseline;padding:5px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
+  .task .cmd{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all;flex:1 1 200px}
+  .status-running{color:var(--ok);font-weight:600}.status-failed,.status-killed{color:var(--danger)}.status-done{color:var(--muted)}
+  pre{background:var(--panel);border:1px solid var(--border);border-radius:4px;padding:8px;overflow:auto;max-height:180px;white-space:pre-wrap;word-break:break-word;font-size:12px;margin:6px 0}
+  button{font:inherit;font-size:12px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--text);cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.danger{color:var(--danger);border-color:var(--danger)}
+  .bar{display:flex;gap:8px;align-items:center;margin-bottom:4px}
+  .bar .spacer{flex:1}
+</style>
+</head>
+<body>
+<div class="bar"><h2>agent-hands</h2><span class="muted small" id="machine"></span><span class="spacer"></span>
+<button id="refresh">Làm mới</button></div>
+<div id="plan"><p class="muted">Đang tải plan…</p></div>
+<div id="tasks"></div>
+<div id="log"></div>
+<script>
+"use strict";
+// MCP Apps bridge: JSON-RPC over postMessage with the host
+// (ChatGPT). Falls back to window.openai when present. No external
+// resources; all data arrives via tool results / tools/call.
+let nextId = 1;
+const pending = new Map();
+function send(msg){ window.parent.postMessage(msg, "*"); }
+function request(method, params){
+  const id = nextId++;
+  return new Promise((resolve, reject)=>{
+    pending.set(id, {resolve, reject});
+    send({jsonrpc:"2.0", id, method, params});
+    setTimeout(()=>{ if(pending.delete(id)) reject(new Error("timeout")); }, 30000);
+  });
+}
+async function callTool(name, args){
+  if (window.openai && window.openai.callTool) {
+    const r = await window.openai.callTool(name, args);
+    return (r && (r.structuredContent || r)) || {};
+  }
+  const r = await request("tools/call", {name, arguments: args});
+  return (r && (r.structuredContent || r)) || {};
+}
+function esc(s){return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+const MARKS = {done:["✓","done"], in_progress:["▶","doing"], failed:["✗","failed"], skipped:["–","todo"], pending:["○","todo"]};
+let killArmed = null;
+
+function renderPlan(data){
+  const plan = data && data.plan;
+  const el = document.getElementById("plan");
+  if (!plan || !(plan.steps||[]).length) {
+    el.innerHTML = "<h3>Kế hoạch</h3><p class='muted'>Chưa có plan. Model gọi manage_plan set để hiện checklist tại đây.</p>";
+    return;
+  }
+  const done = plan.steps.filter(s=>s.status==="done").length;
+  el.innerHTML = "<h3>Kế hoạch ("+done+"/"+plan.steps.length+")</h3>"
+    + (plan.goal ? "<div class='goal'>"+esc(plan.goal)+"</div>" : "")
+    + "<ul class='steps'>" + plan.steps.map(s=>{
+        const m = MARKS[s.status] || MARKS.pending;
+        return "<li><span class='mark "+m[1]+"'>"+m[0]+"</span><span>"+esc(s.title)
+          + (s.note ? " <span class='note'>— "+esc(s.note)+"</span>" : "") + "</span></li>";
+      }).join("") + "</ul>"
+    + ((plan.findings||[]).length
+        ? "<h3>Ghi nhận</h3><ul class='steps'>" + plan.findings.map(f=>"<li><span class='mark todo'>•</span><span>"+esc(f)+"</span></li>").join("") + "</ul>"
+        : "");
+}
+function renderTasks(data){
+  const tasks = (data && (data.tasks || data.jobs)) || null;
+  const el = document.getElementById("tasks");
+  if (!tasks) { el.innerHTML = ""; return; }
+  if (!tasks.length) { el.innerHTML = "<h3>Tasks</h3><p class='muted'>Không có task nền nào.</p>"; return; }
+  el.innerHTML = "<h3>Tasks ("+tasks.length+")</h3>" + tasks.slice(0,10).map(t=>{
+    const id = t.task_id || t.job_id || t.id || "";
+    const kill = t.status === "running"
+      ? "<button class='danger' data-kill='"+esc(id)+"'>"+(killArmed===id?"Chắc chắn kill?":"Kill")+"</button>" : "";
+    return "<div class='task'><span class='status-"+esc(t.status)+"'>"+esc(t.status)+"</span>"
+      + "<span class='cmd'>"+esc(t.command || t.label || id)+"</span>" + kill + "</div>";
+  }).join("");
+  el.querySelectorAll("[data-kill]").forEach(b=>b.onclick=async()=>{
+    const id = b.dataset.kill;
+    if (killArmed !== id) { killArmed = id; refresh(false); return; }
+    killArmed = null;
+    try { await callTool("manage_task", {action:"kill", task_id:id}); } catch(e){}
+    refresh(true);
+  });
+}
+function renderResult(data){
+  if (!data || typeof data !== "object") return;
+  if ("plan" in data || "cleared" in data) renderPlan(data);
+  if (data.tasks || data.jobs) renderTasks(data);
+  if (data.device_name || data.agent_name) {
+    document.getElementById("machine").textContent =
+      (data.device_name||data.agent_name) + " · " + (data.os||"") + " · RAM trống " +
+      Math.round((data.ram_available_mb||0)/1024) + " GB · tasks chạy: " + (data.running_tasks ?? data.running_jobs ?? 0);
+  }
+  if (typeof data.output === "string" && data.output) {
+    const tail = data.output.slice(-4000);
+    document.getElementById("log").innerHTML = "<h3>Log task</h3><pre>"+esc(tail)+"</pre>";
+  }
+  if (data.task_id && data.status && !data.tasks) {
+    document.getElementById("log").innerHTML = "<h3>Task "+esc(data.task_id)+"</h3><p>Trạng thái: <b class='status-"+esc(data.status)+"'>"+esc(data.status)+"</b></p>"
+      + (data.command ? "<pre>"+esc(data.command)+"</pre>" : "");
+  }
+}
+async function refresh(fetchAll){
+  if (fetchAll) {
+    try { renderPlan(await callTool("manage_plan", {action:"get"})); } catch(e){}
+    try { renderTasks(await callTool("manage_task", {action:"list", limit:10})); } catch(e){}
+  } else {
+    // re-render kill-armed state without refetching
+    const el = document.getElementById("tasks");
+    el.querySelectorAll("[data-kill]").forEach(b=>{
+      b.textContent = killArmed === b.dataset.kill ? "Chắc chắn kill?" : "Kill";
+    });
+  }
+}
+document.getElementById("refresh").onclick = ()=>refresh(true);
+
+window.addEventListener("message", ev=>{
+  const msg = ev.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  if (msg.id !== undefined && pending.has(msg.id)) {
+    const p = pending.get(msg.id); pending.delete(msg.id);
+    if (msg.error) p.reject(new Error(msg.error.message || "error")); else p.resolve(msg.result);
+    return;
+  }
+  if (msg.method === "ui/notifications/tool-result") {
+    const r = msg.params || {};
+    renderResult(r.structuredContent || r);
+  }
+});
+
+// Handshake, then pull current plan/tasks so the widget is useful
+// even when opened from system_status.
+request("ui/initialize", {
+  protocolVersion: "2025-06-18",
+  appInfo: {name: "agent-hands plan-task", version: "1"},
+  appCapabilities: {}
+}).then(()=>{ send({jsonrpc:"2.0", method:"ui/notifications/initialized", params:{}}); })
+  .catch(()=>{})
+  .finally(()=>{
+    if (window.openai && window.openai.toolOutput) renderResult(window.openai.toolOutput);
+    refresh(true);
+  });
+</script>
+</body>
+</html>
