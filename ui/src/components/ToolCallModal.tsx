@@ -5,6 +5,8 @@ import type { HistoryRecord } from "../types";
 /** Fields already surfaced elsewhere in the modal, so not repeated in Overview. */
 const META_KEYS = new Set([
   "id",
+  "tool",
+  "principal",
   "ts",
   "time",
   "started_at",
@@ -187,6 +189,12 @@ export default function ToolCallModal({
   const error = detail?.error ?? (tone === "danger" ? detail?.detail : undefined);
   const principal = asText(detail?.principal ?? record.principal, "api-key");
 
+  // The backend sometimes copies the failure text into both `output` and
+  // `error`. Showing the identical block twice only adds noise.
+  const outputText = renderBody(output).text.trim();
+  const errorText = renderBody(error).text.trim();
+  const showError = errorText !== "" && errorText !== outputText;
+
   // Everything the backend returned that we did not already show above.
   const extraFields = useMemo(() => {
     if (!detail) return [] as [string, unknown][];
@@ -261,7 +269,7 @@ export default function ToolCallModal({
             <>
               <CodeSection title="Arguments" value={args} emptyText="This call recorded no arguments." />
               <CodeSection title="Output" value={output} emptyText="This call produced no captured output." />
-              {error ? <CodeSection title="Error" value={error} emptyText="No error recorded." /> : null}
+              {showError ? <CodeSection title="Error" value={error} emptyText="No error recorded." /> : null}
 
               {extraFields.length ? (
                 <section className="detail-section open">

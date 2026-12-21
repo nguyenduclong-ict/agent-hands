@@ -1064,9 +1064,12 @@ tbody tr:hover { background: var(--surface-2); }
   min-height: 0;
   overflow: auto;
   padding: 16px 22px 20px;
-  display: grid;
+  /* Flex column, not grid: grid items with overflow:hidden shrink to fit the
+     dialog and clip their code panes on shorter windows. Flex children keep
+     their content height and the modal body scrolls instead. */
+  display: flex;
+  flex-direction: column;
   gap: 12px;
-  align-content: start;
 }
 .modal-loading {
   min-height: 180px;
@@ -1092,7 +1095,8 @@ tbody tr:hover { background: var(--surface-2); }
 .modal-error span { color: var(--muted); overflow-wrap: anywhere; }
 .modal-error p { margin: 2px 0 0; color: var(--subtle); font-size: 12px; }
 
-.detail-section { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+/* flex: none keeps every section at its natural height inside the scrolling body. */
+.detail-section { flex: none; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .detail-section-head {
   width: 100%;
   display: flex;
@@ -1173,7 +1177,9 @@ tbody tr:hover { background: var(--surface-2); }
 
 .detail-meta-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  /* auto-fit collapses empty tracks so the container background never shows
+     as a ghost cell when there are fewer items than columns. */
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 1px;
   margin: 0 9px 9px;
   background: var(--border);

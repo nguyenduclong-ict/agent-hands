@@ -251,6 +251,31 @@ function statusClass(value: unknown): string {
   return "status-pill neutral";
 }
 
+/** Quiet list reload cadence for Tasks and Tool History (ms). */
+const LIVE_LIST_POLL_MS = 3_000;
+
+/**
+ * Re-run `reload` on an interval while this page is mounted and visible, and
+ * immediately when the window/tab becomes visible again. Callers use a quiet
+ * reload so rows update in place without toggling the loading indicator.
+ */
+function useLiveReload(reload: () => void, intervalMs: number, enabled: boolean) {
+  useEffect(() => {
+    if (!enabled) return;
+    const tick = () => {
+      if (document.visibilityState === "visible") reload();
+    };
+    const timer = window.setInterval(tick, intervalMs);
+    window.addEventListener("focus", tick);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", tick);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [enabled, intervalMs, reload]);
+}
+
 function PageHeading({ title, description, children }: { title: string; description: string; children?: ReactNode }) {
   return (
     <div className="page-heading">
@@ -905,24 +930,56 @@ function TasksPage({ desktop, onError }: { desktop: boolean; onError: (message: 
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const selectedRef = useRef<JobRecord | null>(null);
+  useEffect(() => { selectedRef.current = selected; }, [selected]);
 
-  const load = useCallback(async () => {
+  const readOutput = useCallback(async (id: string): Promise<string | null> => {
+    try {
+      const detail = await getJobOutput(id);
+      const record = asRecord(detail);
+      return asText(record.output ?? record.stdout ?? record.text, JSON.stringify(detail, null, 2));
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const load = useCallback(async (options?: { quiet?: boolean }) => {
     if (!desktop) return;
-    setLoading(true);
+    const quiet = options?.quiet === true;
+    if (!quiet) setLoading(true);
     try {
       const next = await getJobs(page, pageSize, filter);
       setResult(next);
-      setSelected((current) => current ? next.items.find((item) => item.id === current.id) ?? null : null);
+      const current = selectedRef.current;
+      if (current) {
+        const updated = next.items.find((item) => item.id === current.id) ?? null;
+        if (!updated) {
+          selectedRef.current = null;
+          setSelected(null);
+        } else if (updated.status !== current.status) {
+          // The task moved between states (e.g. running -> done): refresh the
+          // selected detail and captured output along with the row.
+          selectedRef.current = updated;
+          setSelected(updated);
+          const nextOutput = await readOutput(updated.id);
+          if (nextOutput !== null) setOutput(nextOutput);
+        }
+      }
     } catch (error) {
-      onError(String(error));
+      if (!quiet) onError(String(error));
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
     }
-  }, [desktop, filter, onError, page, pageSize]);
+  }, [desktop, filter, onError, page, pageSize, readOutput]);
 
   useEffect(() => { void load(); }, [load]);
 
+  // Live list: poll quietly so new tasks and status changes appear in place.
+  const reloadQuietly = useCallback(() => { void load({ quiet: true }); }, [load]);
+  useLiveReload(reloadQuietly, LIVE_LIST_POLL_MS, desktop);
+
   const choose = async (job: JobRecord) => {
+    selectedRef.current = job;
     setSelected(job);
     setOutput("");
     try {
@@ -1013,20 +1070,26 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
   const [detailError, setDetailError] = useState<string | null>(null);
   const detailRequest = useRef(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (options?: { quiet?: boolean }) => {
     if (!desktop) return;
-    setLoading(true);
+    const quiet = options?.quiet === true;
+    if (!quiet) setLoading(true);
     try {
       const next = await getHistory(page, pageSize, query, status, "", principal);
       setResult(next);
     } catch (error) {
-      onError(String(error));
+      if (!quiet) onError(String(error));
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
     }
   }, [desktop, onError, page, pageSize, principal, query, status]);
 
   useEffect(() => { void load(); }, [load]);
+
+  // Live list: poll quietly so newly recorded tool calls appear without a
+  // manual search, and refresh the moment the window regains focus.
+  const reloadQuietly = useCallback(() => { void load({ quiet: true }); }, [load]);
+  useLiveReload(reloadQuietly, LIVE_LIST_POLL_MS, desktop);
 
   const choose = async (item: HistoryRecord) => {
     const requestId = ++detailRequest.current;
@@ -1071,13 +1134,12 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
       <section className="panel table-panel">
         <div className="table-scroll">
           <table>
-            <thead><tr><th>Time</th><th>Tool</th><th>Principal</th><th>Summary</th><th>Status</th><th>Duration</th></tr></thead>
+            <thead><tr><th>Time</th><th>Tool</th><th>Summary</th><th>Status</th><th>Duration</th></tr></thead>
             <tbody>
               {result?.items.map((item) => (
                 <tr key={item.id} className={selected?.id === item.id ? "row-selected" : ""} onClick={() => void choose(item)}>
                   <td title={formatTimestampLong(item.ts ?? item.time)}>{formatTimestamp(item.ts ?? item.time)}</td>
                   <td><code>{asText(item.tool)}</code></td>
-                  <td>{asText(item.principal, "api-key")}</td>
                   <td>{asText(item.summary)}</td>
                   <td><span className={statusClass(item.status)}>{asText(item.status)}</span></td>
                   <td>{formatDuration(item.duration_ms)}</td>
