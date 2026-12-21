@@ -434,8 +434,12 @@ impl DeviceAgent {
             return;
         }
         if let Some(binary) = self.cloudflared.locate_trusted() {
-            self.tunnel
-                .start(token, binary, self.config().tunnel_protocol);
+            self.tunnel.start(
+                token,
+                binary,
+                self.config().tunnel_protocol,
+                self.cloudflared.bin_dir().to_path_buf(),
+            );
             return;
         }
         // No runnable cloudflared: auto-download the pinned,
