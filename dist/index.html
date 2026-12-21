@@ -66,6 +66,11 @@
   .switch{display:flex;align-items:center;gap:10px;margin-top:14px}
   .switch input{width:16px;height:16px;accent-color:var(--accent)}
   .muted{color:var(--muted)} .small{font-size:12px}
+  #confirm-overlay{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;align-items:center;justify-content:center;z-index:60}
+  #confirm-overlay.open{display:flex}
+  .confirm-box{background:#fff;border:1px solid var(--input-border);border-radius:6px;padding:18px;width:min(92vw,440px)}
+  .confirm-box p{margin:0 0 16px}
+  .confirm-actions{display:flex;gap:10px;justify-content:flex-end}
   #toast{position:fixed;right:20px;bottom:20px;background:#fff;border:1px solid var(--input-border);color:var(--text);padding:10px 14px;border-radius:4px;display:none;max-width:420px;z-index:50}
   .approval{border:1px solid #d9a400;border-radius:6px;padding:14px;margin-bottom:12px;background:#fffaf0}
   .progress{height:6px;border-radius:3px;background:#e8e8e4;overflow:hidden;margin:10px 0}
@@ -433,6 +438,15 @@
 </main>
 </div>
 <div id="toast"></div>
+<div id="confirm-overlay" role="dialog" aria-modal="true">
+  <div class="confirm-box">
+    <p id="confirm-message"></p>
+    <div class="confirm-actions">
+      <button class="btn secondary" id="confirm-cancel">Hủy</button>
+      <button class="btn danger" id="confirm-ok">Xác nhận</button>
+    </div>
+  </div>
+</div>
 
 <script>
 const invoke = (window.__TAURI__ && window.__TAURI__.core) ? window.__TAURI__.core.invoke : null;
@@ -597,6 +611,32 @@ function toast(msg){
   t.textContent=msg; t.style.display="block";
   setTimeout(()=>t.style.display="none", 4200);
 }
+// In-page confirm. NEVER use window.confirm(): with the Tauri dialog
+// plugin in WebView2 it is async (returns a Promise), so
+// if(confirm(...)) is always truthy and the destructive call ran
+// before the user answered (revoke-client bug, 2026-12-21).
+let confirmResolve=null;
+function askConfirm(message,okLabel){
+  return new Promise(resolve=>{
+    confirmResolve=resolve;
+    document.getElementById("confirm-message").textContent=message;
+    document.getElementById("confirm-ok").textContent=okLabel||"Xác nhận";
+    document.getElementById("confirm-overlay").classList.add("open");
+    document.getElementById("confirm-cancel").focus();
+  });
+}
+function settleConfirm(value){
+  document.getElementById("confirm-overlay").classList.remove("open");
+  if(confirmResolve){const r=confirmResolve;confirmResolve=null;r(value);}
+}
+document.getElementById("confirm-ok").onclick=()=>settleConfirm(true);
+document.getElementById("confirm-cancel").onclick=()=>settleConfirm(false);
+document.getElementById("confirm-overlay").addEventListener("click",e=>{
+  if(e.target.id==="confirm-overlay") settleConfirm(false);
+});
+document.addEventListener("keydown",e=>{
+  if(e.key==="Escape"&&confirmResolve) settleConfirm(false);
+});
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function fmtUptime(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h}h ${m}m`:`${m}m ${s%60}s`}
 // Backend timestamps are UTC strings ("YYYY-MM-DD HH:MM:SS UTC") or unix
@@ -1025,6 +1065,7 @@ async function showJobDetail(id){
   }catch(e){toast("Lỗi: "+e);}
 }
 async function killJob(id){
+  if(!await askConfirm("Kill task đang chạy này?","Kill task"))return;
   try{await call("kill_job",{id});toast("Đã kill job");refresh();}
   catch(e){toast("Lỗi: "+e);}
 }
@@ -1057,9 +1098,11 @@ document.addEventListener("click",e=>{
   else if(d.action==="copy-owner-password") copyText((state.oauth||{}).owner_password_once||"","owner password");
   else if(d.action==="dismiss-owner-password") call("dismiss_owner_password").then(()=>refresh());
   else if(d.action==="rotate-owner-password"){
-    if(confirm("Đổi owner password? Mật khẩu mới hiện một lần. Client/token OAuth đã cấp không bị thu hồi."))
+    askConfirm("Đổi owner password? Mật khẩu mới hiện một lần. Client/token OAuth đã cấp không bị thu hồi.","Đổi mật khẩu").then(ok=>{
+      if(!ok) return;
       call("rotate_owner_password").then(()=>{toast("Đã sinh owner password mới — lưu lại ngay");refresh();})
       .catch(err=>toast("Lỗi: "+err));
+    });
   }
   else if(d.action==="create-manual-client"){
     const uri=document.getElementById("g-manual-redirect").value.trim();
@@ -1072,9 +1115,11 @@ document.addEventListener("click",e=>{
   else if(d.action==="copy-manual-secret") copyText((manualClientOnce||{}).client_secret||"","Client secret");
   else if(d.action==="dismiss-manual-client"){manualClientOnce=null;refresh();}
   else if(d.action==="revoke-oauth"){
-    if(confirm("Thu hồi OAuth client này? Token của nó mất hiệu lực ngay."))
+    askConfirm("Thu hồi OAuth client này? Token của nó mất hiệu lực ngay.","Thu hồi").then(ok=>{
+      if(!ok) return;
       call("revoke_oauth_client",{clientId:d.id}).then(()=>{toast("Đã thu hồi client");refresh();})
       .catch(err=>toast("Lỗi: "+err));
+    });
   }
 });
 
@@ -1101,6 +1146,7 @@ async function addProject(path,name){
   catch(err){toast("Lỗi thêm project: "+err);}
 }
 async function removeProject(id){
+  if(!await askConfirm("Xóa project này khỏi danh sách? Thư mục trên đĩa không bị xóa, nhưng quyền truy cập qua MCP sẽ mất.","Xóa project"))return;
   try{await call("remove_project",{id});toast("Đã xóa project");refresh();}
   catch(err){toast("Lỗi xóa project: "+err);}
 }
@@ -1185,7 +1231,7 @@ document.getElementById("btn-save-token").onclick=async()=>{
   catch(e){toast("Lỗi: "+e);}
 };
 document.getElementById("btn-delete-token").onclick=async()=>{
-  if(!confirm("Xóa Cloudflare token đã lưu và stop tunnel?"))return;
+  if(!await askConfirm("Xóa Cloudflare token đã lưu và stop tunnel?","Xóa token"))return;
   try{await call("delete_token");toast("Đã xóa token");refresh();}catch(e){toast("Lỗi: "+e);}
 };
 document.getElementById("btn-reveal-key").onclick=async()=>{
@@ -1198,7 +1244,7 @@ document.getElementById("btn-copy-key").onclick=async()=>{
   copyText(revealedKey||await call("reveal_api_key"),"API key");
 };
 document.getElementById("btn-regen-key").onclick=async()=>{
-  if(!confirm("Gen API key mới? Key cũ mất hiệu lực NGAY, Emi sẽ không gọi được nữa cho tới khi cập nhật key mới."))return;
+  if(!await askConfirm("Gen API key mới? Key cũ mất hiệu lực NGAY, Emi sẽ không gọi được nữa cho tới khi cập nhật key mới.","Gen key mới"))return;
   try{await call("regenerate_api_key");revealedKey=null;toast("Đã gen key mới");refresh();}
   catch(e){toast("Lỗi: "+e);}
 };
@@ -1212,7 +1258,7 @@ document.getElementById("btn-copy-filekey").onclick=async()=>{
   copyText(revealedFileKey||await call("reveal_file_key"),"file key");
 };
 document.getElementById("btn-rotate-filekey").onclick=async()=>{
-  if(!confirm("Xoay file key? Mọi link xem file cũ trong chat sẽ chết NGAY. Key MCP không bị ảnh hưởng."))return;
+  if(!await askConfirm("Xoay file key? Mọi link xem file cũ trong chat sẽ chết NGAY. Key MCP không bị ảnh hưởng.","Xoay file key"))return;
   try{await call("regenerate_file_key");revealedFileKey=null;toast("Đã xoay file key — link cũ đã chết");refresh();}
   catch(e){toast("Lỗi: "+e);}
 };
