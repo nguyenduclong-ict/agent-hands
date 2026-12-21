@@ -1,4 +1,4 @@
-use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode};
+use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode, TunnelProtocol};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -63,6 +63,7 @@ async fn health_tools_list_and_call() {
             port,
             String::new(),
             TunnelMode::BehindSharedTunnel,
+            TunnelProtocol::Http2,
             "127.0.0.1".into(),
         )
         .await
@@ -238,6 +239,7 @@ async fn file_endpoint_range_auth_and_rotate() {
             port,
             String::new(),
             TunnelMode::BehindSharedTunnel,
+            TunnelProtocol::Http2,
             "127.0.0.1".into(),
         )
         .await
@@ -387,6 +389,7 @@ async fn oauth_gemini_flow_and_new_tools() {
             port,
             String::new(),
             TunnelMode::BehindSharedTunnel,
+            TunnelProtocol::Http2,
             "127.0.0.1".into(),
         )
         .await
@@ -416,6 +419,26 @@ async fn oauth_gemini_flow_and_new_tools() {
             || as_meta.contains(r#""authorization_response_iss_parameter_supported": true"#),
         "RFC 9207 advertised: {as_meta}"
     );
+    // Discovery aliases clients may derive on their own: RFC 9728
+    // path-suffixed variants + OIDC fallback. Same metadata as the
+    // canonical routes.
+    let pr_alias = http_req(
+        port,
+        "GET",
+        "/.well-known/oauth-protected-resource/mcp",
+        "",
+        "",
+    );
+    assert!(pr_alias.contains("200"), "{pr_alias}");
+    assert_eq!(body_json(&pr_alias), body_json(&discovery));
+    for alias in [
+        "/.well-known/oauth-authorization-server/mcp",
+        "/.well-known/openid-configuration",
+    ] {
+        let resp = http_req(port, "GET", alias, "", "");
+        assert!(resp.contains("200"), "{alias}: {resp}");
+        assert_eq!(body_json(&resp), body_json(&as_meta), "{alias}");
+    }
     let unauth = post_mcp(
         port,
         None,
@@ -634,6 +657,93 @@ async fn oauth_gemini_flow_and_new_tools() {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
     );
     assert!(after_revoke.contains("401"), "{after_revoke}");
+
+    // Manual static client fallback (Gemini DCR-failure form):
+    // owner creates it in the UI, full authorize→token→tools/list.
+    assert!(
+        device
+            .create_manual_oauth_client("https://evil.example.com/r/x")
+            .is_err(),
+        "foreign redirect must be rejected for manual clients too"
+    );
+    let manual_redirect = "https://oauth-redirect.googleusercontent.com/r/manual-it";
+    let manual = device.create_manual_oauth_client(manual_redirect).unwrap();
+    let manual_id = manual["client_id"].as_str().unwrap().to_string();
+    let manual_secret = manual["client_secret"].as_str().unwrap().to_string();
+    let manual_qs = format!(
+        "response_type=code&client_id={manual_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=m1",
+        agent_hands_core::oauth::percent_encode(manual_redirect)
+    );
+    let manual_page = http_req(port, "GET", &format!("/authorize?{manual_qs}"), "", "");
+    assert!(manual_page.contains("Owner password"), "{manual_page}");
+    let manual_form = format!(
+        "client_id={manual_id}&redirect_uri={}&code_challenge={challenge}&state=m1&owner_password={}",
+        agent_hands_core::oauth::percent_encode(manual_redirect),
+        agent_hands_core::oauth::percent_encode(&owner)
+    );
+    let manual_approved = http_req(
+        port,
+        "POST",
+        "/authorize",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &manual_form,
+    );
+    assert!(manual_approved.contains("302"), "{manual_approved}");
+    let manual_code = manual_approved
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    let manual_token_body = format!(
+        "grant_type=authorization_code&client_id={manual_id}&client_secret={manual_secret}&code={manual_code}&redirect_uri={}&code_verifier={verifier}",
+        agent_hands_core::oauth::percent_encode(manual_redirect)
+    );
+    let manual_tokens = body_json(&http_req(
+        port,
+        "POST",
+        "/token",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &manual_token_body,
+    ));
+    let manual_access = manual_tokens["access_token"].as_str().unwrap().to_string();
+    let manual_list = post_mcp(
+        port,
+        Some(&manual_access),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+    );
+    assert!(manual_list.contains("manage_task"), "{manual_list}");
+
+    // OAuth failures land in history with sanitized reasons and
+    // never carry secret/code/token/password values.
+    let details: Vec<String> = device
+        .history
+        .list(200)
+        .into_iter()
+        .filter(|e| e.status == "auth_failure")
+        .map(|e| e.detail)
+        .collect();
+    for expected in [
+        "oauth_register_failure: invalid_redirect_uri host=evil.example.com path=/r/x",
+        "oauth_register_failure: invalid_redirect_uri host=chatgpt.com path=/other",
+        "oauth_authorize_failure: access_denied wrong_owner_password",
+        "oauth_authorize_failure: unsupported_response_type",
+        "oauth_token_failure: invalid_grant refresh_reuse_family_revoked",
+    ] {
+        assert!(
+            details.iter().any(|d| d == expected),
+            "missing history {expected}: {details:?}"
+        );
+    }
+    for secret in [&manual_secret, &owner, &manual_access, &code] {
+        assert!(
+            details.iter().all(|d| !d.contains(secret.as_str())),
+            "secret value must never reach history: {details:?}"
+        );
+    }
 
     // New tools through device dispatch.
     let ws = device

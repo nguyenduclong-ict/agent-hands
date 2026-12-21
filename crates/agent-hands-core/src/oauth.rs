@@ -42,6 +42,12 @@ struct Client {
     auth_method: String,
     #[serde(default)]
     name: String,
+    /// Created by the owner in the UI as a static fallback when DCR
+    /// fails (Gemini manual Client ID/Secret form). Manual clients
+    /// are exempt from the unapproved-client prune/eviction and may
+    /// authenticate with the secret via Basic or form body.
+    #[serde(default)]
+    manual: bool,
     created_at: i64,
     #[serde(default)]
     approved_at: Option<i64>,
@@ -96,6 +102,29 @@ struct OAuthData {
     access: Vec<AccessToken>,
     #[serde(default)]
     refresh: Vec<RefreshToken>,
+}
+
+/// Why a presented OAuth access token did not validate. Recorded
+/// in local history only — the client always gets a generic 401.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessTokenFailure {
+    /// No stored token hash matches the presented token.
+    Unknown,
+    /// Hash matches a token whose expiry has passed.
+    Expired,
+    /// Hash matches a live token bound to a different resource host.
+    HostMismatch,
+}
+
+impl AccessTokenFailure {
+    /// Stable reason string for history: `auth_failure: <reason>`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AccessTokenFailure::Unknown => "unknown_token",
+            AccessTokenFailure::Expired => "expired_token",
+            AccessTokenFailure::HostMismatch => "host_mismatch",
+        }
+    }
 }
 
 pub struct OAuthStore {
@@ -267,6 +296,11 @@ pub struct OAuthError {
     pub status: u16,
     pub error: &'static str,
     pub description: String,
+    /// Sanitized one-line diagnosis for the local history (never
+    /// sent to the client, never contains secret/code/token/
+    /// password values): e.g. `invalid_redirect_uri
+    /// host=evil.example.com path=/r/x`.
+    pub history: Option<String>,
 }
 
 impl OAuthError {
@@ -275,10 +309,53 @@ impl OAuthError {
             status,
             error,
             description: description.into(),
+            history: None,
         }
+    }
+    fn with_history(mut self, history: impl Into<String>) -> Self {
+        self.history = Some(history.into());
+        self
     }
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({"error": self.error, "error_description": self.description})
+    }
+}
+
+/// Host+path of a URI for history diagnosis: query, fragment and
+/// userinfo are stripped (they can carry codes/secrets), length
+/// capped. `https://evil.example.com/r/x?code=…` → `host=evil.example.com path=/r/x`.
+fn history_uri(uri: &str) -> String {
+    let rest = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))
+        .unwrap_or(uri);
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let rest = rest.rsplit('@').next().unwrap_or("");
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    let clean = |v: &str| -> String {
+        v.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | '~' | ':'))
+            .take(80)
+            .collect()
+    };
+    format!("host={} path={}", clean(host), clean(&path))
+}
+
+/// Attacker-controlled short string (auth method, grant type) for
+/// history: keep only token characters, cap length.
+fn history_token(v: &str) -> String {
+    let out: String = v
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(48)
+        .collect();
+    if out.is_empty() {
+        "<empty>".to_string()
+    } else {
+        out
     }
 }
 
@@ -333,10 +410,15 @@ impl OAuthStore {
         let now = crate::util::now_unix();
         let mut data = self.data.lock().unwrap();
         data.codes.retain(|c| c.expires_at > now);
-        data.access.retain(|t| t.expires_at > now);
+        // Keep expired access-token hashes for a day past expiry so
+        // validate_access can still classify a presented token as
+        // expired_token (vs unknown_token) in the history diagnosis.
+        // Only the SHA-256 hash is retained, never the token itself.
+        data.access.retain(|t| t.expires_at + 24 * 3600 > now);
         data.refresh.retain(|t| t.expires_at > now);
-        data.clients
-            .retain(|c| c.approved_at.is_some() || now - c.created_at < UNAPPROVED_CLIENT_TTL_SECS);
+        data.clients.retain(|c| {
+            c.manual || c.approved_at.is_some() || now - c.created_at < UNAPPROVED_CLIENT_TTL_SECS
+        });
     }
 
     /// Plaintext owner password if it was just generated/rotated and
@@ -370,7 +452,8 @@ impl OAuthStore {
                     429,
                     "temporarily_unavailable",
                     "Too many wrong owner passwords; locked for 60s",
-                ));
+                )
+                .with_history("temporarily_unavailable owner_password_locked"));
             }
             *self.owner_locked_until.lock().unwrap() = None;
         }
@@ -392,11 +475,10 @@ impl OAuthStore {
                     Some(now + std::time::Duration::from_secs(60));
                 failures.clear();
             }
-            Err(OAuthError::new(
-                401,
-                "access_denied",
-                "Wrong owner password",
-            ))
+            Err(
+                OAuthError::new(401, "access_denied", "Wrong owner password")
+                    .with_history("access_denied wrong_owner_password"),
+            )
         }
     }
 
@@ -411,7 +493,8 @@ impl OAuthStore {
                     429,
                     "temporarily_unavailable",
                     "Too many client registrations; retry in a minute",
-                ));
+                )
+                .with_history("temporarily_unavailable register_rate_limited"));
             }
             attempts.push(now);
         }
@@ -425,11 +508,10 @@ impl OAuthStore {
             })
             .unwrap_or_default();
         if redirect_uris.is_empty() {
-            return Err(OAuthError::new(
-                400,
-                "invalid_redirect_uri",
-                "redirect_uris is required",
-            ));
+            return Err(
+                OAuthError::new(400, "invalid_redirect_uri", "redirect_uris is required")
+                    .with_history("invalid_redirect_uri redirect_uris_missing"),
+            );
         }
         for uri in &redirect_uris {
             if !redirect_uri_allowed(uri) {
@@ -437,7 +519,8 @@ impl OAuthStore {
                     400,
                     "invalid_redirect_uri",
                     format!("Redirect URI is not a Google connected-apps callback: {uri}"),
-                ));
+                )
+                .with_history(format!("invalid_redirect_uri {}", history_uri(uri))));
             }
         }
         let auth_method = body
@@ -453,57 +536,32 @@ impl OAuthStore {
                 400,
                 "invalid_client_metadata",
                 format!("Unsupported token_endpoint_auth_method: {auth_method}"),
-            ));
+            )
+            .with_history(format!(
+                "invalid_client_metadata token_endpoint_auth_method={}",
+                history_token(&auth_method)
+            )));
         }
-        self.prune();
-        let client_id = random_token("ah-client-");
         // Public clients ("none") get no secret; PKCE protects them.
         let secret = if auth_method == "none" {
             None
         } else {
             Some(random_token("ah-secret-"))
         };
-        let now = crate::util::now_unix();
-        {
-            let mut data = self.data.lock().unwrap();
-            if data.clients.len() >= MAX_CLIENTS {
-                // Evict the oldest never-approved client first so
-                // registration spam cannot lock Gemini out.
-                if let Some(pos) = data
-                    .clients
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.approved_at.is_none())
-                    .min_by_key(|(_, c)| c.created_at)
-                    .map(|(i, _)| i)
-                {
-                    data.clients.remove(pos);
-                } else {
-                    return Err(OAuthError::new(
-                        400,
-                        "invalid_client_metadata",
-                        "Client limit reached; revoke a client in the agent-hands UI first",
-                    ));
-                }
-            }
-            data.clients.push(Client {
-                id: client_id.clone(),
-                secret_hash: secret.as_ref().map(|s| sha256_hex(s)),
-                redirect_uris: redirect_uris.clone(),
-                auth_method: auth_method.clone(),
-                name: body
-                    .get("client_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .take(120)
-                    .collect(),
-                created_at: now,
-                approved_at: None,
-                last_used_at: None,
-            });
-        }
-        self.persist();
+        let name: String = body
+            .get("client_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        let (client_id, now) = self.insert_client(
+            redirect_uris.clone(),
+            &auth_method,
+            name,
+            secret.as_deref(),
+            false,
+        )?;
         let mut out = serde_json::json!({
             "client_id": client_id,
             "client_id_issued_at": now,
@@ -519,6 +577,101 @@ impl OAuthStore {
         Ok(out)
     }
 
+    /// Insert a client (DCR or manual), enforcing MAX_CLIENTS by
+    /// evicting the oldest never-approved non-manual client first
+    /// so registration spam cannot lock Gemini out — and can never
+    /// evict a client the owner created by hand.
+    fn insert_client(
+        &self,
+        redirect_uris: Vec<String>,
+        auth_method: &str,
+        name: String,
+        secret: Option<&str>,
+        manual: bool,
+    ) -> Result<(String, i64), OAuthError> {
+        self.prune();
+        let client_id = random_token("ah-client-");
+        let now = crate::util::now_unix();
+        {
+            let mut data = self.data.lock().unwrap();
+            if data.clients.len() >= MAX_CLIENTS {
+                if let Some(pos) = data
+                    .clients
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.approved_at.is_none() && !c.manual)
+                    .min_by_key(|(_, c)| c.created_at)
+                    .map(|(i, _)| i)
+                {
+                    data.clients.remove(pos);
+                } else {
+                    return Err(OAuthError::new(
+                        400,
+                        "invalid_client_metadata",
+                        "Client limit reached; revoke a client in the agent-hands UI first",
+                    )
+                    .with_history("invalid_client_metadata client_limit_reached"));
+                }
+            }
+            data.clients.push(Client {
+                id: client_id.clone(),
+                secret_hash: secret.map(sha256_hex),
+                redirect_uris,
+                auth_method: auth_method.to_string(),
+                name,
+                manual,
+                created_at: now,
+                approved_at: None,
+                last_used_at: None,
+            });
+        }
+        self.persist();
+        Ok((client_id, now))
+    }
+
+    /// Static client fallback created by the owner in the UI for
+    /// when DCR fails: Gemini then asks for a manual Client ID /
+    /// Secret and shows a "Copy redirect URI" button — the owner
+    /// pastes that URI here and copies the generated pair back.
+    /// The redirect URI passes the same Google/ChatGPT allowlist
+    /// as DCR. The secret is returned exactly once (hash stored).
+    pub fn create_manual_client(
+        &self,
+        redirect_uri: &str,
+    ) -> Result<serde_json::Value, OAuthError> {
+        let redirect_uri = redirect_uri.trim();
+        if !redirect_uri_allowed(redirect_uri) {
+            return Err(OAuthError::new(
+                400,
+                "invalid_redirect_uri",
+                "Redirect URI is not a Google connected-apps / ChatGPT callback",
+            )
+            .with_history(format!(
+                "invalid_redirect_uri manual {}",
+                history_uri(redirect_uri)
+            )));
+        }
+        let name = if redirect_uri.contains("chatgpt.com") {
+            "ChatGPT (thủ công)"
+        } else {
+            "Gemini (thủ công)"
+        };
+        let secret = random_token("ah-secret-");
+        let (client_id, _now) = self.insert_client(
+            vec![redirect_uri.to_string()],
+            "client_secret_post",
+            name.to_string(),
+            Some(&secret),
+            true,
+        )?;
+        Ok(serde_json::json!({
+            "client_id": client_id,
+            "client_secret": secret,
+            "redirect_uri": redirect_uri,
+            "name": name,
+        }))
+    }
+
     fn find_client(&self, client_id: &str) -> Option<Client> {
         self.data
             .lock()
@@ -529,25 +682,37 @@ impl OAuthStore {
             .cloned()
     }
 
-    /// Validate an authorize request. `Err((status, html))` is a
-    /// plain error page (client/redirect layer — never redirect);
-    /// `Ok` carries the validated fields for the approve form.
+    /// Validate an authorize request. `Err` is either a plain
+    /// error page (client/redirect layer — never redirect) or a
+    /// 302 back to the client; both carry a sanitized `history`
+    /// diagnosis. `Ok` carries the validated fields for the form.
     pub fn validate_authorize(
         &self,
         params: &HashMap<String, String>,
         expected_resource: &str,
         issuer: &str,
-    ) -> Result<AuthorizeRequest, (u16, String)> {
-        let plain = |msg: &str| (400u16, error_page(msg));
+    ) -> Result<AuthorizeRequest, AuthorizeFailure> {
+        let plain = |msg: &str, history: String| AuthorizeFailure {
+            status: 400,
+            body: error_page(msg),
+            history,
+        };
         let client_id = params.get("client_id").cloned().unwrap_or_default();
         let Some(client) = self.find_client(&client_id) else {
             return Err(plain(
                 "Unknown OAuth client. Reconnect the app in Gemini/ChatGPT.",
+                "invalid_client unknown_client".to_string(),
             ));
         };
         let redirect_uri = params.get("redirect_uri").cloned().unwrap_or_default();
         if !client.redirect_uris.iter().any(|u| u == &redirect_uri) {
-            return Err(plain("redirect_uri does not match the registered client."));
+            return Err(plain(
+                "redirect_uri does not match the registered client.",
+                format!(
+                    "invalid_request redirect_uri_mismatch {}",
+                    history_uri(&redirect_uri)
+                ),
+            ));
         }
         // From here errors can safely redirect back to the client.
         let state = params.get("state").cloned().unwrap_or_default();
@@ -562,7 +727,11 @@ impl OAuthStore {
             if !state.is_empty() {
                 url.push_str(&format!("&state={}", percent_encode(&state)));
             }
-            (302u16, url)
+            AuthorizeFailure {
+                status: 302,
+                body: url,
+                history: error.to_string(),
+            }
         };
         if params.get("response_type").map(String::as_str) != Some("code") {
             return Err(redirect_err(
@@ -657,15 +826,46 @@ impl OAuthStore {
         match client.auth_method.as_str() {
             // Public PKCE client: no secret exists or is required.
             "none" => Ok(()),
+            // Manual static client: Gemini's manual form does not
+            // say whether it will present the secret via Basic or
+            // form body, and the owner cannot configure it — accept
+            // either so the fallback cannot dead-end on that detail.
+            // The secret itself is still required and compared
+            // constant-time below; DCR clients keep their exact
+            // registered method.
+            _ if client.manual => {
+                let expected = client.secret_hash.clone().unwrap_or_default();
+                let presented_hash = sha256_hex(presented.unwrap_or(""));
+                if !expected.is_empty()
+                    && crate::util::constant_time_eq(presented_hash.as_bytes(), expected.as_bytes())
+                {
+                    Ok(())
+                } else {
+                    Err(
+                        OAuthError::new(401, "invalid_client", "Wrong client secret").with_history(
+                            format!(
+                                "invalid_client wrong_secret manual via={}",
+                                if via_basic { "basic" } else { "post" }
+                            ),
+                        ),
+                    )
+                }
+            }
             "client_secret_basic" if !via_basic => Err(OAuthError::new(
                 401,
                 "invalid_client",
                 "Client must authenticate with HTTP Basic",
+            )
+            .with_history(
+                "invalid_client auth_method_mismatch registered=client_secret_basic via=post",
             )),
             "client_secret_post" if via_basic => Err(OAuthError::new(
                 401,
                 "invalid_client",
                 "Client must authenticate in the form body",
+            )
+            .with_history(
+                "invalid_client auth_method_mismatch registered=client_secret_post via=basic",
             )),
             _ => {
                 let expected = client.secret_hash.clone().unwrap_or_default();
@@ -675,11 +875,14 @@ impl OAuthStore {
                 {
                     Ok(())
                 } else {
-                    Err(OAuthError::new(
-                        401,
-                        "invalid_client",
-                        "Wrong client secret",
-                    ))
+                    Err(
+                        OAuthError::new(401, "invalid_client", "Wrong client secret").with_history(
+                            format!(
+                                "invalid_client wrong_secret via={}",
+                                if via_basic { "basic" } else { "post" }
+                            ),
+                        ),
+                    )
                 }
             }
         }
@@ -741,7 +944,8 @@ impl OAuthStore {
             ),
         };
         let Some(client) = self.find_client(&client_id) else {
-            return Err(OAuthError::new(401, "invalid_client", "Unknown client"));
+            return Err(OAuthError::new(401, "invalid_client", "Unknown client")
+                .with_history("invalid_client unknown_client"));
         };
         self.verify_client_secret(&client, secret.as_deref(), via_basic)?;
         let now = crate::util::now_unix();
@@ -768,21 +972,24 @@ impl OAuthStore {
                 };
                 self.persist();
                 let Some((record, was_used)) = record else {
-                    return Err(OAuthError::new(400, "invalid_grant", "Unknown code"));
+                    return Err(OAuthError::new(400, "invalid_grant", "Unknown code")
+                        .with_history("invalid_grant unknown_code"));
                 };
                 if was_used || record.expires_at <= now {
                     return Err(OAuthError::new(
                         400,
                         "invalid_grant",
                         "Code already used or expired",
-                    ));
+                    )
+                    .with_history("invalid_grant code_used_or_expired"));
                 }
                 if record.client_id != client_id {
                     return Err(OAuthError::new(
                         400,
                         "invalid_grant",
                         "Code was issued to another client",
-                    ));
+                    )
+                    .with_history("invalid_grant code_client_mismatch"));
                 }
                 if form.get("redirect_uri").map(String::as_str)
                     != Some(record.redirect_uri.as_str())
@@ -791,7 +998,11 @@ impl OAuthStore {
                         400,
                         "invalid_grant",
                         "redirect_uri does not match the authorize request",
-                    ));
+                    )
+                    .with_history(format!(
+                        "invalid_grant redirect_uri_mismatch {}",
+                        history_uri(form.get("redirect_uri").map(String::as_str).unwrap_or(""))
+                    )));
                 }
                 let verifier = form.get("code_verifier").cloned().unwrap_or_default();
                 if verifier.is_empty()
@@ -800,11 +1011,10 @@ impl OAuthStore {
                         record.challenge.as_bytes(),
                     )
                 {
-                    return Err(OAuthError::new(
-                        400,
-                        "invalid_grant",
-                        "PKCE verification failed",
-                    ));
+                    return Err(
+                        OAuthError::new(400, "invalid_grant", "PKCE verification failed")
+                            .with_history("invalid_grant pkce_failed"),
+                    );
                 }
                 Ok(self.issue_tokens(&client_id, &record.resource, None))
             }
@@ -861,36 +1071,53 @@ impl OAuthStore {
                         400,
                         "invalid_grant",
                         "Refresh token reuse detected; token family revoked, reconnect in Gemini",
-                    )),
+                    )
+                    .with_history("invalid_grant refresh_reuse_family_revoked")),
                     Outcome::Invalid => Err(OAuthError::new(
                         400,
                         "invalid_grant",
                         "Unknown or expired refresh token",
-                    )),
+                    )
+                    .with_history("invalid_grant refresh_unknown_or_expired")),
                 }
             }
-            _ => Err(OAuthError::new(
+            other => Err(OAuthError::new(
                 400,
                 "unsupported_grant_type",
                 "Only authorization_code and refresh_token are supported",
-            )),
+            )
+            .with_history(format!(
+                "unsupported_grant_type grant_type={}",
+                history_token(other.unwrap_or(""))
+            ))),
         }
     }
 
     /// Validate an OAuth access token for this host. Returns the
-    /// client_id (principal) on success.
-    pub fn validate_access(&self, presented: &str, host: &str) -> Option<String> {
+    /// client_id (principal) on success, or the failure reason for
+    /// the local history diagnosis (never sent to the client).
+    pub fn validate_access(
+        &self,
+        presented: &str,
+        host: &str,
+    ) -> Result<String, AccessTokenFailure> {
         let hash = sha256_hex(presented);
         let now = crate::util::now_unix();
         let data = self.data.lock().unwrap();
-        data.access
+        let Some(record) = data
+            .access
             .iter()
-            .find(|t| {
-                crate::util::constant_time_eq(t.hash.as_bytes(), hash.as_bytes())
-                    && t.expires_at > now
-                    && resource_host(&t.resource) == host.to_lowercase()
-            })
-            .map(|t| t.client_id.clone())
+            .find(|t| crate::util::constant_time_eq(t.hash.as_bytes(), hash.as_bytes()))
+        else {
+            return Err(AccessTokenFailure::Unknown);
+        };
+        if record.expires_at <= now {
+            return Err(AccessTokenFailure::Expired);
+        }
+        if resource_host(&record.resource) != host.to_lowercase() {
+            return Err(AccessTokenFailure::HostMismatch);
+        }
+        Ok(record.client_id.clone())
     }
 
     pub fn clients_snapshot(&self) -> Vec<serde_json::Value> {
@@ -903,8 +1130,11 @@ impl OAuthStore {
                     "client_id": c.id,
                     "name": c.name,
                     "approved": c.approved_at.is_some(),
+                    "approved_at": c.approved_at,
                     "created_at": c.created_at,
                     "last_used_at": c.last_used_at,
+                    "manual": c.manual,
+                    "redirect_uris": c.redirect_uris,
                 })
             })
             .collect()
@@ -934,6 +1164,16 @@ fn resource_host(resource: &str) -> String {
         .or_else(|| resource.strip_prefix("http://"))
         .unwrap_or(resource);
     rest.split('/').next().unwrap_or("").to_lowercase()
+}
+
+/// Failed authorize validation: HTTP status + body (error page
+/// HTML, or redirect URL when status is 302) + sanitized history
+/// diagnosis (no secret/code/token values).
+#[derive(Debug, Clone)]
+pub struct AuthorizeFailure {
+    pub status: u16,
+    pub body: String,
+    pub history: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1107,13 +1347,15 @@ mod tests {
         );
         params.insert("response_type".into(), "token".into());
         params.insert("state".into(), "s1".into());
-        let (status, url) = store
+        let failure = store
             .validate_authorize(
                 &params,
                 "https://host.example.com/mcp",
                 "https://host.example.com",
             )
             .unwrap_err();
+        let (status, url) = (failure.status, failure.body);
+        assert_eq!(failure.history, "unsupported_response_type");
         assert_eq!(status, 302);
         assert!(url.contains("error=unsupported_response_type"), "{url}");
         assert!(
@@ -1206,9 +1448,16 @@ mod tests {
         let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
         assert_eq!(
             store.validate_access(&access, "host.example.com"),
-            Some(client_id.clone())
+            Ok(client_id.clone())
         );
-        assert_eq!(store.validate_access(&access, "other.example.com"), None);
+        assert_eq!(
+            store.validate_access(&access, "other.example.com"),
+            Err(AccessTokenFailure::HostMismatch)
+        );
+        assert_eq!(
+            store.validate_access("ah-access-never-issued", "host.example.com"),
+            Err(AccessTokenFailure::Unknown)
+        );
 
         // Refresh rotation, then reuse of the old token revokes family.
         let mut rform = HashMap::new();
@@ -1224,11 +1473,159 @@ mod tests {
             store.token(&rform, None).is_err(),
             "family revoked after reuse"
         );
-        assert_eq!(store.validate_access(&access, "host.example.com"), None);
+        assert_eq!(
+            store.validate_access(&access, "host.example.com"),
+            Err(AccessTokenFailure::Unknown),
+            "revoked family reads as unknown_token"
+        );
 
         // Revoke removes the client entirely.
         store.revoke_client(&client_id).unwrap();
         assert!(store.clients_snapshot().is_empty());
+    }
+
+    #[test]
+    fn expired_access_token_classified_and_survives_prune() {
+        let (_dir, store) = store();
+        let now = crate::util::now_unix();
+        store.data.lock().unwrap().access.push(AccessToken {
+            hash: sha256_hex("ah-access-expired"),
+            client_id: "client-1".into(),
+            resource: "https://host.example.com/mcp".into(),
+            expires_at: now - 60,
+        });
+        assert_eq!(
+            store.validate_access("ah-access-expired", "host.example.com"),
+            Err(AccessTokenFailure::Expired)
+        );
+        // Prune keeps the hash for a day past expiry so the reason
+        // stays expired_token instead of degrading to unknown_token.
+        store.prune();
+        assert_eq!(
+            store.validate_access("ah-access-expired", "host.example.com"),
+            Err(AccessTokenFailure::Expired)
+        );
+        assert_eq!(AccessTokenFailure::Expired.as_str(), "expired_token");
+        assert_eq!(AccessTokenFailure::Unknown.as_str(), "unknown_token");
+        assert_eq!(AccessTokenFailure::HostMismatch.as_str(), "host_mismatch");
+    }
+
+    #[test]
+    fn manual_client_flow_both_secret_methods_and_history_detail() {
+        let (_dir, store) = store();
+        let owner = store.owner_password_once().unwrap();
+        // Foreign redirect URI rejected, history detail sanitized.
+        let err = store
+            .create_manual_client("https://evil.example.com/r/x?code=leak-me")
+            .unwrap_err();
+        assert_eq!(err.error, "invalid_redirect_uri");
+        let history = err.history.clone().unwrap();
+        assert_eq!(
+            history,
+            "invalid_redirect_uri manual host=evil.example.com path=/r/x"
+        );
+        assert!(!history.contains("leak-me"), "{history}");
+
+        let created = store
+            .create_manual_client("https://oauth-redirect.googleusercontent.com/r/manual1")
+            .unwrap();
+        let client_id = created["client_id"].as_str().unwrap().to_string();
+        let secret = created["client_secret"].as_str().unwrap().to_string();
+        assert!(secret.starts_with("ah-secret-"));
+        // Snapshot shows it as manual, secret never in snapshot.
+        let snap = store.clients_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0]["manual"], true);
+        assert!(!snap[0].to_string().contains(&secret));
+
+        let verifier = "manual-verifier-0123456789-0123456789-0123456789";
+        let mut params = HashMap::new();
+        params.insert("client_id".into(), client_id.clone());
+        params.insert(
+            "redirect_uri".into(),
+            "https://oauth-redirect.googleusercontent.com/r/manual1".into(),
+        );
+        params.insert("response_type".into(), "code".into());
+        params.insert("code_challenge".into(), pkce_challenge(verifier));
+        params.insert("code_challenge_method".into(), "S256".into());
+        let req = store
+            .validate_authorize(
+                &params,
+                "https://host.example.com/mcp",
+                "https://host.example.com",
+            )
+            .unwrap();
+        let code_of = |url: &str| {
+            url.split("code=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let mut form = HashMap::new();
+        form.insert("grant_type".into(), "authorization_code".into());
+        form.insert(
+            "redirect_uri".into(),
+            "https://oauth-redirect.googleusercontent.com/r/manual1".into(),
+        );
+        form.insert("code_verifier".into(), verifier.into());
+
+        // client_secret_post (registered method).
+        let url = store.approve(&req, &owner).unwrap();
+        form.insert("code".into(), code_of(&url));
+        form.insert("client_id".into(), client_id.clone());
+        form.insert("client_secret".into(), secret.clone());
+        let tokens = store.token(&form, None).unwrap();
+        assert_eq!(
+            store.validate_access(tokens["access_token"].as_str().unwrap(), "host.example.com"),
+            Ok(client_id.clone())
+        );
+
+        // client_secret_basic also accepted for manual clients.
+        let url = store.approve(&req, &owner).unwrap();
+        form.insert("code".into(), code_of(&url));
+        form.remove("client_id");
+        form.remove("client_secret");
+        let tokens = store
+            .token(&form, Some((client_id.clone(), secret.clone())))
+            .unwrap();
+        assert!(tokens["access_token"].is_string());
+
+        // Wrong secret rejected either way; history has no secret.
+        let url = store.approve(&req, &owner).unwrap();
+        form.insert("code".into(), code_of(&url));
+        form.insert("client_id".into(), client_id.clone());
+        form.insert("client_secret".into(), "wrong-secret-value".into());
+        let err = store.token(&form, None).unwrap_err();
+        assert_eq!(err.error, "invalid_client");
+        let history = err.history.unwrap();
+        assert_eq!(history, "invalid_client wrong_secret manual via=post");
+        assert!(!history.contains("wrong-secret-value"));
+
+        // Register failure history: shortened host/path, auth method.
+        let err = store
+            .register(&serde_json::json!({
+                "redirect_uris": ["https://evil.example.com/r/x?token=leak"],
+                "token_endpoint_auth_method": "private_key_jwt",
+            }))
+            .unwrap_err();
+        // Redirect checked before auth method.
+        assert_eq!(
+            err.history.as_deref(),
+            Some("invalid_redirect_uri host=evil.example.com path=/r/x")
+        );
+        let err = store
+            .register(&serde_json::json!({
+                "redirect_uris": ["https://oauth-redirect.googleusercontent.com/r/ok"],
+                "token_endpoint_auth_method": "private_key_jwt",
+            }))
+            .unwrap_err();
+        assert_eq!(
+            err.history.as_deref(),
+            Some("invalid_client_metadata token_endpoint_auth_method=private_key_jwt")
+        );
     }
 
     #[test]

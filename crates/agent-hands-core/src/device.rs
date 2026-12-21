@@ -16,6 +16,19 @@ use tokio::sync::oneshot;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OUTPUT_CAP: usize = 64 * 1024;
 
+/// What the client presented in its Authorization header, split so
+/// history can tell a discovery probe (no header) from a wrong
+/// token. The token value itself is never recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentedToken<'a> {
+    /// No Authorization header at all.
+    Missing,
+    /// Header present but not `Bearer <token>`.
+    Malformed,
+    /// A Bearer token was presented.
+    Token(&'a str),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingApproval {
     pub id: String,
@@ -196,6 +209,7 @@ impl DeviceAgent {
         port: u16,
         hostname: String,
         tunnel_mode: TunnelMode,
+        tunnel_protocol: crate::config::TunnelProtocol,
         bind_address: String,
     ) -> Result<(), String> {
         let old = self.config();
@@ -205,6 +219,7 @@ impl DeviceAgent {
             cfg.port = port;
             cfg.hostname = hostname.trim().to_string();
             cfg.tunnel_mode = tunnel_mode;
+            cfg.tunnel_protocol = tunnel_protocol;
             cfg.bind_address = bind_address.trim().to_string();
             cfg.validate()?;
             cfg.save(&self.data_dir.join("config.json"))
@@ -385,6 +400,17 @@ impl DeviceAgent {
         self.oauth.revoke_client(client_id)
     }
 
+    /// Static OAuth client fallback (owner-created in the UI when
+    /// DCR fails). Returns client_id + secret exactly once.
+    pub fn create_manual_oauth_client(
+        &self,
+        redirect_uri: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.oauth
+            .create_manual_client(redirect_uri)
+            .map_err(|e| e.description)
+    }
+
     pub fn apply_tunnel(self: &Arc<Self>) {
         // Only the gateway machine runs cloudflared. Behind-shared-tunnel
         // devices never download or run it (same token on multiple
@@ -411,7 +437,8 @@ impl DeviceAgent {
             return;
         }
         if let Some(binary) = self.cloudflared.locate_trusted() {
-            self.tunnel.start(token, binary);
+            self.tunnel
+                .start(token, binary, self.config().tunnel_protocol);
             return;
         }
         // No runnable cloudflared: auto-download the pinned,
@@ -584,53 +611,116 @@ impl DeviceAgent {
     // ---- auth -----------------------------------------------------------
     /// Authenticate a Bearer token: MCP API key first, then an OAuth
     /// access token bound to `host`. Returns the principal
-    /// ("api-key" | "oauth:<client_id>") recorded in history. A valid
-    /// OAuth token never counts against the API-key brute-force
-    /// bucket; a token matching neither does.
-    pub fn authenticate(&self, presented: Option<&str>, host: Option<&str>) -> Result<String, u16> {
-        if let Some(until) = *self.auth_locked_until.lock().unwrap() {
-            if Instant::now() < until {
-                return Err(429);
+    /// ("api-key" | "oauth:<client_id>") recorded in history.
+    ///
+    /// Validation runs BEFORE the brute-force lock check: a correct
+    /// API key / OAuth token always passes (and clears the bucket),
+    /// even while locked — otherwise discovery probes from
+    /// Gemini/ChatGPT plus a couple of wrong owner passwords would
+    /// lock out the legitimate client too. Only a presented token
+    /// that matches neither credential counts as a failure;
+    /// missing/malformed Authorization (discovery probes) never
+    /// counts. 10 wrong tokens in 60 s still lock wrong tokens
+    /// out for 60 s (429).
+    ///
+    /// Every failure is recorded in history as
+    /// `auth_failure: <reason>` (missing_token | malformed_bearer |
+    /// unknown_token | expired_token | host_mismatch) so a history
+    /// screenshot is diagnosable. The reason never leaves the
+    /// machine: the client always gets a generic 401/429.
+    pub fn authenticate(
+        &self,
+        presented: PresentedToken<'_>,
+        host: Option<&str>,
+    ) -> Result<String, u16> {
+        let token = match presented {
+            PresentedToken::Token(t) => Some(t),
+            _ => None,
+        };
+        if let Some(token) = token {
+            let expected = self.secrets.lock().unwrap().api_key.clone();
+            if crate::util::constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+                self.clear_auth_lockout();
+                return Ok("api-key".to_string());
             }
-            *self.auth_locked_until.lock().unwrap() = None;
+            if let Some(host) = host {
+                match self.oauth.validate_access(token, host) {
+                    Ok(client_id) => {
+                        self.clear_auth_lockout();
+                        return Ok(format!("oauth:{client_id}"));
+                    }
+                    Err(failure) => {
+                        return Err(self.record_auth_failure(failure.as_str(), true));
+                    }
+                }
+            }
+            // Token presented but no host to bind OAuth against
+            // (check_auth path): it matched neither credential.
+            return Err(self.record_auth_failure("unknown_token", true));
         }
-        let expected = self.secrets.lock().unwrap().api_key.clone();
-        let api_ok = presented
-            .map(|p| crate::util::constant_time_eq(p.as_bytes(), expected.as_bytes()))
-            .unwrap_or(false);
-        if api_ok {
-            self.auth_failures.lock().unwrap().clear();
-            return Ok("api-key".to_string());
-        }
-        if let (Some(token), Some(host)) = (presented, host) {
-            if let Some(client_id) = self.oauth.validate_access(token, host) {
-                return Ok(format!("oauth:{client_id}"));
+        let reason = match presented {
+            PresentedToken::Missing => "missing_token",
+            _ => "malformed_bearer",
+        };
+        Err(self.record_auth_failure(reason, false))
+    }
+
+    fn clear_auth_lockout(&self) {
+        self.auth_failures.lock().unwrap().clear();
+        *self.auth_locked_until.lock().unwrap() = None;
+    }
+
+    /// Record one auth failure in history and return the HTTP code.
+    /// `counts` failures (a wrong token was presented) feed the
+    /// 10-in-60 s bucket; while locked they return 429 instead of
+    /// 401. Non-counting failures (missing/malformed) always 401.
+    fn record_auth_failure(&self, reason: &str, counts: bool) -> u16 {
+        let mut code = 401;
+        let mut locked = false;
+        if counts {
+            let now = Instant::now();
+            if let Some(until) = *self.auth_locked_until.lock().unwrap() {
+                if now < until {
+                    code = 429;
+                    locked = true;
+                } else {
+                    *self.auth_locked_until.lock().unwrap() = None;
+                }
+            }
+            if !locked {
+                let mut failures = self.auth_failures.lock().unwrap();
+                failures.retain(|t| now.duration_since(*t).as_secs() < 60);
+                failures.push(now);
+                if failures.len() >= 10 {
+                    *self.auth_locked_until.lock().unwrap() =
+                        Some(now + std::time::Duration::from_secs(60));
+                    failures.clear();
+                }
             }
         }
-        let mut failures = self.auth_failures.lock().unwrap();
-        let now = Instant::now();
-        failures.retain(|t| now.duration_since(*t).as_secs() < 60);
-        failures.push(now);
-        if failures.len() >= 10 {
-            *self.auth_locked_until.lock().unwrap() =
-                Some(now + std::time::Duration::from_secs(60));
-            failures.clear();
-        }
-        drop(failures);
+        let detail = if locked {
+            format!("auth_failure: {reason} (locked, 429)")
+        } else {
+            format!("auth_failure: {reason}")
+        };
         self.record_history_output_principal(
             "auth",
             serde_json::json!({}),
             0,
             "auth_failure",
-            "Invalid or missing API key / OAuth token",
+            &detail,
             "",
             "unknown",
         );
-        Err(401)
+        code
     }
 
     /// Back-compat wrapper (API key only).
     pub fn check_auth(&self, presented: Option<&str>) -> Result<(), u16> {
+        let presented = match presented {
+            Some(t) => PresentedToken::Token(t),
+            None => PresentedToken::Missing,
+        };
         self.authenticate(presented, None).map(|_| ())
     }
 
@@ -2124,6 +2214,7 @@ impl DeviceAgent {
             "hostname": cfg.hostname,
             "tunnel_mode": cfg.tunnel_mode.as_str(),
             "tunnel_enabled": cfg.tunnel_enabled,
+            "tunnel_protocol": cfg.tunnel_protocol.as_str(),
             "bind_address": cfg.bind_address,
             "bind_beyond_localhost": cfg.bind_address != "127.0.0.1",
             "lan_ips": crate::diagnostics::lan_ips(),

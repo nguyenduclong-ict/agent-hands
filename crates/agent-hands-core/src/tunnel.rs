@@ -1,5 +1,7 @@
-//! cloudflared supervisor: spawn `cloudflared tunnel run --token <token>`,
-//! capture logs (token never logged), restart with backoff.
+//! cloudflared supervisor: spawn `cloudflared tunnel run` (token via
+//! TUNNEL_TOKEN env, never argv/log), capture logs, restart with backoff.
+
+use crate::config::TunnelProtocol;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -11,13 +13,26 @@ pub struct TunnelStatus {
     /// stopped | starting | running | downloading | error | not-installed | no-token | disabled
     pub state: String,
     pub detail: String,
+    /// Transport protocol in use: http2 | quic | auto.
+    pub protocol: String,
     pub restarts: u32,
     pub log_tail: Vec<String>,
+}
+
+/// argv for `cloudflared tunnel run`. Auto passes no --protocol so
+/// cloudflared keeps its own default; http2/quic pin the transport.
+pub fn cloudflared_args(protocol: TunnelProtocol) -> Vec<&'static str> {
+    match protocol {
+        TunnelProtocol::Auto => vec!["tunnel", "run"],
+        TunnelProtocol::Http2 => vec!["tunnel", "run", "--protocol", "http2"],
+        TunnelProtocol::Quic => vec!["tunnel", "run", "--protocol", "quic"],
+    }
 }
 
 struct Inner {
     state: String,
     detail: String,
+    protocol: TunnelProtocol,
     restarts: u32,
     log: VecDeque<String>,
     stop_requested: bool,
@@ -35,6 +50,7 @@ impl TunnelSupervisor {
             inner: Arc::new(Mutex::new(Inner {
                 state: "stopped".into(),
                 detail: String::new(),
+                protocol: TunnelProtocol::default(),
                 restarts: 0,
                 log: VecDeque::new(),
                 stop_requested: true,
@@ -57,6 +73,7 @@ impl TunnelSupervisor {
         TunnelStatus {
             state: guard.state.clone(),
             detail: guard.detail.clone(),
+            protocol: guard.protocol.as_str().into(),
             restarts: guard.restarts,
             log_tail: guard.log.iter().cloned().collect(),
         }
@@ -88,7 +105,12 @@ impl TunnelSupervisor {
     /// verified cloudflared binary (see cloudflared.rs). The Agent
     /// owns resolution/auto-download and only calls this in Gateway
     /// mode with a token. No-op states are reported, not hidden.
-    pub fn start(self: &Arc<Self>, token: String, binary: std::path::PathBuf) {
+    pub fn start(
+        self: &Arc<Self>,
+        token: String,
+        binary: std::path::PathBuf,
+        protocol: TunnelProtocol,
+    ) {
         self.stop();
         if token.trim().is_empty() {
             let mut guard = self.inner.lock().unwrap();
@@ -102,7 +124,12 @@ impl TunnelSupervisor {
             guard.stop_requested = false;
             guard.generation += 1;
             guard.state = "starting".into();
-            guard.detail = format!("Starting {}", binary.display());
+            guard.protocol = protocol;
+            guard.detail = format!(
+                "Starting {} (protocol {})",
+                binary.display(),
+                protocol.as_str()
+            );
             guard.generation
         };
 
@@ -120,7 +147,7 @@ impl TunnelSupervisor {
                 let mut cmd = Command::new(&binary);
                 // Token via TUNNEL_TOKEN env, never argv where any
                 // process listing would show it.
-                cmd.args(["tunnel", "run"])
+                cmd.args(cloudflared_args(protocol))
                     .env("TUNNEL_TOKEN", &token)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
@@ -134,10 +161,14 @@ impl TunnelSupervisor {
                         {
                             let mut guard = inner.lock().unwrap();
                             guard.state = "running".into();
-                            guard.detail = "cloudflared running".into();
+                            guard.detail =
+                                format!("cloudflared running (protocol {})", protocol.as_str());
                             guard.child_pid = child.id();
                         }
-                        Self::push_log(&inner, "cloudflared started".into());
+                        Self::push_log(
+                            &inner,
+                            format!("cloudflared started (protocol {})", protocol.as_str()),
+                        );
                         if let Some(stdout) = child.stdout.take() {
                             let inner2 = inner.clone();
                             crate::util::spawn_detached(async move {
@@ -205,7 +236,11 @@ mod tests {
         let sup2 = sup.clone();
         let caller = std::thread::spawn(move || {
             assert!(tokio::runtime::Handle::try_current().is_err());
-            sup2.start("test-token".into(), std::path::PathBuf::from("/bin/true"));
+            sup2.start(
+                "test-token".into(),
+                std::path::PathBuf::from("/bin/true"),
+                TunnelProtocol::Http2,
+            );
         });
         caller.join().unwrap();
         // /bin/true exits immediately: state moves starting -> error
@@ -223,5 +258,19 @@ mod tests {
             state == "error" || state == "running" || state == "starting",
             "unexpected tunnel state: {state}"
         );
+        assert_eq!(sup.status().protocol, "http2");
+    }
+
+    #[test]
+    fn cloudflared_args_pin_protocol_except_auto() {
+        assert_eq!(
+            cloudflared_args(TunnelProtocol::Http2),
+            vec!["tunnel", "run", "--protocol", "http2"]
+        );
+        assert_eq!(
+            cloudflared_args(TunnelProtocol::Quic),
+            vec!["tunnel", "run", "--protocol", "quic"]
+        );
+        assert_eq!(cloudflared_args(TunnelProtocol::Auto), vec!["tunnel", "run"]);
     }
 }

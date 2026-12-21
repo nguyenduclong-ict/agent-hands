@@ -25,13 +25,12 @@
   .pill{font-size:12px;color:var(--muted);white-space:nowrap}
   .pill::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#a19f9d;margin-right:6px}
   .pill.ok::before{background:var(--ok)} .pill.bad::before{background:var(--danger)} .pill.warn::before{background:#d9a400}
-  .layout{flex:1 1 auto;min-height:0;display:flex;align-items:stretch;width:100%;max-width:1180px;margin:0 auto}
+  .layout{flex:1 1 auto;min-height:0;display:flex;align-items:stretch;width:100%}
   nav{flex:0 0 196px;padding:16px 8px 16px 16px;display:flex;flex-direction:column;gap:2px;overflow-y:auto;scrollbar-gutter:stable}
   nav button{background:none;border:none;border-left:3px solid transparent;text-align:left;color:var(--text);padding:6px 10px;cursor:pointer;font-size:13px;font-weight:400;font-family:inherit}
   nav button:hover{background:#efefec}
   nav button.active{border-left-color:var(--accent);background:#efefec;font-weight:600}
   main{flex:1;min-width:0;min-height:0;padding:20px 28px;overflow-y:auto;scrollbar-gutter:stable}
-  section.tab{max-width:880px}
   section.tab{display:none}
   section.tab.active{display:block}
   h2{margin:0 0 18px;font-size:16px;font-weight:600}
@@ -120,8 +119,8 @@
   }
   /* Settings page: form controls keep natural width, project table
      columns fixed, actions inline right. */
-  .settings .desc{color:var(--muted);max-width:720px;margin:0 0 12px}
-  .settings select{width:420px;max-width:100%}
+  .settings .desc{color:var(--muted);margin:0 0 12px}
+  .settings .mode-row select{flex:1 1 420px;width:auto}
   .settings .mode-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
   .settings table.projects{border:1px solid var(--border);table-layout:fixed}
   .settings table.projects th:nth-child(1){width:44%}
@@ -133,6 +132,8 @@
   .settings td.actions{text-align:right;white-space:nowrap}
   .settings td.actions .switch{display:inline-flex;margin:0 10px 0 0;vertical-align:middle}
   .settings .add-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) auto;gap:10px;align-items:start}
+  .path-row{display:flex;gap:8px;align-items:stretch}
+  .path-row input{flex:1 1 auto;min-width:0}
   .settings .roots{color:var(--muted);font-size:12px;margin-top:12px}
   @media (max-width:760px){.settings .add-grid{grid-template-columns:minmax(0,1fr)}}
 </style>
@@ -201,6 +202,13 @@
       <option value="gateway">Gateway — chạy cloudflared trên máy này</option>
       <option value="behind-shared-tunnel">Behind shared tunnel — dùng tunnel của máy gateway</option>
     </select>
+    <label>Giao thức tunnel (cloudflared)</label>
+    <select id="c-tunnel-protocol">
+      <option value="http2">HTTP/2 — ổn định hơn trong VM / mạng chặn UDP (mặc định)</option>
+      <option value="quic">QUIC — nhanh hơn khi UDP thông suốt</option>
+      <option value="auto">Auto — để cloudflared tự chọn</option>
+    </select>
+    <div class="muted small">QUIC chạy trên UDP; nếu tunnel hay treo/timeout trong VM hoặc mạng chặn UDP, chọn HTTP/2. Lưu xong tunnel tự restart với giao thức mới.</div>
     <label>Bind address</label>
     <div class="row">
       <input type="text" id="c-bind" class="grow mono" placeholder="127.0.0.1">
@@ -258,6 +266,14 @@
     <div id="g-owner"></div>
     <label>Project mặc định (client không gửi cwd, ví dụ Gemini/ChatGPT, sẽ làm việc ở đây)</label>
     <select id="g-default-project"></select>
+    <h3>Client thủ công (Gemini)</h3>
+    <div class="muted small">Chỉ dùng khi Gemini báo <b>"Automatic registration with this server failed"</b> và đòi nhập Client ID / Client secret: trong Gemini bấm <b>Copy redirect URI</b>, dán vào ô dưới, bấm Tạo client, rồi copy Client ID + Secret hiện ra (chỉ hiện một lần) dán ngược vào Gemini.</div>
+    <label>Redirect URI (từ nút Copy redirect URI của Gemini)</label>
+    <div class="row">
+      <input type="text" id="g-manual-redirect" class="grow mono" placeholder="https://oauth-redirect.googleusercontent.com/r/…">
+      <button class="btn" data-action="create-manual-client">Tạo client</button>
+    </div>
+    <div id="g-manual-result"></div>
     <h3>OAuth client đã kết nối</h3>
     <div id="g-clients"></div>
 
@@ -390,7 +406,7 @@
     </table>
     <label style="margin-top:18px">Thêm project</label>
     <div class="add-grid">
-      <input type="text" id="p-project-path" placeholder="Đường dẫn thư mục, ví dụ C:\Users\Administrator\Desktop\Code\video-tools" spellcheck="false">
+      <div class="path-row"><input type="text" id="p-project-path" placeholder="Đường dẫn thư mục, ví dụ C:\Users\Administrator\Desktop\Code\video-tools" spellcheck="false"><button class="btn secondary" data-action="pick-folder" data-target="p-project-path">Chọn thư mục…</button></div>
       <input type="text" id="p-project-name" placeholder="Tên (để trống thì lấy tên thư mục)" spellcheck="false">
       <button class="btn" id="btn-add-project">Thêm project</button>
     </div>
@@ -422,12 +438,13 @@
 const invoke = (window.__TAURI__ && window.__TAURI__.core) ? window.__TAURI__.core.invoke : null;
 const MOCK = !invoke;
 let state = null;
+let manualClientOnce = null; // {client_id, client_secret} shown once after creation
 let revealedKey = null;
 let revealedFileKey = null;
 
 const mockState = {
-  version:"0.5.0", device_name:"agent-hands-1", port:8765, hostname:"device1.example.com",
-  tunnel_mode:"gateway", tunnel_enabled:true, bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
+  version:"0.5.1", device_name:"agent-hands-1", port:8765, hostname:"device1.example.com",
+  tunnel_mode:"gateway", tunnel_enabled:true, tunnel_protocol:"http2", bind_address:"127.0.0.1", bind_beyond_localhost:false, lan_ips:["192.168.100.136"], ingress_line:"device1.example.com -> http://localhost:8765", permission_mode:"normal",
   allowed_roots:["C:\\Users\\ADMIN\\agent-hands-workspace","C:\\Users\\Administrator\\Desktop\\Code"],
   projects:[
     {id:"video-tools",name:"video-tools",path:"C:\\Users\\Administrator\\Desktop\\Code\\video-tools",registered:true,trusted:true,exists:true,git_branch:"master",has_agents_md:false,has_mcp_config:true,mcp_servers:["playwright"],added_at:"2026-12-20 04:00:00 UTC",last_opened_at:null},
@@ -443,7 +460,7 @@ const mockState = {
     {title:"QA khung hình",status:"pending",note:""}],findings:["Flicker 0 spike ở chunk 1-7"]}}],
   approval_timeout_secs:120, has_token:true, api_key_masked:"••••••••a1b2", file_key_masked:"••••••••f9e8", history_total:5, paused:false,
   server_status:"listening on 127.0.0.1:8765",
-  tunnel:{state:"running",detail:"cloudflared running",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
+  tunnel:{state:"running",detail:"cloudflared running (protocol http2)",protocol:"http2",restarts:0,log_tail:["2026-12-19T12:40:01Z INF Registered tunnel connection connIndex=0 location=sin01","2026-12-19T12:40:02Z INF Tunnel connection curve preferences [X25519MLKEM768 Curve25519]"]},
   uptime_secs:3725, last_call_time:"2026-12-19 12:41:03 UTC", running_jobs:1,
   history:[
     {id:"1",time:"2026-12-19 12:41:03 UTC",tool:"run_task",args:{command:"npm run render:full",cwd:"D:\\projects\\seventh-chair"},duration_ms:42,status:"ok",detail:"",output:"{\n  \"job_id\": \"job-1\",\n  \"status\": \"running\",\n  \"pid\": 4212\n}"},
@@ -548,6 +565,7 @@ async function call(cmd, args){
       {step:"Public https://device1.example.com/mcp tools/list",ok:true,detail:"Reachable through tunnel, auth OK"}]};
     if(cmd==="stop_tunnel"){mockState.tunnel_enabled=false;mockState.tunnel={state:"stopped",detail:"Tunnel đang tắt — bấm Start tunnel để bật lại.",restarts:0,log_tail:[]};return null;}
     if(cmd==="start_tunnel"){mockState.tunnel_enabled=true;mockState.tunnel={state:"running",detail:"cloudflared running",restarts:0,log_tail:[]};return null;}
+    if(cmd==="save_connection"){mockState.tunnel_mode=args.tunnelMode;mockState.tunnel_protocol=args.tunnelProtocol;mockState.tunnel.protocol=args.tunnelProtocol;mockState.tunnel.detail="cloudflared running (protocol "+args.tunnelProtocol+")";return null;}
     if(cmd==="save_permissions"){mockState.permission_mode=args.mode;return null;}
     if(cmd==="add_project"){
       const name=(args.name||args.path.split(/[\\/]/).filter(Boolean).pop()||"project");
@@ -561,6 +579,13 @@ async function call(cmd, args){
     if(cmd==="rotate_owner_password"){mockState.oauth.owner_password_once="ah-owner-MOCK-NEW-MOCK";return mockState.oauth.owner_password_once;}
     if(cmd==="dismiss_owner_password"){mockState.oauth.owner_password_once=null;return null;}
     if(cmd==="revoke_oauth_client"){mockState.oauth.clients=mockState.oauth.clients.filter(c=>c.client_id!==args.clientId);return null;}
+    if(cmd==="create_manual_oauth_client"){
+      const uri=(args.redirectUri||"").trim();
+      if(!/^https:\/\/(oauth-redirect(-sandbox|-test)?\.googleusercontent\.com\/[ra]\/|chatgpt\.com\/(connector_platform_oauth_redirect|connector\/oauth\/))/.test(uri))
+        throw "Redirect URI is not a Google connected-apps / ChatGPT callback (MOCK)";
+      const client={client_id:"ah-client-MOCK-MANUAL",name:"Gemini (thủ công)",approved_at:null,last_used_at:null,manual:true,redirect_uris:[uri]};
+      mockState.oauth.clients.push(client);
+      return {client_id:client.client_id,client_secret:"ah-secret-MOCK-MOCK-MOCK",redirect_uri:uri,name:client.name};}
     if(cmd==="get_job_output") return {job_id:args.id,status:"running",output:"[render] chunk 7/14 done\n[render] chunk 8/14 …",next_offset:1024};
     return null;
   }
@@ -699,12 +724,21 @@ function renderOAuth(s){
       +registered.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+' — '+esc(p.path)+'</option>').join("");
     sel.value=s.default_project_id||"";
   }
+  const manualResult=document.getElementById("g-manual-result");
+  if(manualClientOnce){
+    manualResult.innerHTML='<div class="notice info"><b>Client ID / Secret chỉ hiện một lần</b> — copy dán vào Gemini ngay, đóng khối này là không xem lại được (mất thì thu hồi client và tạo lại).'
+      +'<label>Client ID</label><div class="row"><input type="text" class="grow mono" readonly value="'+esc(manualClientOnce.client_id)+'">'
+      +'<button class="btn secondary" data-action="copy-manual-id">Copy</button></div>'
+      +'<label>Client secret</label><div class="row"><input type="text" class="grow mono" readonly value="'+esc(manualClientOnce.client_secret)+'">'
+      +'<button class="btn secondary" data-action="copy-manual-secret">Copy</button>'
+      +'<button class="btn secondary" data-action="dismiss-manual-client">Đã dán vào Gemini, ẩn đi</button></div></div>';
+  } else manualResult.innerHTML="";
   const clients=oauth.clients||[];
   document.getElementById("g-clients").innerHTML=clients.length
     ? clients.map(c=>'<div class="card" style="margin-bottom:10px"><div class="row"><b>'+esc(c.name||"OAuth client")+'</b>'
       +'<span class="mono small muted">'+esc(c.client_id)+'</span><span class="spacer"></span>'
       +'<button class="btn danger small" data-action="revoke-oauth" data-id="'+esc(c.client_id)+'">Thu hồi</button></div>'
-      +'<div class="muted small">Duyệt lúc '+(c.approved_at?esc(fmtLocal(c.approved_at)):"chưa duyệt")
+      +'<div class="muted small">'+(c.manual?"Client thủ công · ":"")+'Duyệt lúc '+(c.approved_at?esc(fmtLocal(c.approved_at)):"chưa duyệt")
       +' · dùng gần nhất '+(c.last_used_at?esc(fmtLocal(c.last_used_at)):"—")+'</div></div>').join("")
     : '<div class="muted">Chưa có OAuth client nào. Thêm connector trong Gemini/ChatGPT để bắt đầu.</div>';
 }
@@ -774,6 +808,7 @@ function render(){
   if(document.activeElement.id!=="c-port") document.getElementById("c-port").value=s.port;
   if(document.activeElement.id!=="c-hostname") document.getElementById("c-hostname").value=s.hostname;
   if(document.activeElement.id!=="c-tunnel-mode") document.getElementById("c-tunnel-mode").value=s.tunnel_mode;
+  if(document.activeElement.id!=="c-tunnel-protocol") document.getElementById("c-tunnel-protocol").value=s.tunnel_protocol||"http2";
   if(document.activeElement.id!=="c-bind") document.getElementById("c-bind").value=s.bind_address;
   document.getElementById("c-ingress").value=s.ingress_line||"";
   document.getElementById("c-lan-ips").innerHTML=(s.lan_ips&&s.lan_ips.length)
@@ -1015,6 +1050,7 @@ document.addEventListener("click",e=>{
     if(jobLogTimer){clearInterval(jobLogTimer);jobLogTimer=null;}
     document.getElementById("j-detail").classList.remove("open");renderJobs();}
   else if(d.action==="kill-job") killJob(d.id);
+  else if(d.action==="pick-folder") pickFolder(d.target);
   else if(d.action==="project-remove") removeProject(d.id);
   else if(d.action==="project-register") addProject(d.path,"");
   else if(d.action==="copy-gemini-url") copyText(document.getElementById("g-mcp-url").value,"MCP URL");
@@ -1025,6 +1061,16 @@ document.addEventListener("click",e=>{
       call("rotate_owner_password").then(()=>{toast("Đã sinh owner password mới — lưu lại ngay");refresh();})
       .catch(err=>toast("Lỗi: "+err));
   }
+  else if(d.action==="create-manual-client"){
+    const uri=document.getElementById("g-manual-redirect").value.trim();
+    if(!uri){toast("Dán redirect URI từ Gemini trước đã");return;}
+    call("create_manual_oauth_client",{redirectUri:uri}).then(r=>{
+      manualClientOnce=r;toast("Đã tạo client thủ công — copy Client ID/Secret dán vào Gemini");refresh();
+    }).catch(err=>toast("Lỗi: "+err));
+  }
+  else if(d.action==="copy-manual-id") copyText((manualClientOnce||{}).client_id||"","Client ID");
+  else if(d.action==="copy-manual-secret") copyText((manualClientOnce||{}).client_secret||"","Client secret");
+  else if(d.action==="dismiss-manual-client"){manualClientOnce=null;refresh();}
   else if(d.action==="revoke-oauth"){
     if(confirm("Thu hồi OAuth client này? Token của nó mất hiệu lực ngay."))
       call("revoke_oauth_client",{clientId:d.id}).then(()=>{toast("Đã thu hồi client");refresh();})
@@ -1041,6 +1087,15 @@ document.addEventListener("change",e=>{
       .catch(err=>{toast("Lỗi: "+err);refresh();});
   }
 });
+async function pickFolder(targetId){
+  const input=document.getElementById(targetId);
+  if(!input) return;
+  if(MOCK){toast("Chọn thư mục chỉ dùng được trong app agent-hands");return;}
+  try{
+    const picked=await call("pick_folder",{current:input.value.trim()||null});
+    if(picked){input.value=picked;input.focus();}
+  }catch(err){toast("Không mở được hộp chọn thư mục: "+err);}
+}
 async function addProject(path,name){
   try{await call("add_project",{path,name:name||null});toast("Đã thêm project");refresh();}
   catch(err){toast("Lỗi thêm project: "+err);}
@@ -1119,6 +1174,7 @@ document.getElementById("btn-save-connection").onclick=async()=>{
       port:parseInt(document.getElementById("c-port").value,10),
       hostname:document.getElementById("c-hostname").value,
       tunnelMode:document.getElementById("c-tunnel-mode").value,
+      tunnelProtocol:document.getElementById("c-tunnel-protocol").value,
       bindAddress:document.getElementById("c-bind").value});
     toast("Đã lưu cài đặt kết nối");refresh();
   }catch(e){toast("Lỗi: "+e);}

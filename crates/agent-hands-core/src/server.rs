@@ -4,7 +4,7 @@
 //! Gemini web + ChatGPT plugins: discovery, DCR, /authorize, /token.
 //! Bearer auth (API key or OAuth access token), Host validation.
 
-use crate::device::{DeviceAgent, VERSION};
+use crate::device::{DeviceAgent, PresentedToken, VERSION};
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
@@ -135,14 +135,24 @@ fn origin(device: &DeviceAgent, headers: &HeaderMap) -> String {
     }
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        })
+/// Split the Authorization header for the history diagnosis:
+/// absent (discovery probe) vs present-but-not-Bearer vs a token.
+/// The auth scheme is case-insensitive (RFC 7235).
+fn bearer(headers: &HeaderMap) -> PresentedToken<'_> {
+    let Some(value) = headers.get("authorization") else {
+        return PresentedToken::Missing;
+    };
+    let Ok(value) = value.to_str() else {
+        return PresentedToken::Malformed;
+    };
+    let (scheme, token) = match value.split_once(' ') {
+        Some((scheme, token)) => (scheme, token.trim()),
+        None => return PresentedToken::Malformed,
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() || token.contains(' ') {
+        return PresentedToken::Malformed;
+    }
+    PresentedToken::Token(token)
 }
 
 /// 401/429 with the RFC 9728 pointer OAuth clients (Gemini/ChatGPT) need to
@@ -553,6 +563,24 @@ async fn oauth_authorization_server(
     .into_response()
 }
 
+/// Record an OAuth failure in local history with its sanitized
+/// diagnosis (`oauth_register_failure: invalid_redirect_uri
+/// host=… path=…`) so a screenshot of the history tab is enough
+/// to tell tunnel timeouts from metadata rejections. The detail
+/// is built in oauth.rs and never contains secret/code/token/
+/// password values.
+fn record_oauth_failure(device: &DeviceAgent, kind: &str, detail: &str) {
+    device.record_history_output_principal(
+        "auth",
+        serde_json::json!({}),
+        0,
+        "auth_failure",
+        &format!("{kind}: {detail}"),
+        "",
+        "unknown",
+    );
+}
+
 async fn oauth_register(
     State(device): State<Arc<DeviceAgent>>,
     headers: HeaderMap,
@@ -565,6 +593,11 @@ async fn oauth_register(
     match device.oauth.register(&parsed) {
         Ok(value) => (StatusCode::CREATED, Json(value)).into_response(),
         Err(e) => {
+            record_oauth_failure(
+                &device,
+                "oauth_register_failure",
+                e.history.as_deref().unwrap_or(e.error),
+            );
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
             (status, Json(e.to_json())).into_response()
         }
@@ -597,15 +630,24 @@ async fn oauth_authorize_get(
             crate::oauth::authorize_page(&req, None),
         )
             .into_response(),
-        Err((302, url)) => {
-            (StatusCode::FOUND, [(axum::http::header::LOCATION, url)], "").into_response()
+        Err(failure) => {
+            record_oauth_failure(&device, "oauth_authorize_failure", &failure.history);
+            if failure.status == 302 {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, failure.body)],
+                    "",
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_REQUEST),
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    failure.body,
+                )
+                    .into_response()
+            }
         }
-        Err((status, html)) => (
-            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
-            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            html,
-        )
-            .into_response(),
     }
 }
 
@@ -630,30 +672,32 @@ async fn oauth_authorize_post(
     let resource = format!("{issuer}/mcp");
     let req = match device.oauth.validate_authorize(&params, &resource, &issuer) {
         Ok(req) => req,
-        Err((302, url)) => {
-            return (StatusCode::FOUND, [(axum::http::header::LOCATION, url)], "").into_response()
-        }
-        Err((status, html)) => {
+        Err(failure) => {
+            record_oauth_failure(&device, "oauth_authorize_failure", &failure.history);
+            if failure.status == 302 {
+                return (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, failure.body)],
+                    "",
+                )
+                    .into_response();
+            }
             return (
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_REQUEST),
                 [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                html,
+                failure.body,
             )
-                .into_response()
+                .into_response();
         }
     };
     let password = form.get("owner_password").cloned().unwrap_or_default();
     match device.oauth.approve(&req, &password) {
         Ok(url) => (StatusCode::FOUND, [(axum::http::header::LOCATION, url)], "").into_response(),
         Err(e) => {
-            device.record_history_output_principal(
-                "auth",
-                serde_json::json!({"client_id": req.client_id}),
-                0,
-                "auth_failure",
-                "Wrong owner password on /authorize",
-                "",
-                "unknown",
+            record_oauth_failure(
+                &device,
+                "oauth_authorize_failure",
+                e.history.as_deref().unwrap_or(e.error),
             );
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::UNAUTHORIZED);
             (
@@ -694,6 +738,11 @@ async fn oauth_token(
     match device.oauth.token(&form, basic) {
         Ok(value) => Json(value).into_response(),
         Err(e) => {
+            record_oauth_failure(
+                &device,
+                "oauth_token_failure",
+                e.history.as_deref().unwrap_or(e.error),
+            );
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
             (status, Json(e.to_json())).into_response()
         }
@@ -832,8 +881,24 @@ pub fn router(device: Arc<DeviceAgent>) -> Router {
             "/.well-known/oauth-protected-resource",
             get(oauth_protected_resource),
         )
+        // RFC 9728 path-suffixed variant clients derive from the
+        // resource URL https://host/mcp.
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth_protected_resource),
+        )
         .route(
             "/.well-known/oauth-authorization-server",
+            get(oauth_authorization_server),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            get(oauth_authorization_server),
+        )
+        // Some clients fall back to OIDC discovery; serve the same
+        // authorization-server metadata.
+        .route(
+            "/.well-known/openid-configuration",
             get(oauth_authorization_server),
         )
         .route("/register", post(oauth_register))
@@ -961,9 +1026,71 @@ mod tests {
         assert!(device.check_auth(Some(&key)).is_ok());
         assert_eq!(device.check_auth(Some("wrong")), Err(401));
         assert_eq!(device.check_auth(None), Err(401));
-        for _ in 0..12 {
-            let _ = device.check_auth(Some("wrong"));
+
+        // Discovery probes (missing/malformed Authorization) never
+        // feed the brute-force bucket: 15 of each, no lockout.
+        for _ in 0..15 {
+            assert_eq!(
+                device.authenticate(PresentedToken::Missing, Some("host.example.com")),
+                Err(401)
+            );
+            assert_eq!(
+                device.authenticate(PresentedToken::Malformed, Some("host.example.com")),
+                Err(401)
+            );
         }
-        assert_eq!(device.check_auth(Some(&key)), Err(429));
+        assert!(device.check_auth(Some(&key)).is_ok());
+
+        // 10 wrong tokens in 60 s lock wrong tokens out (429)…
+        for _ in 0..10 {
+            assert_eq!(device.check_auth(Some("wrong")), Err(401));
+        }
+        assert_eq!(device.check_auth(Some("wrong")), Err(429));
+        // …but a correct credential always passes while locked and
+        // clears the bucket, so the next wrong token is a plain 401.
+        assert!(device.check_auth(Some(&key)).is_ok());
+        assert_eq!(device.check_auth(Some("wrong")), Err(401));
+
+        // History carries the classified reason, never the token.
+        let details: Vec<String> = device
+            .history
+            .list(100)
+            .into_iter()
+            .filter(|e| e.status == "auth_failure")
+            .map(|e| e.detail)
+            .collect();
+        for reason in [
+            "auth_failure: missing_token",
+            "auth_failure: malformed_bearer",
+            "auth_failure: unknown_token",
+            "auth_failure: unknown_token (locked, 429)",
+        ] {
+            assert!(
+                details.iter().any(|d| d == reason),
+                "missing history reason {reason}: {details:?}"
+            );
+        }
+        assert!(
+            details.iter().all(|d| !d.contains("wrong")),
+            "token value must never reach history: {details:?}"
+        );
+    }
+
+    #[test]
+    fn bearer_header_classification() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(bearer(&headers), PresentedToken::Missing);
+        headers.insert("authorization", "Basic abc".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Malformed);
+        headers.insert("authorization", "Bearer".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Malformed);
+        headers.insert("authorization", "Bearer ".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Malformed);
+        headers.insert("authorization", "Bearer tok en".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Malformed);
+        headers.insert("authorization", "bearer tok123".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Token("tok123"));
+        headers.insert("authorization", "BEARER tok123".parse().unwrap());
+        assert_eq!(bearer(&headers), PresentedToken::Token("tok123"));
     }
 }

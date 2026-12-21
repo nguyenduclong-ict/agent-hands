@@ -51,6 +51,41 @@ impl TunnelMode {
     }
 }
 
+/// Transport protocol cloudflared uses to reach the Cloudflare edge.
+/// Http2 is the default: QUIC rides UDP, which some VM/hypervisor
+/// networks drop intermittently (observed on GPU-VM-1: most tunnel
+/// requests hung 15s while the rest answered in ~0.9s). Auto leaves
+/// cloudflared's own default (QUIC with fallback) untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelProtocol {
+    Http2,
+    Quic,
+    Auto,
+}
+impl Default for TunnelProtocol {
+    fn default() -> Self {
+        TunnelProtocol::Http2
+    }
+}
+impl TunnelProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TunnelProtocol::Http2 => "http2",
+            TunnelProtocol::Quic => "quic",
+            TunnelProtocol::Auto => "auto",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "http2" => Some(TunnelProtocol::Http2),
+            "quic" => Some(TunnelProtocol::Quic),
+            "auto" => Some(TunnelProtocol::Auto),
+            _ => None,
+        }
+    }
+}
+
 /// A registered project folder on this device. Projects are the
 /// coding-agent unit of work (cwd); allowed_roots stay the security
 /// boundary underneath them.
@@ -90,6 +125,10 @@ pub struct Config {
     /// (v0.1.3 bug: stop rewrote mode to behind-shared-tunnel).
     #[serde(default = "default_true")]
     pub tunnel_enabled: bool,
+    /// cloudflared transport protocol. Old configs without the
+    /// field get http2 (see TunnelProtocol).
+    #[serde(default)]
+    pub tunnel_protocol: TunnelProtocol,
     /// Bind address, default 127.0.0.1. Behind-shared-tunnel devices bind
     /// their LAN IP so the gateway machine can reach them.
     #[serde(default = "default_bind")]
@@ -149,6 +188,7 @@ impl Default for Config {
             hostname: String::new(),
             tunnel_mode: TunnelMode::Gateway,
             tunnel_enabled: true,
+            tunnel_protocol: TunnelProtocol::Http2,
             bind_address: default_bind(),
             permission_mode: PermissionMode::Normal,
             allowed_roots: default_roots(),
@@ -331,6 +371,28 @@ mod tests {
         let saved = serde_json::to_string(&cfg).unwrap();
         assert!(saved.contains(r#""device_name":"gpu-vm-1""#), "{saved}");
         assert!(!saved.contains("agent_name"), "{saved}");
+    }
+
+    #[test]
+    fn tunnel_protocol_defaults_to_http2_and_parses() {
+        // Old config.json without the field -> http2.
+        let cfg: Config = serde_json::from_str(r#"{"hostname":"gpuvm1.example.com"}"#).unwrap();
+        assert_eq!(cfg.tunnel_protocol, TunnelProtocol::Http2);
+        assert_eq!(Config::default().tunnel_protocol, TunnelProtocol::Http2);
+        for (raw, want) in [
+            ("http2", TunnelProtocol::Http2),
+            ("quic", TunnelProtocol::Quic),
+            ("auto", TunnelProtocol::Auto),
+        ] {
+            let cfg: Config =
+                serde_json::from_str(&format!(r#"{{"tunnel_protocol":"{raw}"}}"#)).unwrap();
+            assert_eq!(cfg.tunnel_protocol, want);
+            assert_eq!(cfg.tunnel_protocol.as_str(), raw);
+            assert_eq!(TunnelProtocol::parse(raw), Some(want));
+            let saved = serde_json::to_string(&cfg).unwrap();
+            assert!(saved.contains(&format!(r#""tunnel_protocol":"{raw}""#)), "{saved}");
+        }
+        assert_eq!(TunnelProtocol::parse("udp"), None);
     }
 
     #[test]

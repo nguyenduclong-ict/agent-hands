@@ -304,3 +304,20 @@ chỉ thiếu 2 chỗ, đã patch:
 3. ~~Duyệt PR + screenshot~~ — đã duyệt 10:47; merge → rename
    GitHub repo → tag/release v0.5.0 đã xong 21/12. Còn: cài
    GPU-VM-1 → cập nhật connector phía Emi.
+
+### Patch v0.5.1 — folder picker + UI full width (21/12 10:49–10:52)
+
+Đại ca yêu cầu sau release v0.5.0:
+
+- [ ] Màn Cài đặt: ô đường dẫn thư mục (Thêm project — ô path thư mục
+      duy nhất trong UI) có nút "Chọn thư mục…" mở system folder
+      dialog qua `tauri-plugin-dialog` (dependency mới, capability
+      `dialog:default`, command Rust `pick_folder`); hủy thì giữ
+      nguyên giá trị, mock mode báo rõ chỉ dùng trong app.
+- [ ] Bỏ `max-width` fix cứng của layout (`.layout` 1180px,
+      `section.tab` 880px, mô tả Settings 720px) — UI giãn full
+      chiều ngang cửa sổ. Giữ max-width của toast/ellipsis và
+      media query responsive.
+- [ ] Chưa kiểm chứng: dialog thật trên Windows (chờ cài bản
+      v0.5.1). Widget UI nhúng ChatGPT (MCP Apps) chưa chốt,
+      không làm đợt này.

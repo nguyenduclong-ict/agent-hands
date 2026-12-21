@@ -1,13 +1,14 @@
 // Prevents additional console window on Windows in release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode};
+use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode, TunnelProtocol};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_dialog::DialogExt;
 
 struct AppState {
     device: Arc<DeviceAgent>,
@@ -25,6 +26,7 @@ async fn save_connection(
     port: u16,
     hostname: String,
     tunnel_mode: String,
+    tunnel_protocol: String,
     bind_address: String,
 ) -> Result<(), String> {
     let mode = if tunnel_mode == "behind-shared-tunnel" {
@@ -32,9 +34,11 @@ async fn save_connection(
     } else {
         TunnelMode::Gateway
     };
+    let protocol = TunnelProtocol::parse(&tunnel_protocol)
+        .ok_or_else(|| format!("Giao thức tunnel không hợp lệ: {tunnel_protocol}"))?;
     state
         .device
-        .save_connection(device_name, port, hostname, mode, bind_address)
+        .save_connection(device_name, port, hostname, mode, protocol, bind_address)
         .await
 }
 
@@ -123,6 +127,34 @@ fn save_permissions(
     state.device.save_permissions(mode, allowed_roots)
 }
 
+/// Open the OS folder picker (Settings → Thêm project). Returns the
+/// chosen absolute path, or None when the user cancels. Runs on a
+/// blocking thread: the native dialog waits for the user.
+#[tauri::command]
+async fn pick_folder(app: tauri::AppHandle, current: Option<String>) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app.dialog().file().set_title("Chọn thư mục project");
+        if let Some(current) = current.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()) {
+            let path = std::path::PathBuf::from(&current);
+            let start = if path.is_dir() {
+                Some(path)
+            } else {
+                path.parent().map(|p| p.to_path_buf()).filter(|p| p.is_dir())
+            };
+            if let Some(start) = start {
+                dialog = dialog.set_directory(start);
+            }
+        }
+        dialog
+            .blocking_pick_folder()
+            .and_then(|picked| picked.into_path().ok())
+            .map(|path| path.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[tauri::command]
 fn add_project(
     state: State<AppState>,
@@ -160,6 +192,14 @@ fn dismiss_owner_password(state: State<AppState>) {
 #[tauri::command]
 fn revoke_oauth_client(state: State<AppState>, client_id: String) -> Result<(), String> {
     state.device.revoke_oauth_client(&client_id)
+}
+
+#[tauri::command]
+fn create_manual_oauth_client(
+    state: State<AppState>,
+    redirect_uri: String,
+) -> Result<serde_json::Value, String> {
+    state.device.create_manual_oauth_client(&redirect_uri)
 }
 
 #[tauri::command]
@@ -253,6 +293,7 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -274,6 +315,7 @@ fn main() {
             refresh_env,
             test_connection,
             save_permissions,
+            pick_folder,
             add_project,
             remove_project,
             set_project_trust,
@@ -281,6 +323,7 @@ fn main() {
             rotate_owner_password,
             dismiss_owner_password,
             revoke_oauth_client,
+            create_manual_oauth_client,
             resolve_approval,
             kill_job,
             get_job_output,
