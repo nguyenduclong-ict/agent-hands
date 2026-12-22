@@ -271,10 +271,37 @@ jobs:
             fi
           fi
           echo "Release version: $version"
-      - name: Build macOS app + upload release
-        uses: tauri-apps/tauri-action@v0
+      - name: Build macOS app
+        run: npm run tauri -- build --target ${{ matrix.target }}
+      - name: Verify macOS bundles
+        shell: bash
+        run: |
+          set -euxo pipefail
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          bundle_dir="target/${{ matrix.target }}/release/bundle"
+          ls -lah "$bundle_dir" || true
+          ls -lah "$bundle_dir/dmg" || true
+          ls -lah "$bundle_dir/macos" || true
+          test -d "$bundle_dir/macos/agent-hands.app"
+          test -f "$bundle_dir/dmg/agent-hands_${version}_${{ matrix.arch }}.dmg"
+      - name: Upload macOS bundles to release
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          releaseId: ${{ needs.build-windows.outputs.release_id }}
-          args: --target ${{ matrix.target }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          tag="v$version"
+          bundle_dir="target/${{ matrix.target }}/release/bundle"
+          assets=()
+          for pattern in "$bundle_dir/dmg"/*.dmg "$bundle_dir/macos"/*.tar.gz "$bundle_dir/macos"/*.sig; do
+            if [[ -f "$pattern" ]]; then
+              assets+=("$pattern")
+            fi
+          done
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "No macOS release assets found under $bundle_dir"
+            exit 1
+          fi
+          printf 'Uploading %s\n' "${assets[@]}"
+          gh release upload "$tag" "${assets[@]}" --clobber

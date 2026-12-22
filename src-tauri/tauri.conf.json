@@ -48,7 +48,9 @@
     "targets": [
       "nsis",
       "deb",
-      "appimage"
+      "appimage",
+      "app",
+      "dmg"
     ],
     "windows": {
       "nsis": {
