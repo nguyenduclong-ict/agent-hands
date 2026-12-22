@@ -1,3 +1,4 @@
+pub mod cancellation;
 pub mod classifier;
 pub mod cloudflared;
 pub mod config;
@@ -5,7 +6,6 @@ pub mod context;
 pub mod device;
 pub mod diagnostics;
 pub mod editfile;
-pub mod execute;
 pub mod filestream;
 pub mod guard;
 pub mod history;

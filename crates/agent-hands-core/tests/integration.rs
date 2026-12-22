@@ -100,7 +100,10 @@ async fn health_tools_list_and_call() {
     );
     assert!(list.contains("system_status"), "{list}");
     assert!(list.contains("run_task"), "{list}");
-    assert!(list.contains("execute"), "{list}");
+    assert!(
+        !list.contains("execute"),
+        "Code Mode must be absent: {list}"
+    );
     assert!(
         !list.contains("run_background"),
         "alias must stay hidden: {list}"
@@ -668,7 +671,7 @@ async fn oauth_gemini_flow_and_new_tools() {
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
     );
     assert!(
-        list.contains("manage_task") && list.contains("execute"),
+        list.contains("manage_task") && !list.contains("execute"),
         "{list}"
     );
     assert!(!list.contains("run_background"), "alias hidden: {list}");
@@ -968,71 +971,6 @@ async fn oauth_gemini_flow_and_new_tools() {
             .await
             .unwrap();
     }
-
-    // Execute: tools + gather same-file writes serialize, mem shared.
-    let exec = device
-        .call_tool(
-            "execute",
-            &serde_json::json!({"code": r#"
-                let r = tools.read_file(#{path: "hello.txt"});
-                mem.set("greeting", r.content);
-                let both = tools.gather([
-                    #{tool: "write_file", arguments: #{path: "race.txt", content: "first"}},
-                    #{tool: "write_file", arguments: #{path: "race.txt", content: "second"}},
-                ]);
-                #{greeting: mem.get("greeting"), ok: both[0].ok && both[1].ok}
-            "#}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(exec["status"], "done", "{exec}");
-    assert_eq!(exec["result"]["greeting"], "hello agent-hands");
-    assert_eq!(exec["result"]["ok"], true);
-    let race = std::fs::read_to_string(root.join("race.txt")).unwrap();
-    assert!(race == "first" || race == "second", "{race}");
-    let escape = device
-        .call_tool(
-            "execute",
-            &serde_json::json!({"code": r#"tools.read_file(#{path: "/etc/passwd"})"#}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(escape["status"], "failed", "{escape}");
-
-    // Destructive tool inside execute still needs UI approval.
-    device
-        .save_permissions(
-            PermissionMode::Normal,
-            vec![root.to_string_lossy().into_owned()],
-        )
-        .unwrap();
-    std::fs::write(root.join("victim.txt"), "keep me").unwrap();
-    let device2 = device.clone();
-    let handle = tokio::spawn(async move {
-        device2
-            .call_tool(
-                "execute",
-                &serde_json::json!({"code": r#"tools.run_command(#{command: "rm -rf victim.txt"})"#, "wait_ms_before_async": 20000}),
-            )
-            .await
-    });
-    let mut approval_id = String::new();
-    for _ in 0..100 {
-        let pending = device.pending_approvals();
-        if let Some(first) = pending.first() {
-            approval_id = first.id.clone();
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(!approval_id.is_empty(), "execute must surface approval");
-    device.resolve_approval(&approval_id, false).unwrap();
-    let denied = handle.await.unwrap().unwrap();
-    assert_eq!(denied["status"], "failed", "{denied}");
-    assert!(
-        root.join("victim.txt").exists(),
-        "denied command must not run"
-    );
 }
 
 /// MCP Apps UI: resources/list+read serve the Todos widget; render_todos

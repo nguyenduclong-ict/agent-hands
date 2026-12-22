@@ -4,6 +4,7 @@
 //! Gemini web + ChatGPT plugins: discovery, DCR, /authorize, /token.
 //! Bearer auth (API key or OAuth access token), Host validation.
 
+use crate::cancellation::{ToolCallRegistration, CANCELLED_ERROR};
 use crate::device::{DeviceAgent, PresentedToken, VERSION};
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -17,6 +18,63 @@ use std::time::Instant;
 
 const TODOS_UI_URI: &str = "ui://agent-hands/todos.html";
 const TODOS_UI_HTML: &str = include_str!("../assets/todos.html");
+
+struct ToolCallGuard {
+    registration: Option<ToolCallRegistration>,
+    device: Arc<DeviceAgent>,
+    running_entry: crate::history::HistoryEntry,
+    started: Instant,
+    finished: bool,
+}
+
+impl ToolCallGuard {
+    fn new(
+        registration: Option<ToolCallRegistration>,
+        device: Arc<DeviceAgent>,
+        running_entry: crate::history::HistoryEntry,
+    ) -> Self {
+        Self {
+            registration,
+            device,
+            running_entry,
+            started: Instant::now(),
+            finished: false,
+        }
+    }
+
+    fn token(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.registration.as_ref().map(ToolCallRegistration::token)
+    }
+
+    fn finish(&mut self, entry: crate::history::HistoryEntry) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(registration) = self.registration.as_mut() {
+            registration.finish();
+        }
+        self.device.history.finish(entry);
+    }
+}
+
+impl Drop for ToolCallGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.registration.take();
+        let mut entry = self.running_entry.clone();
+        let finish_ts = crate::util::now_unix();
+        entry.ts = finish_ts;
+        entry.time = crate::util::fmt_ts(finish_ts);
+        entry.duration_ms = self.started.elapsed().as_millis() as u64;
+        entry.status = "cancelled".into();
+        entry.detail = CANCELLED_ERROR.into();
+        entry.output.clear();
+        self.device.history.finish(entry);
+    }
+}
 
 pub fn tool_definitions() -> serde_json::Value {
     let tool = |name: &str,
@@ -62,14 +120,12 @@ pub fn tool_definitions() -> serde_json::Value {
         tool("upload_abort", "Abort an upload and delete its temp file.", serde_json::json!({"upload_id": {"type": "string"}}), serde_json::json!(["upload_id"]), false, true, true),
         tool("batch_call", "Call several tools in one request (max 20, no nested batch). mode sequential|parallel; stop_on_error for sequential. Same guard/classifier per item; sensitive items share one approval.", serde_json::json!({"calls": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["tool"]}}, "mode": {"type": "string", "enum": ["sequential", "parallel"]}, "stop_on_error": {"type": "boolean"}}), serde_json::json!(["calls"]), false, true, false),
         tool("get_file_link", "Get a chat-playable streaming link (GET /file, HTTP Range) for a file inside allowed roots. URL carries the separate read-only file key, never the MCP API key.", serde_json::json!({"path": {"type": "string"}}), serde_json::json!(["path"]), true, false, true),
-        tool("session_memory", "Per-client scratch memory (scope = your OAuth client / API key, 2 h idle TTL, 64 keys / 256 KB entry / 2 MB total): action get|set|delete|list|clear with key/value. Shared with execute mem.*.", serde_json::json!({"action": {"type": "string", "enum": ["get", "set", "delete", "list", "clear"]}, "key": {"type": "string"}, "value": {}}), serde_json::json!(["action"]), false, true, false),
+        tool("session_memory", "Per-client scratch memory (scope = your OAuth client / API key, 2 h idle TTL, 64 keys / 256 KB entry / 2 MB total): action get|set|delete|list|clear with key/value. ", serde_json::json!({"action": {"type": "string", "enum": ["get", "set", "delete", "list", "clear"]}, "key": {"type": "string"}, "value": {}}), serde_json::json!(["action"]), false, true, false),
         tool("create_todos", "Create a todo list. session_id is optional; if omitted, the server generates one and returns it. Preserve the returned session_id for subsequent update_todos/read_todos/delete_todos/render_todos calls. Each todo must be {done:boolean, value:string}. A supplied session_id must not already exist.", serde_json::json!({"session_id": {"type": "string", "maxLength": 128}, "todos": {"type": "array", "maxItems": 50, "items": {"type": "object", "properties": {"done": {"type": "boolean"}, "value": {"type": "string", "maxLength": 500}}, "required": ["done", "value"], "additionalProperties": false}}}), serde_json::json!(["todos"]), false, true, false),
         tool("update_todos", "Replace a todo list by session_id. session_id is required and must match an existing todo session. Each todo must be {done:boolean, value:string}.", serde_json::json!({"session_id": {"type": "string", "maxLength": 128}, "todos": {"type": "array", "maxItems": 50, "items": {"type": "object", "properties": {"done": {"type": "boolean"}, "value": {"type": "string", "maxLength": 500}}, "required": ["done", "value"], "additionalProperties": false}}}), serde_json::json!(["session_id", "todos"]), false, true, false),
         tool("read_todos", "Read a todo list by session_id. session_id is required and must match an existing todo session.", serde_json::json!({"session_id": {"type": "string", "maxLength": 128}}), serde_json::json!(["session_id"]), true, false, true),
         tool("delete_todos", "Delete a todo list by session_id. session_id is required and must match an existing todo session.", serde_json::json!({"session_id": {"type": "string", "maxLength": 128}}), serde_json::json!(["session_id"]), false, true, false),
-        tool("execute", "Code Mode: run a Rhai script that calls tools in-process. Syntax: let r = tools.read_file(#{path: \"a.txt\"}); tools.gather([#{tool:\"grep\",arguments:#{query:\"TODO\"}}]) runs ≤8 calls in parallel (results [{ok,result|error}] in order); mem.get/set/has/delete/keys/clear share session_memory; log(x) records output; the final expression is the result. No import/fs/network/clock outside tools.*. Every tool call passes the same guard + permission approval as a normal call. Caps: 64 tool calls, 120 s, 6 concurrent. Waits wait_ms_before_async (default 30000) then returns {execution_id,status:running} for poll_execution.", serde_json::json!({"code": {"type": "string"}, "wait_ms_before_async": {"type": "integer", "minimum": 0}}), serde_json::json!(["code"]), false, true, false),
-        tool("poll_execution", "Poll an execute run by execution_id: status running|done|failed|cancelled|timeout, result, error, logs, tool_calls.", serde_json::json!({"execution_id": {"type": "string"}}), serde_json::json!(["execution_id"]), true, false, true),
-        tool("cancel_execution", "Cancel a running execute script by execution_id. A tool call already in flight is not interrupted.", serde_json::json!({"execution_id": {"type": "string"}}), serde_json::json!(["execution_id"]), false, true, true),
+
     ]);
     if let Some(items) = tools.as_array_mut() {
         items.push(serde_json::json!({
@@ -302,7 +358,15 @@ async fn mcp_post(
             }))
             .into_response()
         }
-        "notifications/initialized" | "notifications/cancelled" => {
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "notifications/cancelled" => {
+            let request_id = req
+                .get("params")
+                .and_then(|params| params.get("requestId"))
+                .cloned();
+            if let Some(request_id) = request_id {
+                device.cancellations.cancel(&principal, &request_id);
+            }
             StatusCode::ACCEPTED.into_response()
         }
         "ping" => Json(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})).into_response(),
@@ -395,7 +459,7 @@ async fn mcp_post(
                 obj.insert("_cwd".into(), serde_json::Value::String(cwd.clone()));
             }
             let history_id = uuid::Uuid::new_v4().to_string();
-            device.history.start(crate::history::HistoryEntry {
+            let running_entry = crate::history::HistoryEntry {
                 id: history_id.clone(),
                 ts: start_ts,
                 time: crate::util::fmt_ts(start_ts),
@@ -406,11 +470,30 @@ async fn mcp_post(
                 detail: deprecated_detail.clone(),
                 output: String::new(),
                 principal: principal.clone(),
-            });
+            };
+            device.history.start(running_entry.clone());
+            let registration = if id.is_null() {
+                None
+            } else {
+                Some(device.cancellations.register(&principal, &id))
+            };
+            let mut call_guard = ToolCallGuard::new(registration, device.clone(), running_entry);
 
-            let result = device
-                .call_tool_with_cwd_principal(&name, &args, cwd.as_deref(), &principal)
-                .await;
+            let result = if let Some(token) = call_guard.token() {
+                device
+                    .call_tool_with_cwd_principal_cancelable(
+                        &name,
+                        &args,
+                        cwd.as_deref(),
+                        &principal,
+                        token,
+                    )
+                    .await
+            } else {
+                device
+                    .call_tool_with_cwd_principal(&name, &args, cwd.as_deref(), &principal)
+                    .await
+            };
             let duration_ms = started.elapsed().as_millis() as u64;
             match result {
                 Ok(mut value) => {
@@ -421,7 +504,7 @@ async fn mcp_post(
                     let output =
                         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
                     let finish_ts = crate::util::now_unix();
-                    device.history.finish(crate::history::HistoryEntry {
+                    call_guard.finish(crate::history::HistoryEntry {
                         id: history_id.clone(),
                         ts: finish_ts,
                         time: crate::util::fmt_ts(finish_ts),
@@ -456,7 +539,9 @@ async fn mcp_post(
                     .into_response()
                 }
                 Err(e) => {
-                    let status = if e.contains("PAUSED") {
+                    let status = if e == CANCELLED_ERROR {
+                        "cancelled"
+                    } else if e.contains("PAUSED") {
                         "paused"
                     } else if e.contains("timed out") && e.contains("Approval") {
                         "approval_timeout"
@@ -471,7 +556,7 @@ async fn mcp_post(
                         format!("{deprecated_detail}; {e}")
                     };
                     let finish_ts = crate::util::now_unix();
-                    device.history.finish(crate::history::HistoryEntry {
+                    call_guard.finish(crate::history::HistoryEntry {
                         id: history_id.clone(),
                         ts: finish_ts,
                         time: crate::util::fmt_ts(finish_ts),
@@ -532,17 +617,6 @@ fn sanitize_history_args(name: &str, args: &serde_json::Value) -> serde_json::Va
                 obj.insert("input_len".into(), serde_json::json!(len));
             }
         }
-        "execute" => {
-            // Scripts can embed secrets; keep length + fingerprint.
-            if let Some(code) = obj.remove("code") {
-                let text = code.as_str().unwrap_or("");
-                obj.insert("code_len".into(), serde_json::json!(text.len()));
-                obj.insert(
-                    "code_sha256".into(),
-                    serde_json::json!(crate::editfile::sha256_hex(text.as_bytes())),
-                );
-            }
-        }
         "session_memory" => {
             if let Some(value) = obj.remove("value") {
                 obj.insert(
@@ -577,7 +651,7 @@ fn sanitize_history_args(name: &str, args: &serde_json::Value) -> serde_json::Va
 fn build_instructions(device: &DeviceAgent) -> String {
     let cfg = device.config();
     let mut text = String::from(
-        "agent-hands gives you hands on the owner's machine: files and commands inside allowed roots, gated by the permission mode set in the app (sensitive actions may ask the owner to approve). Start with workspace_context or get_project_context; cwd-less calls land in the default project. For user-facing task tracking, use create_todos/update_todos/read_todos/delete_todos with the returned session_id. In ChatGPT, call render_todos proactively when showing the current todo status would help the user. For required background work, immediately call manage_task action=wait after run_task; wait defaults to 30s and returns the current output snapshot even on timeout, so do not poll status/output repeatedly. If wait returns wait_status=timeout, the task is still running; call wait again only when you need to continue waiting. Never report completion while it is running. Use execute (Rhai) to chain many tool calls in one round trip.\n",
+        "agent-hands gives you hands on the owner's machine: files and commands inside allowed roots, gated by the permission mode set in the app (sensitive actions may ask the owner to approve). Start with workspace_context or get_project_context; cwd-less calls land in the default project. For user-facing task tracking, use create_todos/update_todos/read_todos/delete_todos with the returned session_id. In ChatGPT, call render_todos proactively when showing the current todo status would help the user. For required background work, immediately call manage_task action=wait after run_task; wait defaults to 30s and returns the current output snapshot even on timeout, so do not poll status/output repeatedly. If wait returns wait_status=timeout, the task is still running; call wait again only when you need to continue waiting. Never report completion while it is running.\n",
     );
     if let Ok(Some(cwd)) = crate::projects::resolve_cwd_or_default(&cfg, None) {
         text.push_str(&format!("Default project folder: {}\n", cwd.display()));
@@ -1105,9 +1179,6 @@ mod tests {
             "read_todos",
             "delete_todos",
             "render_todos",
-            "execute",
-            "poll_execution",
-            "cancel_execution",
         ] {
             assert!(names.iter().any(|n| n == expected), "missing {expected}");
         }

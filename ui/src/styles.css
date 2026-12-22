@@ -689,6 +689,11 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .status-pill.danger  { color: var(--danger);  background: var(--danger-bg);  border-color: rgba(244, 63, 94, 0.2); }
 .status-pill.neutral { color: var(--muted);   background: var(--surface-2); border-color: var(--border); }
 
+.history-status-column {
+  min-width: 120px;
+  white-space: nowrap;
+}
+
 /* ── Simple lists ────────────────────────────────────────────────────────── */
 .simple-list { display: grid; }
 .simple-list-row {

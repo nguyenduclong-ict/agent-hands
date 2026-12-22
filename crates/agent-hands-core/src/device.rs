@@ -1,3 +1,4 @@
+use crate::cancellation::ToolCallCancellationManager;
 use crate::classifier::{classify_command, classify_path_write, Verdict};
 use crate::cloudflared::CloudflaredManager;
 use crate::config::{Config, PermissionMode, SandboxMode, TunnelMode};
@@ -53,11 +54,11 @@ pub struct DeviceAgent {
     started: Instant,
     pub history: History,
     pub jobs: Arc<JobManager>,
+    pub cancellations: Arc<ToolCallCancellationManager>,
     pub uploads: crate::uploads::UploadManager,
     pub mcp: Arc<crate::mcp_client::McpManager>,
     pub oauth: Arc<crate::oauth::OAuthStore>,
     pub sessions: Arc<crate::session::SessionStore>,
-    pub executions: Arc<crate::execute::ExecutionManager>,
     pub tunnel: Arc<TunnelSupervisor>,
     pub cloudflared: Arc<CloudflaredManager>,
     approvals: Mutex<HashMap<String, ApprovalSlot>>,
@@ -129,7 +130,7 @@ fn activity_label(name: &str, args: &serde_json::Value) -> (String, String) {
             let command = short(args.get("command").and_then(|v| v.as_str()), 160);
             ("Đang chạy tác vụ nền".into(), command)
         }
-        "manage_task" | "poll_execution" => {
+        "manage_task" => {
             let action = short(args.get("action").and_then(|v| v.as_str()), 80);
             ("Đang theo dõi tác vụ".into(), action)
         }
@@ -150,7 +151,6 @@ fn activity_label(name: &str, args: &serde_json::Value) -> (String, String) {
         "get_project_context" | "workspace_context" | "list_skills" | "code_outline" => {
             ("Đang kiểm tra workspace".into(), canonical.into())
         }
-        "execute" => ("Đang thực thi script".into(), String::new()),
         name if name.starts_with("mcp__") => ("Đang gọi MCP tool".into(), name.into()),
         other => ("Đang thực hiện".into(), other.into()),
     }
@@ -188,7 +188,7 @@ fn activity_result_detail(name: &str, value: &serde_json::Value, failed: bool) -
         }
         "edit_file" | "undo_edit" | "write_file" => "Đã cập nhật file".into(),
         "run_command" | "run_task" => "Đã hoàn tất lệnh".into(),
-        "manage_task" | "poll_execution" => "Đã cập nhật trạng thái tác vụ".into(),
+        "manage_task" => "Đã cập nhật trạng thái tác vụ".into(),
         "list_dir" => "Đã liệt kê thư mục".into(),
         "get_project_context" | "workspace_context" | "list_skills" | "code_outline" => {
             "Đã kiểm tra workspace".into()
@@ -227,11 +227,11 @@ impl DeviceAgent {
         Arc::new(DeviceAgent {
             history: History::load(&data_dir),
             jobs: JobManager::load(&data_dir),
+            cancellations: ToolCallCancellationManager::new(),
             uploads: crate::uploads::UploadManager::new(&data_dir),
             mcp: Arc::new(crate::mcp_client::McpManager::new()),
             oauth: Arc::new(crate::oauth::OAuthStore::load(&data_dir)),
             sessions: Arc::new(crate::session::SessionStore::new()),
-            executions: Arc::new(crate::execute::ExecutionManager::new()),
             tunnel: TunnelSupervisor::new(),
             cloudflared: CloudflaredManager::new(&data_dir),
             data_dir,
@@ -1323,7 +1323,24 @@ impl DeviceAgent {
             Some(cwd) => crate::projects::resolve_cwd(&self.config(), Some(cwd))?,
             None => crate::projects::resolve_cwd_or_default(&self.config(), cwd)?,
         };
-        self.call_tool_inner(name, args, false, ctx, principal)
+        self.call_tool_inner(name, args, false, ctx, principal, None)
+            .await
+    }
+
+    pub async fn call_tool_with_cwd_principal_cancelable(
+        self: &Arc<Self>,
+        name: &str,
+        args: &serde_json::Value,
+        cwd: Option<&str>,
+        principal: &str,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<serde_json::Value, String> {
+        let arg_cwd = args.get("cwd").and_then(|v| v.as_str());
+        let ctx = match arg_cwd.filter(|c| !c.trim().is_empty()) {
+            Some(cwd) => crate::projects::resolve_cwd(&self.config(), Some(cwd))?,
+            None => crate::projects::resolve_cwd_or_default(&self.config(), cwd)?,
+        };
+        self.call_tool_inner(name, args, false, ctx, principal, Some(cancellation))
             .await
     }
 
@@ -1335,6 +1352,7 @@ impl DeviceAgent {
         preapproved: bool,
         ctx_cwd: Option<PathBuf>,
         principal: &'a str,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
     > {
@@ -1353,7 +1371,14 @@ impl DeviceAgent {
             };
 
             let result = self
-                .call_tool_inner_impl(name, args, preapproved, ctx_cwd, principal)
+                .call_tool_inner_impl(
+                    name,
+                    args,
+                    preapproved,
+                    ctx_cwd,
+                    principal,
+                    cancellation.clone(),
+                )
                 .await;
 
             if let Some(activity_id) = activity_id {
@@ -1382,6 +1407,7 @@ impl DeviceAgent {
         preapproved: bool,
         ctx_cwd: Option<PathBuf>,
         principal: &str,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<serde_json::Value, String> {
         // Deprecated aliases dispatch to the canonical tool; the
         // three job aliases become manage_task actions.
@@ -1407,7 +1433,7 @@ impl DeviceAgent {
         }
         let cfg = self.config();
         // arguments.cwd outranks the request-level cwd, including calls
-        // made by execute and each individual batch item. Use the resolved
+        // made by batch items. Use the resolved
         // context consistently for both policy and path/tool dispatch.
         let ctx_cwd = match args
             .get("cwd")
@@ -1959,7 +1985,7 @@ impl DeviceAgent {
                 if wait_ms.is_none() && !is_daemon {
                     // Historical path, unchanged.
                     return self
-                        .run_command(&command, &cwd, timeout_secs, &policy)
+                        .run_command(&command, &cwd, timeout_secs, &policy, cancellation.clone())
                         .await;
                 }
                 // Promote path: spawn as a task from the start with
@@ -2243,61 +2269,10 @@ impl DeviceAgent {
             "render_todos" => self.sessions.render_todos(principal, args),
             "render_activity_phase" => Ok(self.sessions.activity_snapshot(principal)),
             "activity_phase" => self.sessions.activity_phase(principal, args),
-            "execute" => {
-                let code = get_str("code")?;
-                let device = self.clone();
-                let ctx = ctx_cwd.clone();
-                let principal_owned = principal.to_string();
-                let handle = tokio::runtime::Handle::current();
-                let runner: crate::execute::ToolRunner =
-                    std::sync::Arc::new(move |tool, tool_args| {
-                        let device = device.clone();
-                        let ctx = ctx.clone();
-                        let principal = principal_owned.clone();
-                        let tool = tool.to_string();
-                        let tool_args = tool_args.clone();
-                        handle.block_on(async move {
-                            device
-                                .call_tool_inner(&tool, &tool_args, false, ctx, &principal)
-                                .await
-                        })
-                    });
-                let execution_id =
-                    self.executions
-                        .start(code, principal, runner, self.sessions.clone())?;
-                let wait_ms = args
-                    .get("wait_ms_before_async")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(30_000)
-                    .min(110_000);
-                let deadline =
-                    std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-                loop {
-                    let snap = self.executions.poll(principal, &execution_id)?;
-                    if snap["status"] != "running" || std::time::Instant::now() >= deadline {
-                        return Ok(snap);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
+            "batch_call" => {
+                self.batch_call(args, ctx_cwd.clone(), principal, cancellation.clone())
+                    .await
             }
-            "poll_execution" => {
-                let id = get_str("execution_id")?;
-                self.executions.poll(principal, &id)
-            }
-            "cancel_execution" => {
-                let id = get_str("execution_id")?;
-                self.gate_pre(
-                    name,
-                    &format!("cancel_execution {id}"),
-                    Verdict::Allow,
-                    true,
-                    preapproved,
-                    permission_mode,
-                )
-                .await?;
-                self.executions.cancel(principal, &id)
-            }
-            "batch_call" => self.batch_call(args, ctx_cwd.clone(), principal).await,
             other => Err(format!("Unknown tool: {other}")),
         }
     }
@@ -2312,6 +2287,7 @@ impl DeviceAgent {
         args: &serde_json::Value,
         ctx_cwd: Option<PathBuf>,
         principal: &str,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<serde_json::Value, String> {
         const MAX_ITEMS: usize = 20;
         const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -2389,9 +2365,6 @@ impl DeviceAgent {
                         .ok()
                     })
                     .map(|p| classify_path_write(&p)),
-                "execute" => Some(Verdict::NeedsApproval(
-                    "execute runs a script that can call tools".into(),
-                )),
                 _ => None,
             };
             if let Some(Verdict::NeedsApproval(reason)) = verdict {
@@ -2414,51 +2387,53 @@ impl DeviceAgent {
         }
 
         let principal_owned = principal.to_string();
-        let run_one = |device: Arc<DeviceAgent>,
-                       idx: usize,
-                       tool: String,
-                       a: serde_json::Value,
-                       item_cwd: Option<PathBuf>,
-                       principal: String| async move {
-            if tool == "batch_call" {
-                return (
-                    idx,
-                    serde_json::json!({"tool": tool, "ok": false,
-                        "error": "Nested batch_call is not allowed"}),
-                );
-            }
-            if tool.is_empty() {
-                return (
-                    idx,
-                    serde_json::json!({"tool": tool, "ok": false,
-                        "error": "Missing tool name"}),
-                );
-            }
-            match device
-                .call_tool_inner(&tool, &a, preapproved, item_cwd, &principal)
-                .await
-            {
-                Ok(value) => {
-                    // Per-item output stays compact in the batch result.
-                    let text = value.to_string();
-                    let value = if text.len() > 8192 {
-                        serde_json::json!({
-                            "truncated": crate::util::truncate_head_tail(&text, 8192)
-                        })
-                    } else {
-                        value
-                    };
-                    (
+        let run_one =
+            |device: Arc<DeviceAgent>,
+             idx: usize,
+             tool: String,
+             a: serde_json::Value,
+             item_cwd: Option<PathBuf>,
+             principal: String,
+             cancellation: Option<tokio_util::sync::CancellationToken>| async move {
+                if tool == "batch_call" {
+                    return (
                         idx,
-                        serde_json::json!({"tool": tool, "ok": true, "result": value}),
-                    )
+                        serde_json::json!({"tool": tool, "ok": false,
+                        "error": "Nested batch_call is not allowed"}),
+                    );
                 }
-                Err(e) => (
-                    idx,
-                    serde_json::json!({"tool": tool, "ok": false, "error": e}),
-                ),
-            }
-        };
+                if tool.is_empty() {
+                    return (
+                        idx,
+                        serde_json::json!({"tool": tool, "ok": false,
+                        "error": "Missing tool name"}),
+                    );
+                }
+                match device
+                    .call_tool_inner(&tool, &a, preapproved, item_cwd, &principal, cancellation)
+                    .await
+                {
+                    Ok(value) => {
+                        // Per-item output stays compact in the batch result.
+                        let text = value.to_string();
+                        let value = if text.len() > 8192 {
+                            serde_json::json!({
+                                "truncated": crate::util::truncate_head_tail(&text, 8192)
+                            })
+                        } else {
+                            value
+                        };
+                        (
+                            idx,
+                            serde_json::json!({"tool": tool, "ok": true, "result": value}),
+                        )
+                    }
+                    Err(e) => (
+                        idx,
+                        serde_json::json!({"tool": tool, "ok": false, "error": e}),
+                    ),
+                }
+            };
 
         let mut results: Vec<serde_json::Value> = Vec::with_capacity(items.len());
         if parallel {
@@ -2472,6 +2447,7 @@ impl DeviceAgent {
                     a,
                     item_cwd,
                     principal_owned.clone(),
+                    cancellation.clone(),
                 )));
             }
             let mut done: Vec<(usize, serde_json::Value)> = Vec::new();
@@ -2496,6 +2472,7 @@ impl DeviceAgent {
                     a,
                     item_cwd,
                     principal_owned.clone(),
+                    cancellation.clone(),
                 )
                 .await;
                 let failed = v.get("ok").and_then(|x| x.as_bool()) == Some(false);
@@ -2587,6 +2564,7 @@ impl DeviceAgent {
         cwd: &std::path::Path,
         timeout_secs: u64,
         policy: &crate::sandbox::EffectivePolicy,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<serde_json::Value, String> {
         match crate::jobs::shell_command_with_policy(command, cwd, policy)? {
             crate::sandbox::SandboxLaunch::Direct(mut cmd) => {
@@ -2594,16 +2572,30 @@ impl DeviceAgent {
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
+                cmd.kill_on_drop(true);
                 #[cfg(unix)]
                 cmd.process_group(0);
                 let child = cmd.spawn().map_err(|e| format!("Failed to start: {e}"))?;
                 let pid = child.id();
-                match tokio::time::timeout(
+                let wait = tokio::time::timeout(
                     std::time::Duration::from_secs(timeout_secs),
                     child.wait_with_output(),
-                )
-                .await
-                {
+                );
+                tokio::pin!(wait);
+                let wait_result = if let Some(token) = cancellation {
+                    tokio::select! {
+                        result = &mut wait => result,
+                        _ = token.cancelled() => {
+                            if let Some(pid) = pid {
+                                crate::jobs::kill_process_tree(pid);
+                            }
+                            return Err(crate::cancellation::CANCELLED_ERROR.into());
+                        }
+                    }
+                } else {
+                    wait.await
+                };
+                match wait_result {
                     Ok(Ok(out)) => {
                         let (stdout, t1) = crate::util::truncate_output(
                             String::from_utf8_lossy(&out.stdout).into_owned(),

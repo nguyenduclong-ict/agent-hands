@@ -68,6 +68,14 @@ jobs:
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
+            ### What's new in v0.6.13
+            - **Code Mode removed**: experimental `execute`, `poll_execution`, and `cancel_execution` tools are no longer exposed by `tools/list`.
+            - **Real tool-call cancellation**: JSON-RPC `notifications/cancelled` now cancels the matching in-flight tool request; running shell processes are terminated with their process tree.
+            - **Disconnect-safe history**: a dropped client request finishes the same Tool History row as `cancelled` instead of leaving it stuck at `running`.
+            - **Cancelled status in UI**: Tool History includes a dedicated Cancelled filter/status and keeps the status column stable.
+            - **Session memory cleanup**: removed the Code Mode-specific coupling while retaining normal per-client session memory.
+            - **Tool History lifecycle retained**: calls still appear immediately as `running`, refresh live every 500 ms, and finish in place with one stable history ID.
+
             ### What's new in v0.6.12
             - **Tool History starts immediately**: tool calls now appear in history as `running` before execution finishes, then transition in place to the final status.
             - **Live History refresh**: Tool History refreshes every 500 ms while visible so long-running tools are visible without waiting for completion.

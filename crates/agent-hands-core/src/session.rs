@@ -144,7 +144,7 @@ impl SessionStore {
         }
     }
 
-    // Direct accessors shared with execute's mem.*.
+    // Direct accessors for per-client session memory.
     pub fn mem_get(&self, principal: &str, key: &str) -> Option<serde_json::Value> {
         self.with_scope(principal, |scope| scope.memory.get(key).cloned())
     }
