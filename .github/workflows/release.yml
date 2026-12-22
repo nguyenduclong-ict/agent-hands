@@ -241,10 +241,10 @@ jobs:
         include:
           - arch: arm64
             target: aarch64-apple-darwin
-            runner: macos-26
+            runner: macos-15
           - arch: x64
             target: x86_64-apple-darwin
-            runner: macos-26-intel
+            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
