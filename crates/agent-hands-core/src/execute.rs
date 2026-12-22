@@ -42,7 +42,7 @@ const MAX_RETAINED_PER_PRINCIPAL: usize = 32;
 
 /// Tools a script may call. execute/poll/cancel/batch_call are
 /// excluded (no recursion, caps stay countable).
-pub const SCRIPT_TOOLS: [&str; 28] = [
+pub const SCRIPT_TOOLS: [&str; 29] = [
     "system_status",
     "list_projects",
     "get_project_context",
@@ -66,10 +66,11 @@ pub const SCRIPT_TOOLS: [&str; 28] = [
     "upload_abort",
     "get_file_link",
     "session_memory",
-    "create_plan",
-    "update_plan",
-    "get_plan",
-    "render_plan",
+    "create_todos",
+    "update_todos",
+    "read_todos",
+    "delete_todos",
+    "render_todos",
     "activity_phase",
 ];
 

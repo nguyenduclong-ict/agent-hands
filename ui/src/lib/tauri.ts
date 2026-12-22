@@ -6,6 +6,7 @@ import type {
   McpProbeResult,
   PageResult,
   PermissionMode,
+  SandboxMode,
   StateSnapshot,
 } from "../types";
 
@@ -111,6 +112,10 @@ export async function savePermissions(
   return invoke<void>("save_permissions", { mode, allowedRoots });
 }
 
+export async function setSandboxMode(mode: SandboxMode): Promise<void> {
+  return invoke<void>("set_sandbox_mode", { mode });
+}
+
 export async function getJobs(
   page = 0,
   pageSize = 50,
@@ -165,6 +170,12 @@ export async function getHistoryDetail(id: string): Promise<unknown> {
   return invoke<unknown>("history_detail", { id });
 }
 
+export type CleanupScope = "tool" | "task" | "all";
+
+export async function cleanupHistory(scope: CleanupScope): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>("cleanup_history", { scope });
+}
+
 export async function resolveApproval(
   id: string,
   approve: boolean,
@@ -190,6 +201,15 @@ export async function setProjectPermission(
   mode: ProjectPermissionOverride,
 ): Promise<void> {
   return invoke<void>("set_project_permission", { id, mode });
+}
+
+export type ProjectSandboxOverride = "inherit" | SandboxMode;
+
+export async function setProjectSandbox(
+  id: string,
+  mode: ProjectSandboxOverride,
+): Promise<void> {
+  return invoke<void>("set_project_sandbox", { id, mode });
 }
 
 export async function getAutostart(): Promise<boolean> {

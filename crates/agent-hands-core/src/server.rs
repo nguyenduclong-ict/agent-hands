@@ -15,6 +15,9 @@ use axum::{
 use std::sync::Arc;
 use std::time::Instant;
 
+const TODOS_UI_URI: &str = "ui://agent-hands/todos.html";
+const TODOS_UI_HTML: &str = include_str!("../assets/todos.html");
+
 pub fn tool_definitions() -> serde_json::Value {
     let tool = |name: &str,
                 description: &str,
@@ -35,7 +38,7 @@ pub fn tool_definitions() -> serde_json::Value {
             },
         })
     };
-    let tools = serde_json::json!([
+    let mut tools = serde_json::json!([
         tool("system_status", "Machine status: OS, CPU, RAM, disk, GPU, uptime, running tasks, permission mode, default project", serde_json::json!({}), serde_json::json!([]), true, false, true),
         tool("list_projects", "List the registered project folders and default_project_id. Only folders the owner explicitly registered appear here; subfolders are not listed unless registered separately. Pass a project id/path as cwd to other tools; cwd-less calls land in the default project.", serde_json::json!({}), serde_json::json!([]), true, false, true),
         tool("get_project_context", "Start work in a project in one read-only call: instruction files, skill/agent/command metadata, MCP servers at the cwd, environment. cwd = project id/name/path (argument or params.cwd); absent = default project.", serde_json::json!({"cwd": {"type": "string"}}), serde_json::json!([]), true, false, true),
@@ -60,19 +63,40 @@ pub fn tool_definitions() -> serde_json::Value {
         tool("batch_call", "Call several tools in one request (max 20, no nested batch). mode sequential|parallel; stop_on_error for sequential. Same guard/classifier per item; sensitive items share one approval.", serde_json::json!({"calls": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["tool"]}}, "mode": {"type": "string", "enum": ["sequential", "parallel"]}, "stop_on_error": {"type": "boolean"}}), serde_json::json!(["calls"]), false, true, false),
         tool("get_file_link", "Get a chat-playable streaming link (GET /file, HTTP Range) for a file inside allowed roots. URL carries the separate read-only file key, never the MCP API key.", serde_json::json!({"path": {"type": "string"}}), serde_json::json!(["path"]), true, false, true),
         tool("session_memory", "Per-client scratch memory (scope = your OAuth client / API key, 2 h idle TTL, 64 keys / 256 KB entry / 2 MB total): action get|set|delete|list|clear with key/value. Shared with execute mem.*.", serde_json::json!({"action": {"type": "string", "enum": ["get", "set", "delete", "list", "clear"]}, "key": {"type": "string"}, "value": {}}), serde_json::json!(["action"]), false, true, false),
-        tool("create_plan", "Create an optional work plan. A plan is independent from runtime activity and tool calls. ChatGPT plan rendering is temporarily disabled; use the structured plan state only.", serde_json::json!({"goal": {"type": "string", "maxLength": 500}, "steps": {"type": "array", "maxItems": 25}, "findings": {"type": "array", "maxItems": 25}}), serde_json::json!(["goal", "steps"]), false, true, false),
-        tool("update_plan", "Update the existing work plan. The supplied goal/steps/findings become the authoritative plan state.", serde_json::json!({"goal": {"type": "string", "maxLength": 500}, "steps": {"type": "array", "maxItems": 25}, "findings": {"type": "array", "maxItems": 25}}), serde_json::json!(["goal", "steps"]), false, true, false),
-        tool("get_plan", "Read the current authoritative work plan without rendering UI.", serde_json::json!({}), serde_json::json!([]), true, false, true),
-        // Activity/plan widgets are temporarily disabled. Runtime activity tracking remains internal.
+        tool("create_todos", "Create a todo list. session_id is optional; if omitted, the server generates one and returns it. Preserve the returned session_id for subsequent update_todos/read_todos/delete_todos/render_todos calls. Each todo must be {done:boolean, value:string}. A supplied session_id must not already exist.", serde_json::json!({"session_id": {"type": "string", "maxLength": 128}, "todos": {"type": "array", "maxItems": 50, "items": {"type": "object", "properties": {"done": {"type": "boolean"}, "value": {"type": "string", "maxLength": 500}}, "required": ["done", "value"], "additionalProperties": false}}}), serde_json::json!(["todos"]), false, true, false),
+        tool("update_todos", "Replace a todo list by session_id. session_id is required and must match an existing todo session. Each todo must be {done:boolean, value:string}.", serde_json::json!({"session_id": {"type": "string", "maxLength": 128}, "todos": {"type": "array", "maxItems": 50, "items": {"type": "object", "properties": {"done": {"type": "boolean"}, "value": {"type": "string", "maxLength": 500}}, "required": ["done", "value"], "additionalProperties": false}}}), serde_json::json!(["session_id", "todos"]), false, true, false),
+        tool("read_todos", "Read a todo list by session_id. session_id is required and must match an existing todo session.", serde_json::json!({"session_id": {"type": "string", "maxLength": 128}}), serde_json::json!(["session_id"]), true, false, true),
+        tool("delete_todos", "Delete a todo list by session_id. session_id is required and must match an existing todo session.", serde_json::json!({"session_id": {"type": "string", "maxLength": 128}}), serde_json::json!(["session_id"]), false, true, false),
         tool("execute", "Code Mode: run a Rhai script that calls tools in-process. Syntax: let r = tools.read_file(#{path: \"a.txt\"}); tools.gather([#{tool:\"grep\",arguments:#{query:\"TODO\"}}]) runs ≤8 calls in parallel (results [{ok,result|error}] in order); mem.get/set/has/delete/keys/clear share session_memory; log(x) records output; the final expression is the result. No import/fs/network/clock outside tools.*. Every tool call passes the same guard + permission approval as a normal call. Caps: 64 tool calls, 120 s, 6 concurrent. Waits wait_ms_before_async (default 30000) then returns {execution_id,status:running} for poll_execution.", serde_json::json!({"code": {"type": "string"}, "wait_ms_before_async": {"type": "integer", "minimum": 0}}), serde_json::json!(["code"]), false, true, false),
         tool("poll_execution", "Poll an execute run by execution_id: status running|done|failed|cancelled|timeout, result, error, logs, tool_calls.", serde_json::json!({"execution_id": {"type": "string"}}), serde_json::json!(["execution_id"]), true, false, true),
         tool("cancel_execution", "Cancel a running execute script by execution_id. A tool call already in flight is not interrupted.", serde_json::json!({"execution_id": {"type": "string"}}), serde_json::json!(["execution_id"]), false, true, true),
     ]);
-    // ChatGPT MCP Apps rendering is temporarily disabled. Keep runtime tracking/state in the backend so it can be re-enabled without redesigning execution tracking.
+    if let Some(items) = tools.as_array_mut() {
+        items.push(serde_json::json!({
+            "name": "render_todos",
+            "description": "Render a todo list for the user in ChatGPT. Call this proactively when a todo list is useful for showing current task progress. Use the same session_id returned by create_todos.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"session_id": {"type": "string", "maxLength": 128}},
+                "required": ["session_id"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "_meta": {
+                "ui": {"resourceUri": "ui://agent-hands/todos.html"},
+                "openai/outputTemplate": "ui://agent-hands/todos.html"
+            }
+        }));
+    }
     tools
 }
 
-// ChatGPT MCP Apps resources are temporarily disabled.
+// ChatGPT MCP Apps resource for render_todos; clients without MCP Apps support ignore the UI metadata.
 /// Tool names for the UI, derived from tool_definitions() so the MCP
 /// screen and history filter never drift from the real tools/list.
 pub fn tool_names() -> Vec<String> {
@@ -305,7 +329,13 @@ async fn mcp_post(
         }
         "resources/list" => Json(serde_json::json!({
             "jsonrpc":"2.0","id":id,
-            "result":{"resources":[]}
+            "result":{"resources":[{
+                "uri":TODOS_UI_URI,
+                "name":"todos",
+                "title":"Todos",
+                "description":"Simple todo list renderer for ChatGPT.",
+                "mimeType":"text/html;profile=mcp-app"
+            }]}
         }))
         .into_response(),
         "resources/templates/list" => Json(serde_json::json!({
@@ -318,7 +348,17 @@ async fn mcp_post(
                 .and_then(|p| p.get("uri"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            {
+            if uri == TODOS_UI_URI {
+                Json(serde_json::json!({
+                    "jsonrpc":"2.0","id":id,
+                    "result":{"contents":[{
+                        "uri":TODOS_UI_URI,
+                        "mimeType":"text/html;profile=mcp-app",
+                        "text":TODOS_UI_HTML
+                    }]}
+                }))
+                .into_response()
+            } else {
                 Json(serde_json::json!({
                     "jsonrpc":"2.0","id":id,
                     "error":{"code":-32002,"message":format!("Resource not found: {uri}")}
@@ -514,7 +554,7 @@ fn sanitize_history_args(name: &str, args: &serde_json::Value) -> serde_json::Va
 fn build_instructions(device: &DeviceAgent) -> String {
     let cfg = device.config();
     let mut text = String::from(
-        "agent-hands gives you hands on the owner's machine: files and commands inside allowed roots, gated by the permission mode set in the app (sensitive actions may ask the owner to approve). Start with workspace_context or get_project_context; cwd-less calls land in the default project. ChatGPT Activity Phase and Plan widgets are temporarily disabled; use the normal structured tool results and text response while those UI experiments are paused. Create/update plan state only when it materially helps the work. For required background work, immediately call manage_task action=wait after run_task; wait defaults to 30s and returns the current output snapshot even on timeout, so do not poll status/output repeatedly. If wait returns wait_status=timeout, the task is still running; call wait again only when you need to continue waiting. Never report completion while it is running. Use execute (Rhai) to chain many tool calls in one round trip.\n",
+        "agent-hands gives you hands on the owner's machine: files and commands inside allowed roots, gated by the permission mode set in the app (sensitive actions may ask the owner to approve). Start with workspace_context or get_project_context; cwd-less calls land in the default project. For user-facing task tracking, use create_todos/update_todos/read_todos/delete_todos with the returned session_id. In ChatGPT, call render_todos proactively when showing the current todo status would help the user. For required background work, immediately call manage_task action=wait after run_task; wait defaults to 30s and returns the current output snapshot even on timeout, so do not poll status/output repeatedly. If wait returns wait_status=timeout, the task is still running; call wait again only when you need to continue waiting. Never report completion while it is running. Use execute (Rhai) to chain many tool calls in one round trip.\n",
     );
     if let Ok(Some(cwd)) = crate::projects::resolve_cwd_or_default(&cfg, None) {
         text.push_str(&format!("Default project folder: {}\n", cwd.display()));
@@ -1011,7 +1051,7 @@ mod tests {
     #[test]
     fn tool_names_match_definitions_for_ui() {
         let names = tool_names();
-        assert_eq!(names.len(), 30);
+        assert_eq!(names.len(), 32);
         for expected in [
             "system_status",
             "list_projects",
@@ -1037,9 +1077,11 @@ mod tests {
             "batch_call",
             "get_file_link",
             "session_memory",
-            "create_plan",
-            "update_plan",
-            "get_plan",
+            "create_todos",
+            "update_todos",
+            "read_todos",
+            "delete_todos",
+            "render_todos",
             "execute",
             "poll_execution",
             "cancel_execution",
@@ -1066,15 +1108,16 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_app_ui_is_temporarily_disabled() {
+    fn chatgpt_todo_ui_tool_is_registered() {
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        for name in ["render_plan", "render_activity_phase", "activity_phase"] {
-            assert!(
-                arr.iter().all(|tool| tool["name"] != name),
-                "temporarily disabled UI tool leaked: {name}"
-            );
-        }
+        let render = arr
+            .iter()
+            .find(|tool| tool["name"] == "render_todos")
+            .expect("render_todos must be registered");
+        assert_eq!(render["_meta"]["ui"]["resourceUri"], TODOS_UI_URI);
+        assert_eq!(render["_meta"]["openai/outputTemplate"], TODOS_UI_URI);
+        assert_eq!(render["inputSchema"]["required"][0], "session_id");
     }
 
     #[test]

@@ -68,6 +68,13 @@ jobs:
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
+            ### What's new in v0.6.11
+            - **Sandbox ON/OFF**: global and project sandbox controls are simplified to a clear ON/OFF model.
+            - **Managed Windows sandbox**: fixes Windows process initialization under MXC by allowing Win32k/UI access while retaining filesystem isolation.
+            - **Delete compatibility**: simple Windows `del`/`erase` commands can delete files inside allowed roots without widening the sandbox boundary.
+            - **Project policy overrides**: project permission and sandbox settings override the global defaults.
+            - **Pre-handoff checks**: added `npm run pre-handoff` to catch formatting, Rust compiler warnings and UI build regressions before release.
+
             ### What's new in v0.6.10
             - **Paginated task discovery**: `manage_task` now supports `action=list` with a default page size of 10 and page/status filters.
             - **Wait remains the observation mechanism**: `action=wait` is still the only way to observe a known running task; `list` is for discovering tasks when the task ID is unknown.

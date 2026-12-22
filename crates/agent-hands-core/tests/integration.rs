@@ -120,14 +120,19 @@ async fn health_tools_list_and_call() {
     // below; clients that read serverInfo.icons can show the connector logo.
     assert!(init.contains(r#""title":"agent-hands""#), "{init}");
     assert!(
-        init.contains("/icon.png") && init.contains("/icon-128.png") && init.contains("/icon-256.png"),
+        init.contains("/icon.png")
+            && init.contains("/icon-128.png")
+            && init.contains("/icon-256.png"),
         "icon sizes advertised in serverInfo.icons: {init}"
     );
     assert!(
         init.contains(r#""protocolVersion":"2025-11-25""#),
         "initialize must negotiate a Muse-supported protocol: {init}"
     );
-    assert!(init.contains(r#""capabilities":{"resources":{},"tools":{}}"#), "{init}");
+    assert!(
+        init.contains(r#""capabilities":{"resources":{},"tools":{}}"#),
+        "{init}"
+    );
 
     // notifications/initialized must be accepted with 202 (no body needed).
     let notified = post_mcp(
@@ -426,8 +431,14 @@ async fn oauth_gemini_flow_and_new_tools() {
             || as_meta.contains(r#""authorization_response_iss_parameter_supported": true"#),
         "RFC 9207 advertised: {as_meta}"
     );
-    assert!(discovery.contains(r#""resource_name":"agent-hands""#), "{discovery}");
-    assert!(as_meta.contains(r#""logo_uri":"#), "logo_uri in AS metadata: {as_meta}");
+    assert!(
+        discovery.contains(r#""resource_name":"agent-hands""#),
+        "{discovery}"
+    );
+    assert!(
+        as_meta.contains(r#""logo_uri":"#),
+        "logo_uri in AS metadata: {as_meta}"
+    );
     for icon in ["/icon.png", "/icon-128.png", "/icon-256.png"] {
         let resp = http_req(port, "GET", icon, "", "");
         assert!(
@@ -514,11 +525,27 @@ async fn oauth_gemini_flow_and_new_tools() {
     );
     let page = http_req(port, "GET", &format!("/authorize?{authorize_qs}"), "", "");
     assert!(page.contains("Mã ghép nối"), "{page}");
-    let pairing_id = page.split("name=\"pairing_id\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
-    let pairing_code = device.state_snapshot()["oauth"]["pending_pairings"][0]["code"].as_str().expect("pairing code in snapshot").to_string();
+    let pairing_id = page
+        .split("name=\"pairing_id\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let pairing_code = device.state_snapshot()["oauth"]["pending_pairings"][0]["code"]
+        .as_str()
+        .expect("pairing code in snapshot")
+        .to_string();
     assert_eq!(pairing_code.len(), 6);
-    let wrong_code = if pairing_code == "000000" { "111111" } else { "000000" };
-    let form = |code: &str| format!("client_id={client_id}&redirect_uri={}&code_challenge={challenge}&state=xyz&pairing_id={pairing_id}&pairing_code={code}", agent_hands_core::oauth::percent_encode(redirect));
+    let wrong_code = if pairing_code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    let form = |code: &str| {
+        format!("client_id={client_id}&redirect_uri={}&code_challenge={challenge}&state=xyz&pairing_id={pairing_id}&pairing_code={code}", agent_hands_core::oauth::percent_encode(redirect))
+    };
     let wrong = http_req(
         port,
         "POST",
@@ -710,8 +737,18 @@ async fn oauth_gemini_flow_and_new_tools() {
     );
     let manual_page = http_req(port, "GET", &format!("/authorize?{manual_qs}"), "", "");
     assert!(manual_page.contains("Mã ghép nối"), "{manual_page}");
-    let manual_pairing_id = manual_page.split("name=\"pairing_id\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
-    let manual_pairing_code = device.state_snapshot()["oauth"]["pending_pairings"][0]["code"].as_str().unwrap().to_string();
+    let manual_pairing_id = manual_page
+        .split("name=\"pairing_id\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let manual_pairing_code = device.state_snapshot()["oauth"]["pending_pairings"][0]["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let manual_form = format!("client_id={manual_id}&redirect_uri={}&code_challenge={challenge}&state=m1&pairing_id={manual_pairing_id}&pairing_code={manual_pairing_code}", agent_hands_core::oauth::percent_encode(manual_redirect));
     let manual_approved = http_req(
         port,
@@ -788,15 +825,15 @@ async fn oauth_gemini_flow_and_new_tools() {
         .await
         .unwrap();
     assert!(outline.to_string().contains("alpha"), "{outline}");
-    let plan = device
+    let todos = device
         .call_tool(
-            "create_plan",
-            &serde_json::json!({"goal":"ship","steps":[{"title":"code","status":"in_progress"}]}),
+            "create_todos",
+            &serde_json::json!({"todos":[{"done":false,"value":"ship"},{"done":true,"value":"code"}]}),
         )
         .await
         .unwrap();
-    assert!(plan.to_string().contains("ship"), "{plan}");
-    assert!(device.state_snapshot()["plans"]
+    assert!(todos.to_string().contains("ship"), "{todos}");
+    assert!(device.state_snapshot()["todos"]
         .to_string()
         .contains("ship"));
 
@@ -807,10 +844,7 @@ async fn oauth_gemini_flow_and_new_tools() {
     #[cfg(not(windows))]
     let wait_command = "echo start; sleep 3; echo late";
     let task = device
-        .call_tool(
-            "run_task",
-            &serde_json::json!({"command": wait_command}),
-        )
+        .call_tool("run_task", &serde_json::json!({"command": wait_command}))
         .await
         .unwrap();
     let task_id = task["task_id"].as_str().unwrap().to_string();
@@ -855,7 +889,10 @@ async fn oauth_gemini_flow_and_new_tools() {
         .unwrap();
     assert_eq!(timed["wait_status"], "timeout", "{timed}");
     assert_eq!(timed["status"], "running", "{timed}");
-    assert!(timed["output"].as_str().unwrap_or("").contains("start"), "{timed}");
+    assert!(
+        timed["output"].as_str().unwrap_or("").contains("start"),
+        "{timed}"
+    );
     assert!(timed["next_offset"].as_u64().unwrap_or(0) > 0, "{timed}");
     let completed = device
         .call_tool(
@@ -870,7 +907,10 @@ async fn oauth_gemini_flow_and_new_tools() {
         .await
         .unwrap();
     assert_eq!(completed["status"], "done", "{completed}");
-    assert!(completed["output"].as_str().unwrap_or("").contains("late"), "{completed}");
+    assert!(
+        completed["output"].as_str().unwrap_or("").contains("late"),
+        "{completed}"
+    );
 
     // Alias dispatch + promote + send_input (unix cat).
     let promoted = device
@@ -995,8 +1035,8 @@ async fn oauth_gemini_flow_and_new_tools() {
     );
 }
 
-/// MCP Apps UI: resources/list+read serve the Plan widget; render_plan
-/// carries _meta.ui while runtime tools stay plain.
+/// MCP Apps UI: resources/list+read serve the Todos widget; render_todos
+/// carries _meta.ui while data tools stay plain.
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_apps_ui_resources_and_meta() {
     let dir = tempfile::tempdir().unwrap();
@@ -1041,22 +1081,16 @@ async fn mcp_apps_ui_resources_and_meta() {
         r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
     );
     let list_json = body_json(&list);
-    assert!(
-        list_json["result"]["resources"]
-            .as_array()
-            .map(|items| items.is_empty())
-            .unwrap_or(false),
-        "ChatGPT MCP App resources must be disabled: {list}"
-    );
-
-    let disabled_read = post_mcp(
-        port,
-        Some(&key),
-        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agent-hands/activity-phase.html"}}"#,
-    );
-    assert!(
-        disabled_read.contains("Resource not found"),
-        "disabled UI resource must not be served: {disabled_read}"
+    let resources = list_json["result"]["resources"].as_array().unwrap();
+    assert!(resources
+        .iter()
+        .any(|r| r["uri"] == "ui://agent-hands/todos.html"));
+    assert_eq!(
+        resources
+            .iter()
+            .find(|r| r["uri"] == "ui://agent-hands/todos.html")
+            .unwrap()["mimeType"],
+        "text/html;profile=mcp-app"
     );
 
     let missing = post_mcp(
@@ -1073,33 +1107,47 @@ async fn mcp_apps_ui_resources_and_meta() {
     );
     let tools_json = body_json(&tools);
     let arr = tools_json["result"]["tools"].as_array().unwrap();
-    for name in ["render_plan", "render_activity_phase", "activity_phase"] {
-        assert!(
-            arr.iter().all(|tool| tool["name"] != name),
-            "temporarily disabled UI tool leaked: {name}"
-        );
-    }
+    let render = arr
+        .iter()
+        .find(|tool| tool["name"] == "render_todos")
+        .unwrap();
+    assert_eq!(
+        render["_meta"]["ui"]["resourceUri"],
+        "ui://agent-hands/todos.html"
+    );
     let plain = arr.iter().find(|t| t["name"] == "read_file").unwrap();
-    assert!(plain.get("_meta").is_none(), "read_file must stay plain: {plain}");
+    assert!(
+        plain.get("_meta").is_none(),
+        "read_file must stay plain: {plain}"
+    );
     assert!(arr.iter().all(|t| t["name"] != "manage_plan"));
-    assert!(arr.iter().all(|t| t["name"] != "render_plan_task"));
 
-    // Create the plan; ChatGPT rendering is temporarily disabled.
     let set = post_mcp(
         port,
         Some(&key),
-        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"create_plan","arguments":{"goal":"ship widget","steps":[{"title":"build","status":"done"},{"title":"test","status":"in_progress"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"create_todos","arguments":{"todos":[{"done":false,"value":"build"},{"done":true,"value":"test"}]}}}"#,
     );
     let set_json = body_json(&set);
     assert_eq!(set_json["result"]["isError"], false, "{set}");
+    let session_id = set_json["result"]["structuredContent"]["session_id"]
+        .as_str()
+        .unwrap();
     assert_eq!(
-        set_json["result"]["structuredContent"]["plan"]["goal"], "ship widget",
+        set_json["result"]["structuredContent"]["todos"][0]["value"], "build",
         "{set}"
     );
 
-    // Plan state remains available as structured data while its ChatGPT UI is disabled.
-    assert!(
-        set_json["result"]["content"][0]["text"].as_str().unwrap().contains("ship widget"),
-        "{set}"
+    let rendered = post_mcp(
+        port,
+        Some(&key),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"render_todos","arguments":{{"session_id":"{session_id}"}}}}}}"#
+        ),
+    );
+    let rendered_json = body_json(&rendered);
+    assert_eq!(rendered_json["result"]["isError"], false, "{rendered}");
+    assert_eq!(
+        rendered_json["result"]["structuredContent"]["todos"][1]["done"], true,
+        "{rendered}"
     );
 }

@@ -1,6 +1,6 @@
 use crate::classifier::{classify_command, classify_path_write, Verdict};
 use crate::cloudflared::CloudflaredManager;
-use crate::config::{Config, PermissionMode, TunnelMode};
+use crate::config::{Config, PermissionMode, SandboxMode, TunnelMode};
 use crate::history::{History, HistoryEntry};
 use crate::jobs::JobManager;
 use crate::secrets::{SecretStore, Secrets};
@@ -85,10 +85,11 @@ fn should_track_activity(name: &str) -> bool {
         canonical,
         "activity_phase"
             | "render_activity_phase"
-            | "render_plan"
-            | "create_plan"
-            | "update_plan"
-            | "get_plan"
+            | "create_todos"
+            | "update_todos"
+            | "read_todos"
+            | "delete_todos"
+            | "render_todos"
             | "session_memory"
     )
 }
@@ -155,11 +156,7 @@ fn activity_label(name: &str, args: &serde_json::Value) -> (String, String) {
     }
 }
 
-fn activity_result_detail(
-    name: &str,
-    value: &serde_json::Value,
-    failed: bool,
-) -> String {
+fn activity_result_detail(name: &str, value: &serde_json::Value, failed: bool) -> String {
     if failed {
         return value
             .get("error")
@@ -446,6 +443,7 @@ impl DeviceAgent {
             added_at: crate::util::fmt_ts(crate::util::now_unix()),
             last_opened_at: None,
             permission_override: None,
+            sandbox_override: None,
         };
         let inside_root = cfg.allowed_roots.iter().any(|root| {
             std::path::Path::new(root)
@@ -462,6 +460,7 @@ impl DeviceAgent {
             &project,
             true,
             cfg.permission_mode,
+            cfg.sandbox_mode,
         ))
     }
 
@@ -513,6 +512,25 @@ impl DeviceAgent {
             return Err(format!("Unknown project: {id}"));
         };
         project.permission_override = permission_override;
+        self.persist_config(&cfg)
+    }
+
+    pub fn set_sandbox_mode(&self, mode: SandboxMode) -> Result<(), String> {
+        let mut cfg = self.config.write().unwrap();
+        cfg.sandbox_mode = mode;
+        self.persist_config(&cfg)
+    }
+
+    pub fn set_project_sandbox(
+        &self,
+        id: &str,
+        sandbox_override: Option<SandboxMode>,
+    ) -> Result<(), String> {
+        let mut cfg = self.config.write().unwrap();
+        let Some(project) = cfg.projects.iter_mut().find(|p| p.id == id) else {
+            return Err(format!("Unknown project: {id}"));
+        };
+        project.sandbox_override = sandbox_override;
         self.persist_config(&cfg)
     }
 
@@ -1341,7 +1359,9 @@ impl DeviceAgent {
             if let Some(activity_id) = activity_id {
                 let detail = match &result {
                     Ok(value) => activity_result_detail(name, value, false),
-                    Err(error) => activity_result_detail(name, &serde_json::json!({"error": error}), true),
+                    Err(error) => {
+                        activity_result_detail(name, &serde_json::json!({"error": error}), true)
+                    }
                 };
                 self.sessions.activity_tool_finish(
                     principal,
@@ -1395,7 +1415,15 @@ impl DeviceAgent {
             .filter(|cwd| !cwd.trim().is_empty())
         {
             Some(cwd) => crate::projects::resolve_cwd(&cfg, Some(cwd))?,
-            None => ctx_cwd,
+            None => ctx_cwd.or_else(|| {
+                self.sessions
+                    .active_project(principal)
+                    .and_then(|project_id| {
+                        crate::projects::resolve_cwd(&cfg, Some(&project_id))
+                            .ok()
+                            .flatten()
+                    })
+            }),
         };
         let permission_mode = crate::projects::effective_permission_mode(&cfg, ctx_cwd.as_deref());
         let roots = &cfg.allowed_roots;
@@ -1458,7 +1486,14 @@ impl DeviceAgent {
                 let mut value = crate::context::project_context(
                     &cwd,
                     project.map(|p| std::path::Path::new(&p.path)),
-                    project.map(|p| crate::projects::project_value(p, true, cfg.permission_mode)),
+                    project.map(|p| {
+                        crate::projects::project_value(
+                            p,
+                            true,
+                            cfg.permission_mode,
+                            cfg.sandbox_mode,
+                        )
+                    }),
                     server_values,
                     errors,
                     context_permission_mode.as_str(),
@@ -1895,16 +1930,22 @@ impl DeviceAgent {
             }
             "run_command" => {
                 let command = get_str("command")?;
-                let cwd = self.resolve_cwd(roots, args, ctx_cwd.as_deref())?;
+                let (cwd, cwd_approval) =
+                    self.resolve_cwd_with_approval(roots, args, ctx_cwd.as_deref())?;
+                let command_verdict = match cwd_approval {
+                    Some(reason) => Verdict::NeedsApproval(format!("{reason}; command: {command}")),
+                    None => classify_command(&command),
+                };
                 self.gate_pre(
                     name,
                     &command,
-                    classify_command(&command),
+                    command_verdict,
                     true,
                     preapproved,
                     permission_mode,
                 )
                 .await?;
+                let policy = crate::sandbox::EffectivePolicy::for_cwd(&self.config(), Some(&cwd))?;
                 let timeout_secs = args
                     .get("timeout_secs")
                     .and_then(|v| v.as_u64())
@@ -1917,7 +1958,9 @@ impl DeviceAgent {
                 let wait_ms = args.get("wait_ms_before_async").and_then(|v| v.as_u64());
                 if wait_ms.is_none() && !is_daemon {
                     // Historical path, unchanged.
-                    return self.run_command(&command, &cwd, timeout_secs).await;
+                    return self
+                        .run_command(&command, &cwd, timeout_secs, &policy)
+                        .await;
                 }
                 // Promote path: spawn as a task from the start with
                 // timeout_secs as the hard deadline, poll for the
@@ -1935,7 +1978,7 @@ impl DeviceAgent {
                     .to_string();
                 let rec = self
                     .jobs
-                    .spawn_with_deadline(&command, &cwd, &idem, Some(timeout_secs))
+                    .spawn_with_deadline(&command, &cwd, &idem, Some(timeout_secs), &policy)
                     .await?;
                 let deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
@@ -1974,16 +2017,22 @@ impl DeviceAgent {
             }
             "run_task" => {
                 let command = get_str("command")?;
-                let cwd = self.resolve_cwd(roots, args, ctx_cwd.as_deref())?;
+                let (cwd, cwd_approval) =
+                    self.resolve_cwd_with_approval(roots, args, ctx_cwd.as_deref())?;
+                let command_verdict = match cwd_approval {
+                    Some(reason) => Verdict::NeedsApproval(format!("{reason}; command: {command}")),
+                    None => classify_command(&command),
+                };
                 self.gate_pre(
                     name,
                     &command,
-                    classify_command(&command),
+                    command_verdict,
                     true,
                     preapproved,
                     permission_mode,
                 )
                 .await?;
+                let policy = crate::sandbox::EffectivePolicy::for_cwd(&self.config(), Some(&cwd))?;
                 let idem = args
                     .get("idempotency_key")
                     .and_then(|v| v.as_str())
@@ -1995,7 +2044,7 @@ impl DeviceAgent {
                     .map(|v| v.clamp(1, 86_400));
                 let rec = self
                     .jobs
-                    .spawn_with_deadline(&command, &cwd, &idem, deadline)
+                    .spawn_with_deadline(&command, &cwd, &idem, deadline, &policy)
                     .await?;
                 Ok(serde_json::json!({
                     "task_id": rec.id,
@@ -2187,10 +2236,11 @@ impl DeviceAgent {
                 crate::outline::code_outline(&path, max_depth, max_files, include_private)
             }
             "session_memory" => self.sessions.memory_tool(principal, args),
-            "create_plan" => self.sessions.create_plan(principal, args),
-            "update_plan" => self.sessions.update_plan(principal, args),
-            "get_plan" => Ok(self.sessions.get_plan(principal)),
-            "render_plan" => Ok(self.sessions.get_plan(principal)),
+            "create_todos" => self.sessions.create_todos(principal, args),
+            "update_todos" => self.sessions.update_todos(principal, args),
+            "read_todos" => self.sessions.read_todos(principal, args),
+            "delete_todos" => self.sessions.delete_todos(principal, args),
+            "render_todos" => self.sessions.render_todos(principal, args),
             "render_activity_phase" => Ok(self.sessions.activity_snapshot(principal)),
             "activity_phase" => self.sessions.activity_phase(principal, args),
             "execute" => {
@@ -2474,8 +2524,6 @@ impl DeviceAgent {
         args: &serde_json::Value,
         ctx_cwd: Option<&std::path::Path>,
     ) -> Result<PathBuf, String> {
-        // arguments.cwd (project id or path) wins, then params.cwd
-        // context, then the historical first allowed root.
         if let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) {
             if !cwd.trim().is_empty() {
                 let cfg = self.config();
@@ -2489,52 +2537,129 @@ impl DeviceAgent {
         }
     }
 
+    /// Resolve command/task cwd and surface an approval reason for paths
+    /// outside the configured roots. Hard-blocked system/credential paths remain denied.
+    fn resolve_cwd_with_approval(
+        &self,
+        roots: &[String],
+        args: &serde_json::Value,
+        ctx_cwd: Option<&std::path::Path>,
+    ) -> Result<(PathBuf, Option<String>), String> {
+        match self.resolve_cwd(roots, args, ctx_cwd) {
+            Ok(path) => Ok((path, None)),
+            Err(reason) if reason.starts_with("Path is outside allowed roots") => {
+                let requested = args
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(reason.clone())?;
+                let raw = std::path::Path::new(requested);
+                let candidate = if raw.is_absolute() {
+                    raw.to_path_buf()
+                } else if let Some(base) = ctx_cwd {
+                    base.join(raw)
+                } else {
+                    PathBuf::from(requested)
+                };
+                let path = candidate
+                    .canonicalize()
+                    .unwrap_or_else(|_| candidate.clone());
+                if crate::guard::is_blocked_path(&path) {
+                    return Err(format!(
+                        "Path is in a blocked system/credential folder: {requested}"
+                    ));
+                }
+                Ok((
+                    path.clone(),
+                    Some(format!(
+                        "command cwd is outside allowed roots: {}. Approval grants this one tool call; shell commands are not OS-sandboxed by allowed_roots.",
+                        path.display()
+                    )),
+                ))
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+
     async fn run_command(
         &self,
         command: &str,
         cwd: &std::path::Path,
         timeout_secs: u64,
+        policy: &crate::sandbox::EffectivePolicy,
     ) -> Result<serde_json::Value, String> {
-        let mut cmd = crate::jobs::shell_command(command);
-        cmd.current_dir(cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let child = cmd.spawn().map_err(|e| format!("Failed to start: {e}"))?;
-        let pid = child.id();
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            child.wait_with_output(),
-        )
-        .await
-        {
-            Ok(Ok(out)) => {
+        match crate::jobs::shell_command_with_policy(command, cwd, policy)? {
+            crate::sandbox::SandboxLaunch::Direct(mut cmd) => {
+                cmd.current_dir(cwd)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                #[cfg(unix)]
+                cmd.process_group(0);
+                let child = cmd.spawn().map_err(|e| format!("Failed to start: {e}"))?;
+                let pid = child.id();
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(timeout_secs),
+                    child.wait_with_output(),
+                )
+                .await
+                {
+                    Ok(Ok(out)) => {
+                        let (stdout, t1) = crate::util::truncate_output(
+                            String::from_utf8_lossy(&out.stdout).into_owned(),
+                            OUTPUT_CAP,
+                        );
+                        let (stderr, t2) = crate::util::truncate_output(
+                            String::from_utf8_lossy(&out.stderr).into_owned(),
+                            OUTPUT_CAP,
+                        );
+                        Ok(serde_json::json!({
+                            "exit_code": out.status.code(),
+                            "success": out.status.success(),
+                            "stdout": stdout,
+                            "stderr": stderr,
+                            "truncated": t1 || t2,
+                        }))
+                    }
+                    Ok(Err(e)) => Err(format!("Command failed: {e}")),
+                    Err(_) => {
+                        if let Some(pid) = pid {
+                            crate::jobs::kill_process_tree(pid);
+                        }
+                        Err(format!(
+                            "Command timed out after {timeout_secs}s and was killed. Use run_task for long work."
+                        ))
+                    }
+                }
+            }
+            crate::sandbox::SandboxLaunch::Mxc(mut request) => {
+                crate::sandbox::set_timeout(&mut request, Some(timeout_secs));
+                let output = tokio::task::spawn_blocking(move || {
+                    mxc_sdk::v1::run(request, Default::default())
+                })
+                .await
+                .map_err(|e| format!("MXC run task failed: {e}"))?
+                .map_err(|e| format!("Sandboxed command failed: {e}"))?;
                 let (stdout, t1) = crate::util::truncate_output(
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
                     OUTPUT_CAP,
                 );
                 let (stderr, t2) = crate::util::truncate_output(
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
                     OUTPUT_CAP,
                 );
-                Ok(serde_json::json!({
-                    "exit_code": out.status.code(),
-                    "success": out.status.success(),
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "truncated": t1 || t2,
-                }))
-            }
-            Ok(Err(e)) => Err(format!("Command failed: {e}")),
-            Err(_) => {
-                if let Some(pid) = pid {
-                    crate::jobs::kill_process_tree(pid);
+                match output.outcome {
+                    mxc_sdk::v1::WaitResult::Exited(code) => Ok(serde_json::json!({
+                        "exit_code": code,
+                        "success": code == 0,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                        "truncated": t1 || t2,
+                    })),
+                    mxc_sdk::v1::WaitResult::TimedOut => {
+                        Err(format!("Command timed out after {timeout_secs}s"))
+                    }
                 }
-                Err(format!(
-                    "Command timed out after {timeout_secs}s and was killed. Use run_task for long work."
-                ))
             }
         }
     }
@@ -2767,6 +2892,7 @@ impl DeviceAgent {
             "lan_ips": crate::diagnostics::lan_ips(),
             "ingress_line": self.ingress_line(),
             "permission_mode": cfg.permission_mode.as_str(),
+            "sandbox_mode": cfg.sandbox_mode.as_str(),
             "allowed_roots": cfg.allowed_roots,
             "projects": crate::projects::list_projects(&cfg)["projects"].clone(),
             "default_project_id": cfg.default_project_id,
@@ -2781,7 +2907,7 @@ impl DeviceAgent {
                 "rejected_redirects": self.oauth.rejected_redirects_snapshot(),
                 "allowed_redirect_origins": cfg.oauth_extra_redirect_origins,
             },
-            "plans": self.sessions.plans_snapshot(),
+            "todos": self.sessions.todos_snapshot(),
             "global_mcp_servers": crate::mcp_client::parse_config_file(
                 &crate::mcp_client::global_mcp_path(),
                 "global",
@@ -2997,7 +3123,9 @@ mod tests {
 
         // Invalid origins are refused, removal persists, clear empties the list.
         assert!(device.allow_oauth_redirect_origin("*").is_err());
-        assert!(device.allow_oauth_redirect_origin("http://x.example.com").is_err());
+        assert!(device
+            .allow_oauth_redirect_origin("http://x.example.com")
+            .is_err());
         device
             .remove_oauth_redirect_origin("connectors.example.com")
             .unwrap();

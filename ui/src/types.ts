@@ -1,4 +1,5 @@
 export type PermissionMode = "read-only" | "normal" | "full";
+export type SandboxMode = "managed" | "external" | "disabled";
 
 export interface ProjectRecord {
   id: string;
@@ -10,6 +11,8 @@ export interface ProjectRecord {
   default?: boolean;
   permission_override?: "inherit" | PermissionMode | string;
   effective_permission_mode?: PermissionMode | string;
+  sandbox_override?: "inherit" | SandboxMode | string;
+  effective_sandbox_mode?: SandboxMode | string;
   mcp_servers?: string[];
   mcp_server_details?: Array<{ name: string; transport: string; command?: string | null }>;
   mcp_config_changed?: boolean;
@@ -66,6 +69,7 @@ export interface StateSnapshot {
   bind_address?: string;
   ingress_line?: string;
   permission_mode?: PermissionMode | string;
+  sandbox_mode?: SandboxMode | string;
   allowed_roots?: string[];
   projects?: ProjectRecord[];
   default_project_id?: string | null;

@@ -2,13 +2,14 @@
 //! id wins) + one log file per job under `logs/`. Chosen over rusqlite to
 //! keep the build lean; see README.
 
+use mxc_sdk::v1::{MxcProcess, WaitResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRecord {
@@ -30,37 +31,48 @@ pub struct JobRecord {
     pub detail: String,
 }
 
+enum ManagedChild {
+    Direct(Child),
+    Mxc(MxcProcess),
+}
+
+enum ManagedStdin {
+    Direct(ChildStdin),
+    Mxc(Box<dyn Write + Send>),
+}
+
 pub struct JobManager {
     data_dir: PathBuf,
     records: Mutex<HashMap<String, JobRecord>>,
     order: Mutex<Vec<String>>,
-    children: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Child>>>>,
+    persist_lock: Mutex<()>,
+    children: Mutex<HashMap<String, Arc<tokio::sync::Mutex<ManagedChild>>>>,
     /// Child stdin handles, kept apart from `children`: the waiter
     /// holds the Child lock while wait()ing, so send_input through
     /// the Child would deadlock.
-    stdins: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>>>,
+    stdins: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<ManagedStdin>>>>>,
 }
 
 pub fn shell_command(command: &str) -> Command {
+    let mut c = crate::platform::shell_command(command);
+    configure_shell_command(&mut c);
+    c
+}
+
+pub fn shell_command_with_policy(
+    command: &str,
+    cwd: &std::path::Path,
+    policy: &crate::sandbox::EffectivePolicy,
+) -> Result<crate::sandbox::SandboxLaunch, String> {
+    crate::sandbox::launch(command, cwd, policy)
+}
+
+pub fn configure_shell_command(c: &mut Command) {
+    // Apply the same refreshed environment to synchronous commands and
+    // background tasks so both execution paths see the user's real shell.
+    c.envs(crate::shell_env::applied_env());
     #[cfg(windows)]
-    {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        // Refreshed PATH (registry + version managers): the agent's
-        // process PATH is a stale logon snapshot, node installed via
-        // fnm/nvm/volta or added later would not be found otherwise.
-        // Full harvested PowerShell env (profile + version managers),
-        // falling back to refreshed registry PATH. See shell_env.rs.
-        c.envs(crate::shell_env::applied_env());
-        crate::util::no_window_tokio(&mut c);
-        c
-    }
-    #[cfg(not(windows))]
-    {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
-    }
+    crate::util::no_window_tokio(c);
 }
 
 pub fn kill_process_tree(pid: u32) {
@@ -103,6 +115,7 @@ impl JobManager {
             data_dir: data_dir.to_path_buf(),
             records: Mutex::new(records),
             order: Mutex::new(order),
+            persist_lock: Mutex::new(()),
             children: Mutex::new(HashMap::new()),
             stdins: Mutex::new(HashMap::new()),
         });
@@ -122,6 +135,7 @@ impl JobManager {
     }
 
     fn append_record(&self, rec: &JobRecord) {
+        let _persist_guard = self.persist_lock.lock().unwrap();
         let _ = std::fs::create_dir_all(&self.data_dir);
         if let Ok(line) = serde_json::to_string(rec) {
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -185,6 +199,70 @@ impl JobManager {
             .values()
             .filter(|r| r.status == "running")
             .count()
+    }
+
+    /// Remove terminal task history while preserving every currently running task.
+    /// Terminal task log files are removed together with the compacted JSONL index.
+    pub fn clear_history(&self) -> Result<serde_json::Value, String> {
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        let file = self.data_dir.join("jobs.jsonl");
+        let bytes_before = std::fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0);
+
+        let records_snapshot = self.records.lock().unwrap().clone();
+        let order_snapshot = self.order.lock().unwrap().clone();
+        let running_ids: std::collections::HashSet<String> = records_snapshot
+            .values()
+            .filter(|record| record.status == "running")
+            .map(|record| record.id.clone())
+            .collect();
+        let deleted_ids: Vec<String> = records_snapshot
+            .values()
+            .filter(|record| record.status != "running")
+            .map(|record| record.id.clone())
+            .collect();
+
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Create task history directory failed: {e}"))?;
+        }
+
+        let mut compacted = String::new();
+        for id in &order_snapshot {
+            if running_ids.contains(id) {
+                if let Some(record) = records_snapshot.get(id) {
+                    let line = serde_json::to_string(record)
+                        .map_err(|e| format!("Serialize running task failed: {e}"))?;
+                    compacted.push_str(&line);
+                    compacted.push('\n');
+                }
+            }
+        }
+        std::fs::write(&file, compacted.as_bytes())
+            .map_err(|e| format!("Clear task history failed: {e}"))?;
+
+        let mut bytes_freed = bytes_before.saturating_sub(compacted.len() as u64);
+        for id in &deleted_ids {
+            let log = self.log_path(id);
+            if let Ok(meta) = std::fs::metadata(&log) {
+                bytes_freed = bytes_freed.saturating_add(meta.len());
+            }
+            let _ = std::fs::remove_file(log);
+        }
+
+        {
+            let mut records = self.records.lock().unwrap();
+            records.retain(|id, record| record.status == "running" && running_ids.contains(id));
+        }
+        {
+            let mut order = self.order.lock().unwrap();
+            order.retain(|id| running_ids.contains(id));
+        }
+
+        Ok(serde_json::json!({
+            "deleted": deleted_ids.len(),
+            "bytes_freed": bytes_freed,
+            "running_preserved": running_ids.len(),
+        }))
     }
 
     /// Aggregate durable job records into daily outcomes. The map stores the
@@ -282,8 +360,9 @@ impl JobManager {
         command: &str,
         cwd: &std::path::Path,
         idempotency_key: &str,
+        policy: &crate::sandbox::EffectivePolicy,
     ) -> Result<JobRecord, String> {
-        self.spawn_with_deadline(command, cwd, idempotency_key, None)
+        self.spawn_with_deadline(command, cwd, idempotency_key, None, policy)
             .await
     }
 
@@ -296,6 +375,7 @@ impl JobManager {
         cwd: &std::path::Path,
         idempotency_key: &str,
         deadline_secs: Option<u64>,
+        policy: &crate::sandbox::EffectivePolicy,
     ) -> Result<JobRecord, String> {
         if !idempotency_key.is_empty() {
             let existing = self
@@ -311,17 +391,54 @@ impl JobManager {
         }
 
         let id = uuid::Uuid::new_v4().to_string();
-        let mut cmd = shell_command(command);
-        cmd.current_dir(cwd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to start command: {e}"))?;
-        let pid = child.id();
+        let launch = shell_command_with_policy(command, cwd, policy)?;
+
+        let log_path = self.log_path(&id);
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&log_path, "");
+
+        let (child, pid, stdin) = match launch {
+            crate::sandbox::SandboxLaunch::Direct(mut cmd) => {
+                cmd.current_dir(cwd)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                #[cfg(unix)]
+                cmd.process_group(0);
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Failed to start command: {e}"))?;
+                let pid = child.id();
+                let stdin = child.stdin.take().map(ManagedStdin::Direct);
+                if let Some(stdout) = child.stdout.take() {
+                    spawn_log_pump(stdout, log_path.clone());
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    spawn_log_pump(stderr, log_path.clone());
+                }
+                (ManagedChild::Direct(child), pid, stdin)
+            }
+            crate::sandbox::SandboxLaunch::Mxc(mut request) => {
+                crate::sandbox::set_timeout(&mut request, deadline_secs);
+                let mut process = tokio::task::spawn_blocking(move || {
+                    mxc_sdk::v1::spawn(request, Default::default())
+                })
+                .await
+                .map_err(|e| format!("MXC spawn task failed: {e}"))?
+                .map_err(|e| format!("Failed to start sandboxed command: {e}"))?;
+                let pid = process.id();
+                let stdin = process.take_stdin().map(ManagedStdin::Mxc);
+                if let Some(stdout) = process.take_stdout() {
+                    spawn_blocking_log_pump(stdout, log_path.clone());
+                }
+                if let Some(stderr) = process.take_stderr() {
+                    spawn_blocking_log_pump(stderr, log_path.clone());
+                }
+                (ManagedChild::Mxc(process), (pid != 0).then_some(pid), stdin)
+            }
+        };
 
         let rec = JobRecord {
             id: id.clone(),
@@ -340,23 +457,11 @@ impl JobManager {
         self.records.lock().unwrap().insert(id.clone(), rec.clone());
         self.order.lock().unwrap().push(id.clone());
 
-        let log_path = self.log_path(&id);
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&log_path, "");
-
-        if let Some(stdin) = child.stdin.take() {
+        if let Some(stdin) = stdin {
             self.stdins
                 .lock()
                 .unwrap()
                 .insert(id.clone(), Arc::new(tokio::sync::Mutex::new(Some(stdin))));
-        }
-        if let Some(stdout) = child.stdout.take() {
-            spawn_log_pump(stdout, log_path.clone());
-        }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_log_pump(stderr, log_path.clone());
         }
 
         let child = Arc::new(tokio::sync::Mutex::new(child));
@@ -367,26 +472,24 @@ impl JobManager {
 
         let mgr = self.clone();
         crate::util::spawn_detached(async move {
-            let status = {
-                let mut guard = child.lock().await;
-                guard.wait().await
-            };
+            let status = wait_managed_child(child.clone()).await;
             mgr.children.lock().unwrap().remove(&id);
             mgr.stdins.lock().unwrap().remove(&id);
             let mut records = mgr.records.lock().unwrap();
             if let Some(rec) = records.get_mut(&id) {
                 if rec.status == "running" {
                     match status {
-                        Ok(s) if s.success() => {
+                        Ok(Some(code)) if code == 0 => {
                             rec.status = "done".into();
-                            rec.exit_code = s.code();
+                            rec.exit_code = Some(code);
                         }
-                        Ok(s) => {
+                        Ok(code) => {
                             rec.status = "failed".into();
-                            rec.exit_code = s.code();
+                            rec.exit_code = code;
                         }
-                        Err(_) => {
+                        Err(err) => {
                             rec.status = "failed".into();
+                            rec.detail = err;
                         }
                     }
                     rec.finished_at = Some(crate::util::now_unix());
@@ -427,19 +530,31 @@ impl JobManager {
             .get(id)
             .cloned()
             .ok_or_else(|| format!("Task {id} has no stdin (already closed?)"))?;
-        use tokio::io::AsyncWriteExt;
         let mut guard = stdin.lock().await;
         let Some(handle) = guard.as_mut() else {
             return Err(format!("Task {id} stdin is already closed"));
         };
-        handle
-            .write_all(input.as_bytes())
-            .await
-            .map_err(|e| format!("send_input failed: {e}"))?;
-        handle
-            .flush()
-            .await
-            .map_err(|e| format!("send_input flush failed: {e}"))?;
+        match handle {
+            ManagedStdin::Direct(handle) => {
+                use tokio::io::AsyncWriteExt;
+                handle
+                    .write_all(input.as_bytes())
+                    .await
+                    .map_err(|e| format!("send_input failed: {e}"))?;
+                handle
+                    .flush()
+                    .await
+                    .map_err(|e| format!("send_input flush failed: {e}"))?;
+            }
+            ManagedStdin::Mxc(handle) => {
+                handle
+                    .write_all(input.as_bytes())
+                    .map_err(|e| format!("send_input failed: {e}"))?;
+                handle
+                    .flush()
+                    .map_err(|e| format!("send_input flush failed: {e}"))?;
+            }
+        }
         if close_stdin {
             *guard = None;
         }
@@ -502,6 +617,64 @@ impl JobManager {
     }
 }
 
+async fn wait_managed_child(
+    child: Arc<tokio::sync::Mutex<ManagedChild>>,
+) -> Result<Option<i32>, String> {
+    let is_mxc = matches!(&*child.lock().await, ManagedChild::Mxc(_));
+    if is_mxc {
+        tokio::task::spawn_blocking(move || {
+            let mut guard = child.blocking_lock();
+            match &mut *guard {
+                ManagedChild::Mxc(process) => match process.wait() {
+                    Ok(WaitResult::Exited(code)) => Ok(Some(code)),
+                    Ok(WaitResult::TimedOut) => Err("sandbox process timed out".into()),
+                    Err(error) => Err(format!("sandbox wait failed: {error}")),
+                },
+                ManagedChild::Direct(_) => unreachable!("managed child changed type"),
+            }
+        })
+        .await
+        .map_err(|error| format!("sandbox wait task failed: {error}"))?
+    } else {
+        let mut guard = child.lock().await;
+        match &mut *guard {
+            ManagedChild::Direct(child) => child
+                .wait()
+                .await
+                .map(|status| status.code())
+                .map_err(|error| format!("process wait failed: {error}")),
+            ManagedChild::Mxc(_) => unreachable!("managed child changed type"),
+        }
+    }
+}
+
+fn spawn_blocking_log_pump<R>(reader: R, log_path: PathBuf)
+where
+    R: Read + Send + 'static,
+{
+    crate::util::spawn_detached(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut reader = reader;
+            let mut file = match std::fs::OpenOptions::new().append(true).open(&log_path) {
+                Ok(file) => file,
+                Err(_) => return,
+            };
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let _ = file.write_all(&buffer[..n]);
+                        let _ = file.flush();
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+    });
+}
+
 fn spawn_log_pump<R>(reader: R, log_path: PathBuf)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -509,11 +682,7 @@ where
     crate::util::spawn_detached(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-            {
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log_path) {
                 let _ = writeln!(f, "{line}");
             }
         }
@@ -524,16 +693,25 @@ where
 mod tests {
     use super::*;
 
+    fn test_policy(dir: &std::path::Path) -> crate::sandbox::EffectivePolicy {
+        crate::sandbox::EffectivePolicy {
+            permission_mode: crate::config::PermissionMode::Full,
+            sandbox_mode: crate::config::SandboxMode::Disabled,
+            allowed_roots: vec![dir.to_path_buf()],
+        }
+    }
+
     #[tokio::test]
     async fn job_lifecycle_and_idempotency() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = JobManager::load(dir.path());
+        let policy = test_policy(dir.path());
         let rec = mgr
-            .spawn("echo hello-job", dir.path(), "key-1")
+            .spawn("echo hello-job", dir.path(), "key-1", &policy)
             .await
             .unwrap();
         let dup = mgr
-            .spawn("echo hello-job", dir.path(), "key-1")
+            .spawn("echo hello-job", dir.path(), "key-1", &policy)
             .await
             .unwrap();
         assert_eq!(rec.id, dup.id);
@@ -559,7 +737,8 @@ mod tests {
         } else {
             "sleep 1"
         };
-        let rec = mgr.spawn(cmd, dir.path(), "").await.unwrap();
+        let policy = test_policy(dir.path());
+        let rec = mgr.spawn(cmd, dir.path(), "", &policy).await.unwrap();
         // Immediately after spawn the job must appear in list() as running
         // (the UI Jobs tab renders exactly this list).
         let listed = mgr.list();
@@ -634,6 +813,75 @@ mod tests {
         .unwrap();
         let mgr = JobManager::load(dir.path());
         assert_eq!(mgr.get("job-x").unwrap().status, "interrupted");
+    }
+
+    #[test]
+    fn clear_history_removes_terminal_tasks_but_preserves_running_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = JobManager::load(dir.path());
+
+        let done = JobRecord {
+            id: "done-task".into(),
+            command: "echo done".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            status: "done".into(),
+            exit_code: Some(0),
+            started_at: 1,
+            started_time: String::new(),
+            finished_at: Some(2),
+            idempotency_key: String::new(),
+            pid: None,
+            detail: String::new(),
+        };
+        let running = JobRecord {
+            id: "running-task".into(),
+            command: "long-running".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            status: "running".into(),
+            exit_code: None,
+            started_at: 3,
+            started_time: String::new(),
+            finished_at: None,
+            idempotency_key: String::new(),
+            pid: Some(1234),
+            detail: String::new(),
+        };
+
+        mgr.append_record(&done);
+        mgr.append_record(&running);
+        mgr.records
+            .lock()
+            .unwrap()
+            .insert(done.id.clone(), done.clone());
+        mgr.records
+            .lock()
+            .unwrap()
+            .insert(running.id.clone(), running.clone());
+        mgr.order
+            .lock()
+            .unwrap()
+            .extend([done.id.clone(), running.id.clone()]);
+
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        std::fs::write(mgr.log_path(&done.id), "done output").unwrap();
+        std::fs::write(mgr.log_path(&running.id), "live output").unwrap();
+
+        let result = mgr.clear_history().unwrap();
+        assert_eq!(result["deleted"], 1);
+        assert_eq!(result["running_preserved"], 1);
+        assert!(mgr.get(&done.id).is_none());
+        assert_eq!(mgr.get(&running.id).unwrap().status, "running");
+        assert!(!mgr.log_path(&done.id).exists());
+        assert!(mgr.log_path(&running.id).exists());
+
+        let persisted = std::fs::read_to_string(dir.path().join("jobs.jsonl")).unwrap();
+        let records: Vec<JobRecord> = persisted
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, running.id);
+        assert_eq!(records[0].status, "running");
     }
 
     #[test]

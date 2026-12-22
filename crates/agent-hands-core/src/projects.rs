@@ -5,7 +5,7 @@
 //! the unit a coding-agent client works in (cwd); allowed_roots remain
 //! the security boundary underneath and still govern plain-path access.
 
-use crate::config::{Config, PermissionMode, Project};
+use crate::config::{Config, PermissionMode, Project, SandboxMode};
 use std::path::{Path, PathBuf};
 
 pub fn slugify(name: &str) -> String {
@@ -123,19 +123,24 @@ pub fn display_path(path: &str) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
 }
 
-/// A project's override is a second ceiling, never an elevation.
+/// A project override replaces the global mode for that project.
 /// An absent override inherits the global permission mode.
 pub fn effective_project_permission(
-    global_ceiling: PermissionMode,
+    global_mode: PermissionMode,
     permission_override: Option<PermissionMode>,
 ) -> PermissionMode {
-    permission_override
-        .unwrap_or(global_ceiling)
-        .capped_by(global_ceiling)
+    permission_override.unwrap_or(global_mode)
+}
+
+pub fn effective_project_sandbox(
+    global_mode: SandboxMode,
+    sandbox_override: Option<SandboxMode>,
+) -> SandboxMode {
+    sandbox_override.unwrap_or(global_mode)
 }
 
 /// Resolve the effective mode for a request cwd. Unregistered folders
-/// inherit the global ceiling; project overrides only narrow it.
+/// inherit the global mode; the most specific registered project wins.
 pub fn effective_permission_mode(cfg: &Config, cwd: Option<&Path>) -> PermissionMode {
     let override_mode = cwd
         .and_then(|cwd| project_for_cwd(cfg, cwd))
@@ -147,6 +152,7 @@ pub fn project_value(
     project: &Project,
     registered: bool,
     global_ceiling: PermissionMode,
+    global_sandbox: SandboxMode,
 ) -> serde_json::Value {
     let path = Path::new(&project.path);
     serde_json::json!({
@@ -168,6 +174,8 @@ pub fn project_value(
         "last_opened_at": project.last_opened_at,
         "permission_override": project.permission_override.map(|mode| mode.as_str()).unwrap_or("inherit"),
         "effective_permission_mode": effective_project_permission(global_ceiling, project.permission_override).as_str(),
+        "sandbox_override": project.sandbox_override.map(|mode| mode.as_str()).unwrap_or("inherit"),
+        "effective_sandbox_mode": effective_project_sandbox(global_sandbox, project.sandbox_override).as_str(),
     })
 }
 
@@ -179,7 +187,7 @@ pub fn list_projects(cfg: &Config) -> serde_json::Value {
     let out: Vec<serde_json::Value> = cfg
         .projects
         .iter()
-        .map(|p| project_value(p, true, cfg.permission_mode))
+        .map(|p| project_value(p, true, cfg.permission_mode, cfg.sandbox_mode))
         .collect();
     serde_json::json!({
         "projects": out,
@@ -205,20 +213,25 @@ mod tests {
             added_at: String::new(),
             last_opened_at: None,
             permission_override: None,
+            sandbox_override: None,
         }];
         assert_eq!(unique_id("app", &existing), "app-2");
         assert_eq!(unique_id("other", &existing), "other");
     }
 
     #[test]
-    fn project_permission_override_is_capped_and_nested_projects_are_specific() {
+    fn project_permission_override_replaces_global_and_nested_projects_are_specific() {
         assert_eq!(
             effective_project_permission(PermissionMode::Normal, Some(PermissionMode::Full)),
+            PermissionMode::Full
+        );
+        assert_eq!(
+            effective_project_permission(PermissionMode::Full, Some(PermissionMode::Normal)),
             PermissionMode::Normal
         );
         assert_eq!(
             effective_project_permission(PermissionMode::ReadOnly, Some(PermissionMode::Full)),
-            PermissionMode::ReadOnly
+            PermissionMode::Full
         );
         assert_eq!(
             effective_project_permission(PermissionMode::Full, Some(PermissionMode::ReadOnly)),
@@ -246,6 +259,7 @@ mod tests {
                 added_at: String::new(),
                 last_opened_at: None,
                 permission_override: Some(PermissionMode::ReadOnly),
+                sandbox_override: None,
             },
             Project {
                 id: "inner".into(),
@@ -256,6 +270,7 @@ mod tests {
                 added_at: String::new(),
                 last_opened_at: None,
                 permission_override: Some(PermissionMode::Normal),
+                sandbox_override: None,
             },
         ];
         assert_eq!(
@@ -274,6 +289,7 @@ mod tests {
             added_at: String::new(),
             last_opened_at: None,
             permission_override: None,
+            sandbox_override: None,
         }
     }
 

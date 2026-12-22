@@ -1831,7 +1831,6 @@ mod tests {
         assert_eq!(form["c"], "/r/x");
     }
 
-
     #[test]
     fn full_flow_public_client_and_refresh_reuse() {
         let (_dir, store) = store();
@@ -1857,7 +1856,10 @@ mod tests {
             )
             .unwrap();
         let pairing_id = store.create_pairing(req.clone());
-        assert!(store.approve(&req, &pairing_id, "000000").is_err() || store.pairings_snapshot().is_empty());
+        assert!(
+            store.approve(&req, &pairing_id, "000000").is_err()
+                || store.pairings_snapshot().is_empty()
+        );
         let url = approve_ok(&store, &req);
         assert!(url.contains("code=ah-code-"), "{url}");
         assert!(url.contains("state=xyz"), "{url}");
@@ -2113,13 +2115,25 @@ mod tests {
     fn pairing_req(store: &OAuthStore, state: &str) -> AuthorizeRequest {
         let reg = store.register(&register_body("none")).unwrap();
         let mut params = HashMap::new();
-        params.insert("client_id".into(), reg["client_id"].as_str().unwrap().into());
-        params.insert("redirect_uri".into(), "https://oauth-redirect.googleusercontent.com/r/abc".into());
+        params.insert(
+            "client_id".into(),
+            reg["client_id"].as_str().unwrap().into(),
+        );
+        params.insert(
+            "redirect_uri".into(),
+            "https://oauth-redirect.googleusercontent.com/r/abc".into(),
+        );
         params.insert("response_type".into(), "code".into());
         params.insert("code_challenge".into(), pkce_challenge(state));
         params.insert("code_challenge_method".into(), "S256".into());
         params.insert("state".into(), state.into());
-        store.validate_authorize(&params, "https://host.example.com/mcp", "https://host.example.com").unwrap()
+        store
+            .validate_authorize(
+                &params,
+                "https://host.example.com/mcp",
+                "https://host.example.com",
+            )
+            .unwrap()
     }
 
     #[test]
@@ -2133,26 +2147,50 @@ mod tests {
         let snap = store.pairings_snapshot();
         assert_eq!(snap.len(), 2);
         assert_ne!(snap[0]["code"], snap[1]["code"]);
-        let code1 = snap.iter().find(|p| p["id"] == id1).unwrap()["code"].as_str().unwrap().to_string();
-        let wrong = if code1 == "000000" { "111111" } else { "000000" };
+        let code1 = snap.iter().find(|p| p["id"] == id1).unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let wrong = if code1 == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
         // 4 wrong attempts keep it alive, 5th cancels; even the
         // right code then fails.
         for _ in 0..4 {
             let err = store.approve(&req, &id1, wrong).unwrap_err();
-            assert_eq!(err.history.as_deref(), Some("access_denied pairing_code_wrong"));
+            assert_eq!(
+                err.history.as_deref(),
+                Some("access_denied pairing_code_wrong")
+            );
         }
         let err = store.approve(&req, &id1, wrong).unwrap_err();
-        assert_eq!(err.history.as_deref(), Some("access_denied pairing_code_wrong_limit"));
+        assert_eq!(
+            err.history.as_deref(),
+            Some("access_denied pairing_code_wrong_limit")
+        );
         assert!(store.approve(&req, &id1, &code1).is_err());
         // Expiry.
-        store.pendings.lock().unwrap().iter_mut().for_each(|p| p.expires_at = 0);
+        store
+            .pendings
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .for_each(|p| p.expires_at = 0);
         let code2 = "123456";
         let err = store.approve(&req2, &id2, code2).unwrap_err();
-        assert_eq!(err.history.as_deref(), Some("access_denied pairing_expired"));
+        assert_eq!(
+            err.history.as_deref(),
+            Some("access_denied pairing_expired")
+        );
         assert!(store.pairings_snapshot().is_empty());
         // Single-use: correct code approves once, reuse fails.
         let id3 = store.create_pairing(req.clone());
-        let code3 = store.pairings_snapshot()[0]["code"].as_str().unwrap().to_string();
+        let code3 = store.pairings_snapshot()[0]["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(store.approve(&req, &id3, &code3).is_ok());
         assert!(store.approve(&req, &id3, &code3).is_err());
         // Cancel from the app.
@@ -2174,7 +2212,10 @@ mod tests {
         });
         std::fs::write(dir.path().join("oauth.json"), legacy.to_string()).unwrap();
         let store = OAuthStore::load(dir.path());
-        assert_eq!(store.validate_access(access, "host.example.com"), Ok("ah-client-legacy".to_string()));
+        assert_eq!(
+            store.validate_access(access, "host.example.com"),
+            Ok("ah-client-legacy".to_string())
+        );
         let persisted = std::fs::read_to_string(dir.path().join("oauth.json")).unwrap();
         assert!(!persisted.contains("owner_hash"), "{persisted}");
         assert!(!persisted.contains("owner_salt"), "{persisted}");

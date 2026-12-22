@@ -37,6 +37,30 @@ impl PermissionMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum SandboxMode {
+    Managed,
+    External,
+    Disabled,
+}
+
+impl Default for SandboxMode {
+    fn default() -> Self {
+        SandboxMode::Managed
+    }
+}
+
+impl SandboxMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SandboxMode::Managed => "managed",
+            SandboxMode::External => "external",
+            SandboxMode::Disabled => "disabled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum TunnelMode {
     /// This machine runs cloudflared with the tunnel token.
     Gateway,
@@ -115,10 +139,12 @@ pub struct Project {
     pub added_at: String,
     #[serde(default)]
     pub last_opened_at: Option<String>,
-    /// Optional project-specific ceiling. None inherits the global mode.
-    /// The effective mode is always capped by Config::permission_mode.
+    /// Optional project-specific permission override. None inherits the global mode.
     #[serde(default)]
     pub permission_override: Option<PermissionMode>,
+    /// Optional project-specific sandbox override. None inherits the global mode.
+    #[serde(default)]
+    pub sandbox_override: Option<SandboxMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +175,8 @@ pub struct Config {
     pub bind_address: String,
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub sandbox_mode: SandboxMode,
     #[serde(default = "default_roots")]
     pub allowed_roots: Vec<String>,
     /// Owner-approved OAuth redirect origins, beyond the built-in
@@ -208,6 +236,12 @@ pub fn agents_home_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".agents"))
 }
 
+/// OS temporary directory is a safe built-in workspace for generated files,
+/// build artifacts and short-lived command output.
+pub fn agent_temp_dir() -> PathBuf {
+    std::env::temp_dir()
+}
+
 /// Compare roots the way the filesystem does: Windows paths are
 /// case-insensitive and may mix `/` and `\`.
 fn same_root(a: &str, b: &str) -> bool {
@@ -226,10 +260,7 @@ fn same_root(a: &str, b: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedirectOrigin {
     /// `host` or `host/path-prefix`, matched over https.
-    Https {
-        host: String,
-        path: Option<String>,
-    },
+    Https { host: String, path: Option<String> },
     /// `localhost:PORT`, `127.0.0.1:PORT` or `[::1]:PORT` (optional path),
     /// matched over http. Loopback codes cannot leave the machine.
     Loopback {
@@ -265,7 +296,9 @@ pub fn parse_redirect_origin(origin: &str) -> Result<RedirectOrigin, String> {
         .filter(|p| !p.is_empty());
     if let Some(path) = &path {
         if !path.starts_with('/') {
-            return Err(format!("Redirect origin path must start with '/': {origin}"));
+            return Err(format!(
+                "Redirect origin path must start with '/': {origin}"
+            ));
         }
         if !path
             .chars()
@@ -277,10 +310,7 @@ pub fn parse_redirect_origin(origin: &str) -> Result<RedirectOrigin, String> {
         }
     }
     // Loopback entries must carry an explicit port.
-    if let Some(host) = LOOPBACK_HOSTS
-        .iter()
-        .find(|h| authority.starts_with(**h))
-    {
+    if let Some(host) = LOOPBACK_HOSTS.iter().find(|h| authority.starts_with(**h)) {
         let rest = &authority[host.len()..];
         let Some(port) = rest.strip_prefix(':') else {
             return Err(format!(
@@ -288,7 +318,9 @@ pub fn parse_redirect_origin(origin: &str) -> Result<RedirectOrigin, String> {
             ));
         };
         if port.parse::<u16>().is_err() {
-            return Err(format!("Loopback redirect origin port is invalid: {origin}"));
+            return Err(format!(
+                "Loopback redirect origin port is invalid: {origin}"
+            ));
         }
         return Ok(RedirectOrigin::Loopback {
             authority: authority.to_ascii_lowercase(),
@@ -324,6 +356,10 @@ fn default_roots() -> Vec<String> {
     if let Some(dir) = agents_home_dir() {
         roots.push(dir.to_string_lossy().into_owned());
     }
+    let temp = agent_temp_dir();
+    if !roots.iter().any(|r| same_root(r, &temp.to_string_lossy())) {
+        roots.push(temp.to_string_lossy().into_owned());
+    }
     roots
 }
 
@@ -338,6 +374,7 @@ impl Default for Config {
             tunnel_protocol: TunnelProtocol::Http2,
             bind_address: default_bind(),
             permission_mode: PermissionMode::Normal,
+            sandbox_mode: SandboxMode::Managed,
             allowed_roots: default_roots(),
             oauth_extra_redirect_origins: Vec::new(),
             approval_timeout_secs: default_approval_timeout(),
@@ -348,18 +385,23 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Ensure `~/.agents` is in `allowed_roots`. Applied on every load so
-    /// existing installations pick it up without touching their other
-    /// roots, and after any write that replaces the list.
-    pub fn ensure_agents_root(&mut self) {
-        let Some(dir) = agents_home_dir() else {
-            return;
-        };
-        let display = dir.to_string_lossy().into_owned();
-        if self.allowed_roots.iter().any(|r| same_root(r, &display)) {
-            return;
+    /// Ensure built-in agent roots are present on every load/write:
+    /// `~/.agents` and the OS temp directory.
+    pub fn ensure_builtin_roots(&mut self) {
+        for dir in [agents_home_dir(), Some(agent_temp_dir())]
+            .into_iter()
+            .flatten()
+        {
+            let display = dir.to_string_lossy().into_owned();
+            if !self.allowed_roots.iter().any(|r| same_root(r, &display)) {
+                self.allowed_roots.push(display);
+            }
         }
-        self.allowed_roots.push(display);
+    }
+
+    /// Backwards-compatible name used by older call sites.
+    pub fn ensure_agents_root(&mut self) {
+        self.ensure_builtin_roots();
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -624,13 +666,15 @@ mod tests {
             return;
         };
         let agents_str = agents.to_string_lossy().into_owned();
+        let temp_str = agent_temp_dir().to_string_lossy().into_owned();
 
-        // Fresh configs include it next to the workspace.
+        // Fresh configs include both built-in roots next to the workspace.
         let fresh = Config::default();
         assert!(fresh
             .allowed_roots
             .iter()
             .any(|r| same_root(r, &agents_str)));
+        assert!(fresh.allowed_roots.iter().any(|r| same_root(r, &temp_str)));
 
         // A config saved before this change gains it on load, keeping the
         // owner's roots in their original order.

@@ -494,6 +494,19 @@ impl CloudflaredManager {
     where
         F: FnOnce(&str, &Path, &mut dyn FnMut(u64, u64)) -> Result<(), String>,
     {
+        self.install_asset_with_version_checker(asset, fetch, binary_version)
+    }
+
+    fn install_asset_with_version_checker<F, V>(
+        &self,
+        asset: &CloudflaredAsset,
+        fetch: F,
+        version_checker: V,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnOnce(&str, &Path, &mut dyn FnMut(u64, u64)) -> Result<(), String>,
+        V: Fn(&Path) -> Result<String, String>,
+    {
         std::fs::create_dir_all(&self.bin_dir)
             .map_err(|e| format!("không tạo được thư mục {}: {e}", self.bin_dir.display()))?;
         // `.part` file first: a killed/failed download never leaves
@@ -565,7 +578,7 @@ impl CloudflaredManager {
         // Prove the installed binary actually runs before declaring
         // success; a binary that cannot even print its version is
         // removed again rather than left to fail at tunnel start.
-        if let Err(e) = binary_version(&dest) {
+        if let Err(e) = version_checker(&dest) {
             let _ = std::fs::remove_file(&dest);
             return Err(format!(
                 "cloudflared tải về kiểm tra SHA-256 đạt nhưng không chạy được ({e}) — đã xóa bản vừa tải"
@@ -721,12 +734,16 @@ mod tests {
         let asset = fake_asset(&bytes);
         let mut progress_calls = Vec::new();
         let dest = manager
-            .install_asset(&asset, |_url, part, progress| {
-                std::fs::write(part, &bytes).unwrap();
-                progress(bytes.len() as u64, bytes.len() as u64);
-                progress_calls.push(bytes.len() as u64);
-                Ok(())
-            })
+            .install_asset_with_version_checker(
+                &asset,
+                |_url, part, progress| {
+                    std::fs::write(part, &bytes).unwrap();
+                    progress(bytes.len() as u64, bytes.len() as u64);
+                    progress_calls.push(bytes.len() as u64);
+                    Ok(())
+                },
+                |_path| Ok("cloudflared version 9999.0.0 (fake test binary)".into()),
+            )
             .unwrap();
         assert_eq!(dest, manager.installed_path());
         assert!(dest.is_file());

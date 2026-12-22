@@ -1,7 +1,9 @@
 // Prevents additional console window on Windows in release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use agent_hands_core::{server, DeviceAgent, PermissionMode, TunnelMode, TunnelProtocol};
+use agent_hands_core::{
+    server, DeviceAgent, PermissionMode, SandboxMode, TunnelMode, TunnelProtocol,
+};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -132,6 +134,17 @@ fn save_approval_timeout(state: State<AppState>, timeout_secs: u64) -> Result<()
     state.device.set_approval_timeout(timeout_secs)
 }
 
+#[tauri::command]
+fn set_sandbox_mode(state: State<AppState>, mode: String) -> Result<(), String> {
+    let mode = match mode.as_str() {
+        "managed" => SandboxMode::Managed,
+        "external" => SandboxMode::External,
+        "disabled" => SandboxMode::Disabled,
+        _ => return Err(format!("Invalid sandbox mode: {mode}")),
+    };
+    state.device.set_sandbox_mode(mode)
+}
+
 /// Open the OS folder picker (Settings → Thêm project). Returns the
 /// chosen absolute path, or None when the user cancels. Runs on a
 /// blocking thread: the native dialog waits for the user.
@@ -196,6 +209,18 @@ fn set_project_permission(state: State<AppState>, id: String, mode: String) -> R
     state
         .device
         .set_project_permission(&id, permission_override)
+}
+
+#[tauri::command]
+fn set_project_sandbox(state: State<AppState>, id: String, mode: String) -> Result<(), String> {
+    let sandbox_override = match mode.as_str() {
+        "inherit" => None,
+        "managed" => Some(SandboxMode::Managed),
+        "external" => Some(SandboxMode::External),
+        "disabled" => Some(SandboxMode::Disabled),
+        _ => return Err(format!("Invalid project sandbox mode: {mode}")),
+    };
+    state.device.set_project_sandbox(&id, sandbox_override)
 }
 
 #[tauri::command]
@@ -304,6 +329,56 @@ fn history_detail(state: State<AppState>, id: String) -> Option<serde_json::Valu
         .map(|e| serde_json::to_value(e).unwrap_or_default())
 }
 
+/// UI-only destructive cleanup. This is deliberately a Tauri command rather
+/// than an MCP tool, so it never appears in tools/list or becomes remotely callable.
+#[tauri::command]
+fn cleanup_history(state: State<AppState>, scope: String) -> Result<serde_json::Value, String> {
+    let scope = scope.trim().to_ascii_lowercase();
+    let tool_history = if matches!(scope.as_str(), "tool" | "all") {
+        Some(state.device.history.clear_history()?)
+    } else {
+        None
+    };
+    let task_history = if matches!(scope.as_str(), "task" | "all") {
+        Some(state.device.jobs.clear_history()?)
+    } else {
+        None
+    };
+
+    if tool_history.is_none() && task_history.is_none() {
+        return Err(format!("Unknown cleanup scope: {scope}"));
+    }
+
+    let tool_deleted = tool_history
+        .as_ref()
+        .and_then(|value| value.get("deleted"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let task_deleted = task_history
+        .as_ref()
+        .and_then(|value| value.get("deleted"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let tool_bytes = tool_history
+        .as_ref()
+        .and_then(|value| value.get("bytes_freed"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let task_bytes = task_history
+        .as_ref()
+        .and_then(|value| value.get("bytes_freed"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+
+    Ok(serde_json::json!({
+        "scope": scope,
+        "tool_history": tool_history,
+        "task_history": task_history,
+        "deleted": tool_deleted + task_deleted,
+        "bytes_freed": tool_bytes + task_bytes,
+    }))
+}
+
 #[tauri::command]
 fn dashboard_analytics(state: State<AppState>, days: usize) -> serde_json::Value {
     state.device.dashboard_analytics(days)
@@ -363,6 +438,7 @@ fn main() {
             test_connection,
             save_permissions,
             save_approval_timeout,
+            set_sandbox_mode,
             dashboard_analytics,
             probe_mcp_diagnostics,
             pick_folder,
@@ -370,6 +446,7 @@ fn main() {
             remove_project,
             set_project_trust,
             set_project_permission,
+            set_project_sandbox,
             set_default_project,
             cancel_pairing,
             revoke_oauth_client,
@@ -383,6 +460,7 @@ fn main() {
             history_page,
             jobs_page,
             history_detail,
+            cleanup_history,
             get_autostart,
             set_autostart
         ])

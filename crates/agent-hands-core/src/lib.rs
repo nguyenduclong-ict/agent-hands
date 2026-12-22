@@ -13,7 +13,9 @@ pub mod jobs;
 pub mod mcp_client;
 pub mod oauth;
 pub mod outline;
+pub mod platform;
 pub mod projects;
+pub mod sandbox;
 pub mod secrets;
 pub mod server;
 pub mod session;
@@ -22,7 +24,7 @@ pub mod tunnel;
 pub mod uploads;
 pub mod util;
 
-pub use config::{Config, PermissionMode, Project, TunnelMode, TunnelProtocol};
+pub use config::{Config, PermissionMode, Project, SandboxMode, TunnelMode, TunnelProtocol};
 pub use device::{DeviceAgent, VERSION};
 /// Pre-rename name, kept as a compatibility alias.
 pub type Agent = DeviceAgent;

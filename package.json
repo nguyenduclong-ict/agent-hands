@@ -6,6 +6,7 @@
     "check-app": "cargo check -p agent-hands",
     "check-core": "cargo check -p agent-hands-core",
     "test-core": "cargo test -p agent-hands-core",
+    "pre-handoff": "node scripts/pre-handoff.mjs",
     "tauri": "tauri",
     "dev:app": "tauri dev",
     "build:app": "tauri build",
@@ -13,7 +14,7 @@
     "build:ui": "tsc -p ui/tsconfig.json && vite build --config ui/vite.config.mts",
     "preview:ui": "vite preview --config ui/vite.config.mts"
   },
-  "version": "0.6.10",
+  "version": "0.6.11",
   "devDependencies": {
     "@tauri-apps/cli": "^2",
     "@types/react": "^19.3.4",

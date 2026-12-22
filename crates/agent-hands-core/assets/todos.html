@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Todos</title>
+<style>
+:root{color-scheme:light dark;--text:#1f1f1f;--muted:#777;--border:#ddd;--done:#198754}
+@media(prefers-color-scheme:dark){:root{--text:#eee;--muted:#aaa;--border:#3b3b3b;--done:#63d297}}
+*{box-sizing:border-box}
+body{margin:0;padding:10px 12px;font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--text)}
+#root{display:flex;flex-direction:column;gap:2px}
+.todo{display:flex;gap:9px;align-items:flex-start;padding:7px 2px}
+.icon{width:18px;flex:0 0 18px;text-align:center;font-size:14px;line-height:20px}
+.done .icon{color:var(--done)}
+.value{min-width:0;overflow-wrap:anywhere}
+.done .value{text-decoration:line-through;opacity:.62}
+.empty{color:var(--muted);padding:8px 2px}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+function esc(value){
+  return String(value ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+}
+function render(data){
+  const root=document.getElementById("root");
+  const todos=Array.isArray(data?.todos)?data.todos:[];
+  if(!todos.length){root.innerHTML='<div class="empty">No todos</div>';return;}
+  root.innerHTML=todos.map(todo=>{
+    const done=todo && todo.done===true;
+    return '<div class="todo '+(done?'done':'')+'">'+
+      '<div class="icon" aria-hidden="true">'+(done?'✓':'○')+'</div>'+
+      '<div class="value">'+esc(todo?.value)+'</div>'+
+      '</div>';
+  }).join("");
+}
+const api=window.openai;
+if(api?.toolOutput) render(api.toolOutput);
+window.addEventListener("message",event=>{
+  const msg=event.data;
+  if(!msg || msg.jsonrpc!=="2.0") return;
+  if(msg.method==="ui/notifications/tool-result"){
+    render(msg.params?.structuredContent || msg.params || {});
+  }
+});
+</script>
+</body>
+</html>

@@ -50,6 +50,7 @@ import type {
   PermissionMode,
   ProjectRecord,
   RejectedRedirect,
+  SandboxMode,
   StateSnapshot,
 } from "./types";
 import {
@@ -63,6 +64,7 @@ import {
   getDashboardAnalytics,
   getHistory,
   getHistoryDetail,
+  cleanupHistory,
   getJobOutput,
   getJobs,
   getState,
@@ -73,10 +75,12 @@ import {
   resolveApproval,
   saveApprovalTimeout,
   savePermissions,
+  setSandboxMode,
   setAutostart,
   setDefaultProject,
   setPaused,
   setProjectPermission,
+  setProjectSandbox,
   setProjectTrust,
   setTunnelToken,
   type ProjectPermissionOverride,
@@ -152,11 +156,43 @@ function normalizePermission(value: unknown): PermissionMode {
   return "normal";
 }
 
+function normalizeSandbox(value: unknown): SandboxMode {
+  const normalized = String(value ?? "").toLowerCase().replaceAll("_", "-");
+  if (normalized === "disabled" || normalized === "off") return "disabled";
+  return "managed";
+}
+
+function normalizeSandboxOverride(value: unknown): "inherit" | "managed" | "disabled" {
+  const normalized = String(value ?? "").toLowerCase().replaceAll("_", "-");
+  if (normalized === "disabled" || normalized === "off") return "disabled";
+  if (normalized === "inherit" || normalized === "") return "inherit";
+  return "managed";
+}
+
+function sandboxLabel(mode: SandboxMode): string {
+  return mode === "disabled" ? "OFF" : "ON";
+}
+
 function formatDuration(value: unknown): string {
   const ms = asNumber(value);
   if (ms === undefined) return "—";
   if (ms < 1000) return `${Math.round(ms)} ms`;
   return `${(ms / 1000).toFixed(2)} s`;
+}
+
+function formatBytes(value: unknown): string {
+  const bytes = asNumber(value);
+  if (bytes === undefined || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let size = bytes;
+  let unit = -1;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  const rendered = size >= 100 ? size.toFixed(0) : size >= 10 ? size.toFixed(1) : size.toFixed(2);
+  return `${rendered} ${units[unit]}`;
 }
 
 /**
@@ -1010,12 +1046,13 @@ function ConnectionsPage({ snapshot, onTunnel, onTest, busy, onRefresh, onError 
   );
 }
 
-function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, onRemove, onError, busy }: {
+function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, onSandbox, onRemove, onError, busy }: {
   snapshot: StateSnapshot | null;
   onRefresh: () => Promise<void>;
   onTrust: (project: ProjectRecord, trusted: boolean) => void;
   onDefault: (project: ProjectRecord) => void;
   onPermission: (project: ProjectRecord, mode: ProjectPermissionOverride) => void;
+  onSandbox: (project: ProjectRecord, mode: "inherit" | SandboxMode) => void;
   onRemove: (project: ProjectRecord) => void;
   onError: (message: string) => void;
   busy: string | null;
@@ -1085,9 +1122,11 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
   const active = projects.find((project) => project.id === selected) ?? projects[0];
   const globalMode = normalizePermission(snapshot?.permission_mode);
   const effectiveMode = normalizePermission(active?.effective_permission_mode ?? globalMode);
+  const globalSandbox = normalizeSandbox(snapshot?.sandbox_mode);
+  const effectiveSandbox = normalizeSandbox(active?.effective_sandbox_mode ?? globalSandbox);
   return (
     <div className="page-stack">
-      <PageHeading title="Projects" description="Register workspaces, manage trust and set project permission ceilings.">
+      <PageHeading title="Projects" description="Register workspaces, manage trust and set project permission and sandbox overrides.">
         <button className="button primary" onClick={() => void registerProject()} disabled={!!busy || adding}>{adding ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />} Register project</button>
       </PageHeading>
       <div className="split-view">
@@ -1146,18 +1185,37 @@ function ProjectsPage({ snapshot, onRefresh, onTrust, onDefault, onPermission, o
                 >
                   <option value="inherit">Inherit global</option>
                   <option value="read-only">Read-only</option>
-                  <option value="normal" disabled={globalMode === "read-only" && active.permission_override !== "normal"}>Normal</option>
-                  <option value="full" disabled={globalMode !== "full" && active.permission_override !== "full"}>Full</option>
+                  <option value="normal">Normal</option>
+                  <option value="full">Full</option>
                 </select>
                 <div className="permission-summary">
                   <span>Effective permission</span>
                   <strong>{permissionLabel(effectiveMode)}</strong>
-                  <small>Global ceiling: {permissionLabel(globalMode)}. Project overrides can only reduce permissions.</small>
+                  <small>Global default: {permissionLabel(globalMode)}. A project setting overrides it.</small>
                 </div>
-                {active.permission_override !== "inherit" && active.permission_override && normalizePermission(active.permission_override) !== effectiveMode ? (
+              </div>
+              <div className="project-permission">
+                <label className="field-label" htmlFor="project-sandbox">Project sandbox override</label>
+                <select
+                  id="project-sandbox"
+                  className="field-select full-width"
+                  value={normalizeSandboxOverride(active.sandbox_override)}
+                  onChange={(event) => onSandbox(active, event.target.value as "inherit" | SandboxMode)}
+                  disabled={!!busy}
+                >
+                  <option value="inherit">Inherit global</option>
+                  <option value="managed">ON</option>
+                  <option value="disabled">OFF ⚠</option>
+                </select>
+                <div className="permission-summary">
+                  <span>Effective sandbox</span>
+                  <strong>{sandboxLabel(effectiveSandbox)}</strong>
+                  <small>Global default: {sandboxLabel(globalSandbox)}. A project setting overrides it.</small>
+                </div>
+                {effectiveSandbox === "disabled" ? (
                   <div className="policy-note">
-                    <LockKeyhole size={16} />
-                    <div><strong>Global ceiling applied</strong><span>The saved project preference is capped by the global permission mode. It cannot grant permissions above the global ceiling.</span></div>
+                    <TriangleAlert size={16} />
+                    <div><strong>Sandbox disabled</strong><span>Spawned commands run without the agent-hands OS sandbox. Use only for trusted projects.</span></div>
                   </div>
                 ) : null}
               </div>
@@ -1437,21 +1495,25 @@ function SettingsPage({ snapshot, desktop, onSnapshot, onError, initialTab }: {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   useEffect(() => setTab(initialTab), [initialTab]);
   const [mode, setMode] = useState<PermissionMode>(normalizePermission(snapshot?.permission_mode));
+  const [sandboxMode, setSandboxModeValue] = useState<SandboxMode>(normalizeSandbox(snapshot?.sandbox_mode));
   const [roots, setRoots] = useState<string[]>(asArray<string>(snapshot?.allowed_roots));
   const [approvalTimeout, setApprovalTimeout] = useState<number>(snapshot?.approval_timeout_secs ?? 120);
   const [autostart, setAutostartValue] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingSandbox, setSavingSandbox] = useState(false);
   const [savingTimeout, setSavingTimeout] = useState(false);
   const [revealedFileKey, setRevealedFileKey] = useState("");
   const [fileKeyBusy, setFileKeyBusy] = useState(false);
   const [mcpProbe, setMcpProbe] = useState<McpProbeResult | null>(null);
   const [probingMcp, setProbingMcp] = useState(false);
+  const [cleanupBusy, setCleanupBusy] = useState<string | null>(null);
 
   useEffect(() => {
     setMode(normalizePermission(snapshot?.permission_mode));
+    setSandboxModeValue(normalizeSandbox(snapshot?.sandbox_mode));
     setRoots(asArray<string>(snapshot?.allowed_roots));
     setApprovalTimeout(snapshot?.approval_timeout_secs ?? 120);
-  }, [snapshot?.permission_mode, snapshot?.allowed_roots, snapshot?.approval_timeout_secs]);
+  }, [snapshot?.permission_mode, snapshot?.sandbox_mode, snapshot?.allowed_roots, snapshot?.approval_timeout_secs]);
 
   useEffect(() => {
     if (!desktop) return;
@@ -1469,6 +1531,29 @@ function SettingsPage({ snapshot, desktop, onSnapshot, onError, initialTab }: {
       onError(String(error));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const saveSandbox = async () => {
+    if (sandboxMode === "disabled") {
+      const ok = await confirmAction({
+        title: "Disable sandbox?",
+        message: "Commands executed by the agent will no longer be restricted by the agent-hands OS sandbox. The agent may access files and run processes outside the sandbox boundary.",
+        confirmLabel: "Disable Sandbox",
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
+    setSavingSandbox(true);
+    try {
+      await setSandboxMode(sandboxMode);
+      const next = await getState();
+      onSnapshot(next);
+      onError(sandboxMode === "disabled" ? "Sandbox disabled. Commands now run without the OS sandbox." : "Global sandbox policy saved.");
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setSavingSandbox(false);
     }
   };
 
@@ -1527,6 +1612,37 @@ function SettingsPage({ snapshot, desktop, onSnapshot, onError, initialTab }: {
     }
   };
 
+  const runCleanup = async (scope: "tool" | "task" | "all", title: string) => {
+    const ok = await confirmAction({
+      title,
+      message: scope === "all"
+        ? "This permanently deletes Tool History and terminal Task History. Currently running tasks are preserved."
+        : scope === "tool"
+          ? "This permanently deletes all Tool History records."
+          : "This permanently deletes terminal Task History and captured logs. Currently running tasks are preserved.",
+      confirmLabel: "Clear history",
+      tone: "danger",
+    });
+    if (!ok) return;
+
+    setCleanupBusy(scope);
+    try {
+      const result = await cleanupHistory(scope);
+      const deleted = Number(result.deleted ?? 0);
+      const runningPreserved = asRecord(result.task_history).running_preserved;
+      const runningText = runningPreserved !== undefined
+        ? ` ${String(runningPreserved)} running task(s) preserved.`
+        : "";
+      const next = await getState();
+      onSnapshot(next);
+      onError(`History cleanup completed: ${deleted.toLocaleString()} item(s) removed, ${formatBytes(result.bytes_freed)} freed.${runningText}`);
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setCleanupBusy(null);
+    }
+  };
+
   const runMcpProbe = async () => {
     setProbingMcp(true);
     try {
@@ -1570,13 +1686,14 @@ function SettingsPage({ snapshot, desktop, onSnapshot, onError, initialTab }: {
       <div className="tab-bar">
         {(["general", "permissions", "diagnostics"] as SettingsTab[]).map((item) => (
           <button key={item} className={tab === item ? "active" : ""} onClick={() => setTab(item)}>
-            {item === "general" ? "General" : item === "permissions" ? "Global Permissions" : "Diagnostics"}
+            {item === "general" ? "General" : item === "permissions" ? "Global Policy" : "Diagnostics"}
           </button>
         ))}
       </div>
 
       {tab === "general" ? (
-        <div className="two-column-grid">
+        <div className="page-stack">
+          <div className="two-column-grid">
           <section className="panel">
             <div className="panel-heading"><div><h2>Appearance</h2><p>Choose the dashboard theme</p></div></div>
             <p className="muted-note">The dashboard supports both dark and light themes. Use the theme control in the top bar to switch appearance.</p>
@@ -1587,13 +1704,38 @@ function SettingsPage({ snapshot, desktop, onSnapshot, onError, initialTab }: {
             <div className="setting-row"><div><strong>Close to tray</strong><span>Closing the window hides the app. Use Quit from the tray menu to exit.</span></div><span className="status-pill success">Enabled</span></div>
           </section>
         </div>
+
+        <section className="panel">
+          <div className="panel-heading">
+            <div><h2>System cleanup</h2><p>Remove durable local history and reclaim disk space.</p></div>
+            <Trash2 size={17} />
+          </div>
+          <div className="key-value-list">
+            <div><span>Tool History</span><strong>{snapshot?.history_total?.toLocaleString() ?? "—"} records</strong></div>
+            <div><span>Task History</span><strong>{snapshot?.jobs_total?.toLocaleString() ?? "—"} tasks</strong></div>
+            <div><span>Running tasks</span><strong>{snapshot?.running_jobs?.toLocaleString() ?? "0"} preserved</strong></div>
+          </div>
+          <div className="panel-actions">
+            <button className="button danger-button" onClick={() => void runCleanup("tool", "Clear Tool History?")} disabled={!desktop || cleanupBusy !== null}>
+              {cleanupBusy === "tool" ? <LoaderCircle size={14} className="spin" /> : <Trash2 size={14} />} Clear Tool History
+            </button>
+            <button className="button danger-button" onClick={() => void runCleanup("task", "Clear Task History?")} disabled={!desktop || cleanupBusy !== null}>
+              {cleanupBusy === "task" ? <LoaderCircle size={14} className="spin" /> : <ListTodo size={14} />} Clear Task History
+            </button>
+            <button className="button danger-button" onClick={() => void runCleanup("all", "Clear All History?")} disabled={!desktop || cleanupBusy !== null}>
+              {cleanupBusy === "all" ? <LoaderCircle size={14} className="spin" /> : <ShieldAlert size={14} />} Clear All History
+            </button>
+          </div>
+          <p className="muted-note">Tool History is fully deleted. Task cleanup removes terminal tasks and their log files; currently running tasks and their logs are kept.</p>
+        </section>
+      </div>
       ) : null}
 
       {tab === "permissions" ? (
         <div className="page-stack">
           <div className="two-column-grid">
             <section className="panel">
-              <div className="panel-heading"><div><h2>Global permission ceiling</h2><p>Sets the maximum capability available to all projects.</p></div><LockKeyhole size={17} /></div>
+              <div className="panel-heading"><div><h2>Global permission policy</h2><p>Default capability for projects unless a project override is set.</p></div><LockKeyhole size={17} /></div>
               <label className="field-label" htmlFor="global-mode">Global permission mode</label>
               <select id="global-mode" className="field-select full-width" value={mode} onChange={(event) => setMode(event.target.value as PermissionMode)} disabled={!desktop}>
                 <option value="read-only">Read-only</option>
@@ -1607,6 +1749,35 @@ function SettingsPage({ snapshot, desktop, onSnapshot, onError, initialTab }: {
               <div className="field-label">Allowed roots</div>
               <div className="root-list">{roots.length ? roots.map((root) => <code key={root}>{root}</code>) : <span className="muted-note">No explicit roots reported.</span>}</div>
               <div className="panel-actions"><button className="button primary" onClick={() => void save()} disabled={!desktop || saving}>{saving ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />} Save global policy</button></div>
+              <div className="project-permission">
+                <label className="field-label" htmlFor="global-sandbox">Sandbox</label>
+                <select
+                  id="global-sandbox"
+                  className="field-select full-width"
+                  value={sandboxMode}
+                  onChange={(event) => setSandboxModeValue(event.target.value as SandboxMode)}
+                  disabled={!desktop || savingSandbox}
+                >
+                  <option value="managed">ON</option>
+                  <option value="disabled">OFF ⚠</option>
+                </select>
+                <div className="permission-summary">
+                  <span>Sandbox</span>
+                  <strong>{sandboxLabel(sandboxMode)}</strong>
+                  <small>{sandboxMode === "disabled" ? "Commands run without the agent-hands OS sandbox." : "agent-hands applies an OS sandbox using the configured allowed roots."}</small>
+                </div>
+                {sandboxMode === "disabled" ? (
+                  <div className="policy-note">
+                    <TriangleAlert size={16} />
+                    <div><strong>Danger: sandbox disabled</strong><span>Only use this for trusted workloads. Disabling sandbox does not disable the separate permission/approval policy for agent-hands file APIs.</span></div>
+                  </div>
+                ) : null}
+                <div className="panel-actions">
+                  <button className="button primary" onClick={() => void saveSandbox()} disabled={!desktop || savingSandbox || sandboxMode === normalizeSandbox(snapshot?.sandbox_mode)}>
+                    {savingSandbox ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />} Save sandbox policy
+                  </button>
+                </div>
+              </div>
               <div className="file-key-control">
                 <div className="panel-heading"><div><h3>File-link key</h3><p>Shared credential used to authorize generated file links.</p></div><LockKeyhole size={16} /></div>
                 <div className="key-value-list"><div><span>Stored key</span><strong>{asText(snapshot?.file_key_masked, "Not configured")}</strong></div></div>
@@ -1881,7 +2052,7 @@ export default function App() {
   };
 
   const handleError = useCallback((message: string) => {
-    if (/saved|granted|denied|enabled|disabled|requested|registered|removed|revoked|cancelled|canceled|copied|created|regenerated|completed|resumed|paused|trusted/i.test(message)) notify(message);
+    if (/saved|granted|denied|enabled|disabled|requested|registered|removed|revoked|cancelled|canceled|copied|created|regenerated|completed|resumed|paused|trusted|cleanup|cleared/i.test(message)) notify(message);
     else setError(message);
   }, [notify]);
 
@@ -1936,7 +2107,18 @@ export default function App() {
           {loading && desktop ? <div className="loading-state"><LoaderCircle size={20} className="spin" /> Loading local agent state…</div> : null}
           {page === "dashboard" ? <Dashboard snapshot={snapshot} desktop={desktop} busy={busy} onPause={() => void togglePause()} onTunnel={() => void toggleTunnel()} onTest={() => void runTest()} onNavigate={navigate} lastUpdated={lastUpdated} /> : null}
           {page === "connections" ? <ConnectionsPage snapshot={snapshot} onTunnel={() => void toggleTunnel()} onTest={() => void runTest()} onRefresh={() => void refresh()} onError={handleError} busy={busy} /> : null}
-          {page === "projects" ? <ProjectsPage snapshot={snapshot} onRefresh={refresh} onTrust={(project, trusted) => void runAction("project-trust", () => setProjectTrust(project.id, trusted), trusted ? "Project MCP configuration trusted." : "Project trust revoked.")} onDefault={(project) => void runAction("default", () => setDefaultProject(project.id), "Default project updated.")} onPermission={(project, mode) => void runAction("project-permission", () => setProjectPermission(project.id, mode), "Project permission saved.")} onRemove={(project) => void runAction("remove-project", () => removeProject(project.id), "Project removed from agent-hands.")} onError={handleError} busy={busy} /> : null}
+          {page === "projects" ? <ProjectsPage snapshot={snapshot} onRefresh={refresh} onTrust={(project, trusted) => void runAction("project-trust", () => setProjectTrust(project.id, trusted), trusted ? "Project MCP configuration trusted." : "Project trust revoked.")} onDefault={(project) => void runAction("default", () => setDefaultProject(project.id), "Default project updated.")} onPermission={(project, mode) => void runAction("project-permission", () => setProjectPermission(project.id, mode), "Project permission saved.")} onSandbox={async (project, mode) => {
+            if (mode === "disabled") {
+              const ok = await confirmAction({
+                title: "Disable sandbox for this project?",
+                message: "Commands executed by the agent will no longer be restricted by the agent-hands OS sandbox. This can allow access outside the configured sandbox boundary.",
+                confirmLabel: "Disable Sandbox",
+                tone: "danger",
+              });
+              if (!ok) return;
+            }
+            await runAction("project-sandbox", () => setProjectSandbox(project.id, mode), "Project sandbox saved.");
+          }} onRemove={(project) => void runAction("remove-project", () => removeProject(project.id), "Project removed from agent-hands.")} onError={handleError} busy={busy} /> : null}
           {page === "tasks" ? <TasksPage desktop={desktop} onError={handleError} /> : null}
           {page === "history" ? <HistoryPage desktop={desktop} onError={handleError} /> : null}
           {page === "settings" ? <SettingsPage snapshot={snapshot} desktop={desktop} onSnapshot={setSnapshot} onError={handleError} initialTab={settingsTab} /> : null}

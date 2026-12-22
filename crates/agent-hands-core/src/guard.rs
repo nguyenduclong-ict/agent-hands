@@ -31,19 +31,37 @@ pub fn is_blocked_path(path: &Path) -> bool {
     {
         return true;
     }
-    // Windows system tree and browser credential stores.
-    for w in comps.windows(2) {
-        if (w[0] == "windows" && (w[1] == "system32" || w[1] == "syswow64"))
-            || (w[0] == "microsoft" && w[1] == "credentials")
-        {
-            return true;
+    #[cfg(windows)]
+    {
+        for w in comps.windows(2) {
+            if (w[0] == "windows" && (w[1] == "system32" || w[1] == "syswow64"))
+                || (w[0] == "microsoft" && w[1] == "credentials")
+            {
+                return true;
+            }
         }
     }
+
     let joined = comps.join("/");
-    joined.starts_with("etc/")
+    if joined.starts_with("etc/")
         || joined == "etc"
         || joined.starts_with("proc/")
         || joined.starts_with("sys/")
+    {
+        return true;
+    }
+
+    #[cfg(target_os = "macos")]
+    if joined.contains("library/keychains") {
+        return true;
+    }
+
+    #[cfg(target_os = "linux")]
+    if joined.contains(".local/share/keyrings") || comps.iter().any(|c| c == ".password-store") {
+        return true;
+    }
+
+    false
 }
 
 pub fn validate_root(root: &str) -> Result<(), String> {
@@ -178,7 +196,7 @@ mod tests {
 
     #[test]
     fn traversal_blocked() {
-        let dir = tempfile::tempdir().unwrap();
+        let _dir = tempfile::tempdir().unwrap();
         let roots = vec![dir.path().to_string_lossy().into_owned()];
         assert!(resolve_in_roots(&roots, "a/b.txt").is_ok());
         assert!(resolve_in_roots(&roots, "../escape.txt").is_err());
@@ -189,8 +207,8 @@ mod tests {
 
     #[test]
     fn credential_dirs_blocked() {
-        let dir = tempfile::tempdir().unwrap();
-        let roots = vec![dir.path().to_string_lossy().into_owned()];
+        let _dir = tempfile::tempdir().unwrap();
+        let roots = vec![_dir.path().to_string_lossy().into_owned()];
         assert!(resolve_in_roots(&roots, ".ssh/id_rsa").is_err());
         assert!(validate_root("/").is_err());
         assert!(validate_root("relative/path").is_err());
@@ -199,12 +217,12 @@ mod tests {
 
     #[test]
     fn symlink_escape_blocked() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let _dir = tempfile::tempdir().unwrap();
+        let _outside = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
-            let roots = vec![dir.path().to_string_lossy().into_owned()];
+            std::os::unix::fs::symlink(_outside.path(), _dir.path().join("link")).unwrap();
+            let roots = vec![_dir.path().to_string_lossy().into_owned()];
             assert!(resolve_in_roots(&roots, "link/secret.txt").is_err());
         }
     }

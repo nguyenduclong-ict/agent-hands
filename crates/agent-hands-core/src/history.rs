@@ -93,6 +93,7 @@ pub struct History {
     file: PathBuf,
     entries: Mutex<Vec<HistoryEntry>>,
     total_count: AtomicUsize,
+    persist_lock: Mutex<()>,
 }
 
 impl History {
@@ -115,10 +116,12 @@ impl History {
             file,
             entries: Mutex::new(entries.into_iter().collect()),
             total_count: AtomicUsize::new(total_count),
+            persist_lock: Mutex::new(()),
         }
     }
 
     pub fn record(&self, mut entry: HistoryEntry) {
+        let _persist_guard = self.persist_lock.lock().unwrap();
         entry.args = crate::util::redact_value(&entry.args);
         entry.detail = crate::util::redact_string(&entry.detail);
         entry.output = crate::util::truncate_head_tail(
@@ -378,6 +381,35 @@ impl History {
         })
     }
 
+    /// Destructively remove all durable tool history and reset the in-memory cache.
+    /// Running tasks are unrelated to tool history and are not touched here.
+    pub fn clear_history(&self) -> Result<serde_json::Value, String> {
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        let bytes_before = std::fs::metadata(&self.file)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let deleted = self.total_count.load(Ordering::Relaxed);
+
+        if let Some(parent) = self.file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Create history directory failed: {e}"))?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.file)
+            .map_err(|e| format!("Clear tool history failed: {e}"))?;
+
+        self.entries.lock().unwrap().clear();
+        self.total_count.store(0, Ordering::Relaxed);
+
+        Ok(serde_json::json!({
+            "deleted": deleted,
+            "bytes_freed": bytes_before,
+        }))
+    }
+
     pub fn last_call_time(&self) -> Option<String> {
         self.entries.lock().unwrap().last().map(|e| e.time.clone())
     }
@@ -470,6 +502,42 @@ mod tests {
         // Lazy detail by id carries the output.
         assert_eq!(h.get("id-42").unwrap().output, "output-42");
         assert!(h.get("missing").is_none());
+    }
+
+    #[test]
+    fn clear_history_resets_memory_and_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::load(dir.path());
+        for i in 0..3 {
+            history.record(HistoryEntry {
+                id: format!("cleanup-{i}"),
+                ts: i,
+                time: format!("t{i}"),
+                tool: "read_file".into(),
+                args: serde_json::json!({"path": format!("file-{i}")}),
+                duration_ms: 1,
+                status: "ok".into(),
+                detail: String::new(),
+                output: format!("output-{i}"),
+                principal: "api-key".into(),
+            });
+        }
+
+        let before = std::fs::metadata(dir.path().join("history.jsonl"))
+            .unwrap()
+            .len();
+        let result = history.clear_history().unwrap();
+        assert_eq!(result["deleted"], 3);
+        assert_eq!(result["bytes_freed"], before);
+        assert_eq!(history.total(), 0);
+        assert!(history.list(10).is_empty());
+        assert!(std::fs::read_to_string(dir.path().join("history.jsonl"))
+            .unwrap()
+            .is_empty());
+
+        let reloaded = History::load(dir.path());
+        assert_eq!(reloaded.total(), 0);
+        assert!(reloaded.list(10).is_empty());
     }
 
     #[test]

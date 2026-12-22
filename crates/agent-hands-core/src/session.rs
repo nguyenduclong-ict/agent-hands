@@ -1,25 +1,24 @@
-//! Per-principal session scratchpad (`session_memory`) and checklist
-//! (`plan`). Scope is the authenticated principal
-//! (`oauth:<client_id>` or `api-key`), not the MCP session: Gemini
-//! opens a new MCP session per tool-call batch, so per-session state
-//! would vanish between batches. In-memory only, 2 h idle TTL.
+//! Per-principal session scratchpad (`session_memory`) and explicit plan sessions.
+//! Scratchpad state is scoped to the authenticated principal
+//! (`oauth:<client_id>` or `api-key`); plan state is further keyed by an
+//! opaque `session_id` returned by `create_todos`. In-memory only, 2 h idle TTL.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
+use uuid::Uuid;
 
 pub const TTL_SECS: u64 = 2 * 3600;
 pub const MAX_KEYS: usize = 64;
 pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_PLAN_STEPS: usize = 25;
-pub const MAX_PLAN_FINDINGS: usize = 25;
+pub const MAX_TODOS: usize = 50;
 pub const MAX_ACTIVITY_EVENTS: usize = 24;
 
 #[derive(Default)]
 struct Scope {
     memory: HashMap<String, serde_json::Value>,
-    plan: Option<serde_json::Value>,
+    todos: HashMap<String, serde_json::Value>,
     activity: Option<serde_json::Value>,
     activity_events: Vec<serde_json::Value>,
     last_touch: Option<Instant>,
@@ -60,7 +59,7 @@ impl SessionStore {
             .unwrap_or(false)
         {
             scope.memory.clear();
-            scope.plan = None;
+            scope.todos.clear();
             scope.activity = None;
             scope.activity_events.clear();
         }
@@ -179,148 +178,168 @@ impl SessionStore {
         self.with_scope(principal, |scope| scope.memory.clear())
     }
 
-    /// plan {action: set|get|clear, goal?, steps?, findings?}
-    /// steps: [{title|text, status: pending|in_progress|done|skipped|failed, note?}]
-    pub fn set_plan(
-        &self,
-        principal: &str,
-        args: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        let action = args
-            .get("action")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing string argument: action")?;
-        match action {
-            "get" => {
-                Ok(self.with_scope(principal, |scope| serde_json::json!({"plan": scope.plan})))
-            }
-            "clear" => Ok(self.with_scope(principal, |scope| {
-                let had = scope.plan.take().is_some();
-                serde_json::json!({"cleared": had})
-            })),
-            "set" => {
-                let goal = args
-                    .get("goal")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .take(500)
-                    .collect::<String>();
-                let raw_steps = args
-                    .get("steps")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                if raw_steps.len() > MAX_PLAN_STEPS {
-                    return Err(format!("plan allows at most {MAX_PLAN_STEPS} steps"));
-                }
-                let mut steps = Vec::new();
-                for step in &raw_steps {
-                    // Accept "title" or "text", or a bare string.
-                    let (title, status, note) = match step {
-                        serde_json::Value::String(s) => (s.clone(), "pending", String::new()),
-                        _ => (
-                            step.get("title")
-                                .or_else(|| step.get("text"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            step.get("status")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("pending"),
-                            step.get("note")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .chars()
-                                .take(500)
-                                .collect::<String>(),
-                        ),
-                    };
-                    if !matches!(
-                        status,
-                        "pending" | "in_progress" | "done" | "skipped" | "failed"
-                    ) {
-                        return Err(format!(
-                            "Invalid plan step status: {status} (pending|in_progress|done|skipped|failed)"
-                        ));
-                    }
-                    steps.push(serde_json::json!({
-                        "title": title.chars().take(300).collect::<String>(),
-                        "status": status,
-                        "note": note,
-                    }));
-                }
-                let findings: Vec<String> = args
-                    .get("findings")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .map(|s| s.chars().take(500).collect())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if findings.len() > MAX_PLAN_FINDINGS {
-                    return Err(format!("plan allows at most {MAX_PLAN_FINDINGS} findings"));
-                }
-                let plan = serde_json::json!({
-                    "goal": goal,
-                    "steps": steps,
-                    "findings": findings,
-                    "updated_at": crate::util::fmt_ts(crate::util::now_unix()),
-                });
-                Ok(self.with_scope(principal, |scope| {
-                    scope.plan = Some(plan.clone());
-                    serde_json::json!({"plan": plan})
-                }))
-            }
-            other => Err(format!("Unknown plan action: {other} (set|get|clear)")),
-        }
-    }
+    /// Build and validate a todo list.
+    fn build_todos(args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let raw_todos = args
+            .get("todos")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
 
-    /// Create a new plan. Plan rendering is intentionally separate.
-    pub fn create_plan(
-        &self,
-        principal: &str,
-        args: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        self.set_plan(principal, &serde_json::json!({
-            "action": "set",
-            "goal": args.get("goal").cloned().unwrap_or(serde_json::Value::String(String::new())),
-            "steps": args.get("steps").cloned().unwrap_or_else(|| serde_json::json!([])),
-            "findings": args.get("findings").cloned().unwrap_or_else(|| serde_json::json!([])),
+        if raw_todos.len() > MAX_TODOS {
+            return Err(format!("todos allows at most {MAX_TODOS} items"));
+        }
+
+        let mut todos = Vec::with_capacity(raw_todos.len());
+        for todo in &raw_todos {
+            let object = todo
+                .as_object()
+                .ok_or("Each todo must be an object with {done:boolean,value:string}")?;
+            let done = object
+                .get("done")
+                .and_then(|v| v.as_bool())
+                .ok_or("Todo.done must be boolean")?;
+            let value = object
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or("Todo.value must be string")?
+                .chars()
+                .take(500)
+                .collect::<String>();
+
+            todos.push(serde_json::json!({
+                "done": done,
+                "value": value,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "todos": todos,
+            "updated_at": crate::util::fmt_ts(crate::util::now_unix()),
         }))
     }
 
-    /// Update the existing plan. The complete plan is authoritative.
-    pub fn update_plan(
+    fn todo_session_id(args: &serde_json::Value, required: bool) -> Result<Option<String>, String> {
+        match args.get("session_id").and_then(|v| v.as_str()) {
+            Some(id) => {
+                if id.is_empty() || id.len() > 128 {
+                    return Err("session_id must be 1..=128 characters".into());
+                }
+                Ok(Some(id.to_string()))
+            }
+            None if required => Err("Missing string argument: session_id".into()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn create_todos(
         &self,
         principal: &str,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let exists = self.with_scope(principal, |scope| scope.plan.is_some());
-        if !exists {
-            return Err("No active plan to update; call create_plan first".into());
-        }
-        self.set_plan(
-            principal,
-            &serde_json::json!({
-                "action": "set",
-                "goal": args.get("goal").cloned().unwrap_or(serde_json::Value::Null),
-                "steps": args.get("steps").cloned().unwrap_or_else(|| serde_json::json!([])),
-                "findings": args.get("findings").cloned().unwrap_or_else(|| serde_json::json!([])),
-            }),
-        )
-    }
+        let requested_id = Self::todo_session_id(args, false)?;
+        let todos = Self::build_todos(args)?;
+        let session_id = requested_id.unwrap_or_else(|| format!("todos_{}", Uuid::new_v4()));
 
-    pub fn get_plan(&self, principal: &str) -> serde_json::Value {
-        self.with_scope(principal, |scope| serde_json::json!({"plan": scope.plan}))
-    }
-
-    pub fn clear_plan(&self, principal: &str) -> serde_json::Value {
         self.with_scope(principal, |scope| {
-            let cleared = scope.plan.take().is_some();
-            serde_json::json!({"cleared": cleared})
+            if scope.todos.contains_key(&session_id) {
+                return Err(format!("TODO_SESSION_ALREADY_EXISTS: {session_id}"));
+            }
+            scope.todos.insert(session_id.clone(), todos.clone());
+            Ok(serde_json::json!({
+                "session_id": session_id,
+                "todos": todos["todos"]
+            }))
+        })
+    }
+
+    pub fn update_todos(
+        &self,
+        principal: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let session_id = Self::todo_session_id(args, true)?.unwrap();
+        let todos = Self::build_todos(args)?;
+
+        self.with_scope(principal, |scope| {
+            if !scope.todos.contains_key(&session_id) {
+                return Err(format!("TODO_SESSION_NOT_FOUND: {session_id}"));
+            }
+            scope.todos.insert(session_id.clone(), todos.clone());
+            Ok(serde_json::json!({
+                "session_id": session_id,
+                "todos": todos["todos"]
+            }))
+        })
+    }
+
+    pub fn read_todos(
+        &self,
+        principal: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let session_id = Self::todo_session_id(args, true)?.unwrap();
+        self.with_scope(principal, |scope| {
+            match scope.todos.get(&session_id).cloned() {
+                Some(todos) => Ok(serde_json::json!({
+                    "session_id": session_id,
+                    "todos": todos["todos"]
+                })),
+                None => Err(format!("TODO_SESSION_NOT_FOUND: {session_id}")),
+            }
+        })
+    }
+
+    pub fn delete_todos(
+        &self,
+        principal: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let session_id = Self::todo_session_id(args, true)?.unwrap();
+        self.with_scope(principal, |scope| {
+            if scope.todos.remove(&session_id).is_none() {
+                return Err(format!("TODO_SESSION_NOT_FOUND: {session_id}"));
+            }
+            Ok(serde_json::json!({
+                "session_id": session_id,
+                "deleted": true
+            }))
+        })
+    }
+
+    pub fn render_todos(
+        &self,
+        principal: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.read_todos(principal, args)
+    }
+
+    pub fn active_project(&self, principal: &str) -> Option<String> {
+        self.with_scope(principal, |scope| {
+            scope
+                .memory
+                .get("active_project")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+    }
+
+    pub fn set_active_project(&self, principal: &str, project_id: &str) -> serde_json::Value {
+        self.with_scope(principal, |scope| {
+            scope.memory.insert(
+                "active_project".into(),
+                serde_json::Value::String(project_id.to_string()),
+            );
+            serde_json::json!({"active_project": project_id, "stored": true})
+        })
+    }
+
+    pub fn clear_plans(&self, principal: &str) -> serde_json::Value {
+        self.with_scope(principal, |scope| {
+            let count = scope.todos.len();
+            scope.todos.clear();
+            serde_json::json!({"cleared": count})
         })
     }
 
@@ -367,26 +386,17 @@ impl SessionStore {
     }
 
     /// Complete an automatically tracked runtime tool call.
-    pub fn activity_tool_finish(
-        &self,
-        principal: &str,
-        id: &str,
-        success: bool,
-        detail: &str,
-    ) {
+    pub fn activity_tool_finish(&self, principal: &str, id: &str, success: bool, detail: &str) {
         self.with_scope(principal, |scope| {
             if let Some(event) = scope
                 .activity_events
                 .iter_mut()
                 .find(|event| event["id"].as_str() == Some(id))
             {
-                event["status"] = serde_json::Value::String(
-                    if success { "done" } else { "failed" }.into(),
-                );
+                event["status"] =
+                    serde_json::Value::String(if success { "done" } else { "failed" }.into());
                 if !detail.trim().is_empty() {
-                    event["detail"] = serde_json::Value::String(
-                        detail.chars().take(500).collect(),
-                    );
+                    event["detail"] = serde_json::Value::String(detail.chars().take(500).collect());
                 }
                 event["completed_at"] =
                     serde_json::Value::String(crate::util::fmt_ts(crate::util::now_unix()));
@@ -481,23 +491,26 @@ impl SessionStore {
         }
     }
 
-    /// Live plans for the app UI: [{principal, plan}].
-    pub fn plans_snapshot(&self) -> Vec<serde_json::Value> {
+    /// Live todos for the app UI: [{principal, session_id, todos}].
+    pub fn todos_snapshot(&self) -> Vec<serde_json::Value> {
         let scopes = self.scopes.lock().unwrap();
-        let mut out: Vec<serde_json::Value> = scopes
-            .iter()
-            .filter(|(_, scope)| {
-                scope.plan.is_some()
-                    && scope
-                        .last_touch
-                        .map(|t| t.elapsed().as_secs() < TTL_SECS)
-                        .unwrap_or(false)
-            })
-            .map(|(principal, scope)| {
-                serde_json::json!({"principal": principal, "plan": scope.plan})
-            })
-            .collect();
-        out.sort_by(|a, b| a["principal"].as_str().cmp(&b["principal"].as_str()));
+        let mut out = Vec::new();
+        for (principal, scope) in scopes.iter() {
+            if scope
+                .last_touch
+                .map(|t| t.elapsed().as_secs() < TTL_SECS)
+                .unwrap_or(false)
+            {
+                for (session_id, todos) in &scope.todos {
+                    out.push(serde_json::json!({
+                        "principal": principal,
+                        "session_id": session_id,
+                        "todos": todos["todos"],
+                    }));
+                }
+            }
+        }
+        out.sort_by(|a, b| a["session_id"].as_str().cmp(&b["session_id"].as_str()));
         out
     }
 }
@@ -567,18 +580,9 @@ mod tests {
     #[test]
     fn automatic_activity_tracking_keeps_completed_events_and_current_running() {
         let store = SessionStore::new();
-        let first = store.activity_tool_start(
-            "oauth:a",
-            "read_file",
-            "Đang đọc file",
-            "server.rs",
-        );
-        let second = store.activity_tool_start(
-            "oauth:a",
-            "grep",
-            "Đang tìm kiếm",
-            "activity_phase",
-        );
+        let first = store.activity_tool_start("oauth:a", "read_file", "Đang đọc file", "server.rs");
+        let second =
+            store.activity_tool_start("oauth:a", "grep", "Đang tìm kiếm", "activity_phase");
         let snapshot = store.activity_snapshot("oauth:a");
         assert_eq!(snapshot["events"].as_array().unwrap().len(), 2);
         assert_eq!(snapshot["activity"]["id"], second);
@@ -597,40 +601,92 @@ mod tests {
     }
 
     #[test]
-    fn plan_validation_and_snapshot() {
+    fn todo_sessions_validate_and_isolate() {
         let store = SessionStore::new();
-        let plan = store
-            .set_plan(
+        let created = store
+            .create_todos(
                 "oauth:a",
                 &serde_json::json!({
-                    "action":"set","goal":"Ship it",
-                    "steps":[{"title":"one","status":"done"},{"title":"two","status":"in_progress"}],
-                    "findings":["found x"]
+                    "todos":[
+                        {"done": false, "value":"one"},
+                        {"done": true, "value":"two"}
+                    ]
                 }),
             )
             .unwrap();
-        assert_eq!(plan["plan"]["steps"][1]["status"], "in_progress");
+        let session_id = created["session_id"].as_str().unwrap().to_string();
+        assert!(session_id.starts_with("todos_"));
+        assert_eq!(created["todos"][1]["done"], true);
+        assert_eq!(created["todos"][0]["value"], "one");
+
+        let read = store
+            .read_todos("oauth:a", &serde_json::json!({"session_id": session_id}))
+            .unwrap();
+        assert_eq!(read["todos"].as_array().unwrap().len(), 2);
+
+        let wrong_principal =
+            store.read_todos("oauth:b", &serde_json::json!({"session_id": session_id}));
+        assert!(wrong_principal
+            .unwrap_err()
+            .contains("TODO_SESSION_NOT_FOUND"));
+
         assert!(store
-            .set_plan(
+            .update_todos(
                 "oauth:a",
-                &serde_json::json!({"action":"set","steps":[{"title":"x","status":"bogus"}]})
+                &serde_json::json!({
+                    "session_id": session_id,
+                    "todos":[{"done":"yes","value":"bad"}]
+                })
             )
             .is_err());
-        let too_many: Vec<_> = (0..MAX_PLAN_STEPS + 1)
-            .map(|i| serde_json::json!({"title": format!("s{i}")}))
+
+        let too_many: Vec<_> = (0..MAX_TODOS + 1)
+            .map(|i| serde_json::json!({"done": false, "value": format!("todo-{i}")}))
             .collect();
         assert!(store
-            .set_plan(
+            .update_todos(
                 "oauth:a",
-                &serde_json::json!({"action":"set","steps":too_many})
+                &serde_json::json!({"session_id": session_id, "todos": too_many})
             )
             .is_err());
-        let snapshot = store.plans_snapshot();
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0]["principal"], "oauth:a");
-        store
-            .set_plan("oauth:a", &serde_json::json!({"action":"clear"}))
+
+        let second = store
+            .create_todos(
+                "oauth:a",
+                &serde_json::json!({
+                    "session_id":"custom-session",
+                    "todos":[{"done": false, "value":"second"}]
+                }),
+            )
             .unwrap();
-        assert!(store.plans_snapshot().is_empty());
+        assert_eq!(second["session_id"], "custom-session");
+        assert!(store
+            .create_todos(
+                "oauth:a",
+                &serde_json::json!({
+                    "session_id":"custom-session",
+                    "todos":[{"done": false, "value":"duplicate"}]
+                }),
+            )
+            .unwrap_err()
+            .contains("TODO_SESSION_ALREADY_EXISTS"));
+
+        let snapshot = store.todos_snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot.iter().any(|item| item["session_id"] == session_id));
+
+        let rendered = store
+            .render_todos("oauth:a", &serde_json::json!({"session_id": session_id}))
+            .unwrap();
+        assert_eq!(rendered["todos"][0]["value"], "one");
+
+        store
+            .delete_todos("oauth:a", &serde_json::json!({"session_id": session_id}))
+            .unwrap();
+        assert!(store
+            .read_todos("oauth:a", &serde_json::json!({"session_id": session_id}))
+            .unwrap_err()
+            .contains("TODO_SESSION_NOT_FOUND"));
+        assert_eq!(store.todos_snapshot().len(), 1);
     }
 }

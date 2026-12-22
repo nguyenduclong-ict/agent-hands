@@ -105,17 +105,15 @@ pub fn merge_env(
 
 /// Environment applied to spawned commands/jobs.
 pub fn applied_env() -> Vec<(String, String)> {
-    let process: Vec<(String, String)> = std::env::vars().collect();
+    // A command must never observe the stale GUI-process snapshot simply
+    // because background harvesting has not completed yet.
+    if cached().is_none() {
+        let _ = harvest();
+    }
+    let process: Vec<(String, String)> = crate::platform::refreshed_environment();
     match cached() {
         Some(h) => merge_env(process, &h.vars),
-        None => {
-            // Harvest not done/failed: at least give commands the
-            // refreshed registry PATH instead of the stale snapshot.
-            let path = crate::diagnostics::refreshed_path_env()
-                .to_string_lossy()
-                .into_owned();
-            merge_env(process, &[("PATH".to_string(), path)])
-        }
+        None => process,
     }
 }
 
@@ -141,100 +139,27 @@ pub fn env_source_label() -> (String, Option<String>) {
     match cached() {
         Some(h) => (h.source, Some(h.harvested_at)),
         None => (
-            "Registry PATH (Machine+User) — chưa harvest được PowerShell".into(),
+            "OS environment baseline — chưa harvest được login shell".into(),
             None,
         ),
     }
 }
 
-#[cfg(windows)]
-fn find_powershell() -> Option<(std::path::PathBuf, &'static str)> {
-    // Prefer pwsh (PowerShell 7) if present, else Windows PowerShell.
-    for dir in crate::diagnostics::refreshed_path_dirs() {
-        let p = dir.join("pwsh.exe");
-        if p.is_file() {
-            return Some((p, "PowerShell profile (pwsh)"));
-        }
-    }
-    let system_root = std::env::var_os("SystemRoot")?;
-    let p = std::path::PathBuf::from(system_root)
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    if p.is_file() {
-        Some((p, "PowerShell profile (Windows PowerShell)"))
-    } else {
-        None
-    }
-}
-
-/// Run the harvest now (blocking, 15s timeout). Returns the source
-/// label on success. Safe to call from a plain thread.
+/// Harvest the user's current shell environment (PowerShell on Windows,
+/// login shell on macOS/Linux), then cache it for all command/task spawns.
 pub fn harvest() -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        let (exe, source) = find_powershell().ok_or("không tìm thấy pwsh/powershell.exe")?;
-        let script = "[Console]::Out.WriteLine('__MUSE_ENV_BEGIN__'); \
-                      Get-ChildItem Env: | Select-Object Name,Value | ConvertTo-Json -Compress; \
-                      [Console]::Out.WriteLine('__MUSE_ENV_END__')";
-        let mut cmd = std::process::Command::new(&exe);
-        // No -NoProfile: the profile is exactly what we want to match.
-        cmd.args(["-NoLogo", "-Command", script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        crate::util::no_window_std(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("không chạy được PowerShell để harvest env: {e}"))?;
-        // Drain stdout on a thread so a chatty profile cannot deadlock.
-        let mut stdout_pipe = child.stdout.take();
-        let reader = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut buf = String::new();
-            if let Some(p) = stdout_pipe.as_mut() {
-                let _ = p.read_to_string(&mut buf);
-            }
-            buf
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if std::time::Instant::now() > deadline {
-                        let _ = child.kill();
-                        return Err(
-                            "harvest môi trường PowerShell quá 15s — profile có thể đang chờ nhập liệu"
-                                .into(),
-                        );
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                Err(e) => return Err(format!("harvest env lỗi: {e}")),
-            }
-        }
-        let stdout = reader.join().unwrap_or_default();
-        let payload = extract_marked(&stdout)
-            .ok_or("không thấy marker env trong output PowerShell (profile lỗi?)")?;
-        let vars = parse_env_json(&payload).ok_or("không parse được env JSON từ PowerShell")?;
-        let harvested = HarvestedEnv {
-            vars,
-            source: source.to_string(),
-            harvested_at: crate::util::fmt_ts(crate::util::now_unix()),
-        };
-        *cache().lock().unwrap() = Some(harvested);
-        Ok(source.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        Err("shell env harvesting chỉ hỗ trợ Windows".into())
-    }
+    let (vars, source) = crate::platform::harvest_login_environment()?;
+    let harvested = HarvestedEnv {
+        vars,
+        source: source.clone(),
+        harvested_at: crate::util::fmt_ts(crate::util::now_unix()),
+    };
+    *cache().lock().unwrap() = Some(harvested);
+    Ok(source)
 }
 
-/// Fire-and-forget harvest at startup; failures keep the registry
-/// PATH fallback and are visible via env_source_label().
+/// Fire-and-forget harvest at startup. applied_env() also performs a
+/// synchronous first harvest so the first command cannot race startup.
 pub fn harvest_in_background() {
     std::thread::spawn(|| {
         let _ = harvest();
