@@ -3,8 +3,8 @@ name: Release
 # CD only (no check+test job on release — removed 2026-12-20 to
 # save time; local tests recorded in the PR are the gate). This
 # workflow runs on version tags and manual dispatch and only
-# builds/publishes the Windows release. Dependency cache comes from
-# the warm-cache workflow on main (ci.yml): Actions caches are
+# builds/publishes the Windows and macOS releases. Dependency cache comes
+# from the warm-cache workflow on main (ci.yml): Actions caches are
 # isolated per ref, so a tag run cannot reuse a previous tag's
 # cache, but it can read the default branch's cache via the shared
 # rust-cache key below. sccache was removed 2026-12-21: on tag runs
@@ -22,6 +22,8 @@ jobs:
   build-windows:
     name: Build Windows (.exe / NSIS) + Release
     runs-on: windows-latest
+    outputs:
+      release_id: ${{ steps.publish.outputs.releaseId }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,6 +54,7 @@ jobs:
           }
           Write-Host "Release version: $version"
       - name: Build Tauri app + publish release
+        id: publish
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -174,9 +177,8 @@ jobs:
               Projects list shows only folders you registered.
 
             ### Platform
-            This automated release publishes the **Windows x64 NSIS
-            installer**. Other platform packages are not attached to this
-            release.
+            This automated release publishes the **Windows x64 NSIS installer**
+            plus **macOS Apple Silicon and Intel** packages.
 
             ### Upgrade
             1. Run the `.exe` installer below over the existing installation.
@@ -188,3 +190,48 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: --target x86_64-pc-windows-msvc
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: build-windows
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-release-${{ matrix.target }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Assert tag version matches tauri.conf.json
+        shell: bash
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            tag="${{ github.ref_name }}"
+            if [[ "$tag" != "v$version" ]]; then
+              echo "Tag $tag does not match tauri.conf.json version $version (expected v$version)."
+              exit 1
+            fi
+          fi
+          echo "Release version: $version"
+      - name: Build macOS app + upload release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.build-windows.outputs.release_id }}
+          args: --target ${{ matrix.target }}
