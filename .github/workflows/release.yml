@@ -98,6 +98,9 @@ jobs:
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
+            ### What's new in v0.6.16
+            - **Reliable macOS matrix scheduling**: Intel and Apple Silicon builds run one macOS job at a time to avoid runner-queue cancellation.
+
             ### What's new in v0.6.15
             - **macOS build fix**: shared secret storage now compiles correctly on macOS and other non-Windows targets.
             - **Native macOS runners**: Apple Silicon builds use `macos-26`; Intel builds use `macos-26-intel` instead of cross-compiling on an ARM runner.
@@ -233,6 +236,7 @@ jobs:
     needs: build-windows
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - arch: arm64

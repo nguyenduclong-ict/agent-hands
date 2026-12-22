@@ -14,7 +14,7 @@
     "build:ui": "tsc -p ui/tsconfig.json && vite build --config ui/vite.config.mts",
     "preview:ui": "vite preview --config ui/vite.config.mts"
   },
-  "version": "0.6.15",
+  "version": "0.6.16",
   "devDependencies": {
     "@tauri-apps/cli": "^2",
     "@types/react": "^19.3.4",
