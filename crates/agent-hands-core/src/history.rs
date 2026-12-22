@@ -120,31 +120,42 @@ impl History {
         }
     }
 
-    pub fn record(&self, mut entry: HistoryEntry) {
-        let _persist_guard = self.persist_lock.lock().unwrap();
+    fn prepare_entry(mut entry: HistoryEntry) -> HistoryEntry {
         entry.args = crate::util::redact_value(&entry.args);
         entry.detail = crate::util::redact_string(&entry.detail);
         entry.output = crate::util::truncate_head_tail(
             &crate::util::redact_secrets(&entry.output),
             OUTPUT_CAP,
         );
-        let mut persisted = false;
-        if let Ok(line) = serde_json::to_string(&entry) {
-            let parent_ready = self
-                .file
-                .parent()
-                .map(|parent| std::fs::create_dir_all(parent).is_ok())
-                .unwrap_or(true);
-            if parent_ready {
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.file)
-                {
-                    persisted = writeln!(file, "{line}").is_ok();
-                }
-            }
+        entry
+    }
+
+    fn append_entry_locked(&self, entry: &HistoryEntry) -> bool {
+        let Ok(line) = serde_json::to_string(entry) else {
+            return false;
+        };
+        let parent_ready = self
+            .file
+            .parent()
+            .map(|parent| std::fs::create_dir_all(parent).is_ok())
+            .unwrap_or(true);
+        if !parent_ready {
+            return false;
         }
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file)
+        else {
+            return false;
+        };
+        writeln!(file, "{line}").is_ok()
+    }
+
+    pub fn record(&self, entry: HistoryEntry) {
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        let entry = Self::prepare_entry(entry);
+        let persisted = self.append_entry_locked(&entry);
         if persisted {
             self.total_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -153,6 +164,44 @@ impl History {
         if guard.len() > MAX_IN_MEMORY {
             let excess = guard.len() - MAX_IN_MEMORY;
             guard.drain(0..excess);
+        }
+    }
+
+    /// Add a tool-call row immediately when execution starts. Running rows are
+    /// memory-only so a crash cannot leave phantom running entries on disk.
+    pub fn start(&self, entry: HistoryEntry) {
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        let entry = Self::prepare_entry(entry);
+        let mut guard = self.entries.lock().unwrap();
+        guard.push(entry);
+        if guard.len() > MAX_IN_MEMORY {
+            let excess = guard.len() - MAX_IN_MEMORY;
+            guard.drain(0..excess);
+        }
+    }
+
+    /// Replace a running row with its final result and persist the completed row.
+    pub fn finish(&self, entry: HistoryEntry) {
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        let entry = Self::prepare_entry(entry);
+        {
+            let mut guard = self.entries.lock().unwrap();
+            if let Some(existing) = guard
+                .iter_mut()
+                .rev()
+                .find(|existing| existing.id == entry.id)
+            {
+                *existing = entry.clone();
+            } else {
+                guard.push(entry.clone());
+                if guard.len() > MAX_IN_MEMORY {
+                    let excess = guard.len() - MAX_IN_MEMORY;
+                    guard.drain(0..excess);
+                }
+            }
+        }
+        if self.append_entry_locked(&entry) {
+            self.total_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -246,39 +295,74 @@ impl History {
             return (total, items);
         };
 
-        let total = BufReader::new(file)
+        let persisted_total = BufReader::new(file)
             .lines()
             .flatten()
             .filter_map(|line| serde_json::from_str::<HistoryEntry>(&line).ok())
             .filter(|entry| Self::matches_filter(entry, &query, status, tool, &principal))
             .count();
 
+        let running = {
+            let entries = self.entries.lock().unwrap();
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry.status == "running"
+                        && Self::matches_filter(entry, &query, status, tool, &principal)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let running_newest = running.into_iter().rev().collect::<Vec<_>>();
+        let running_total = running_newest.len();
+        let total = persisted_total.saturating_add(running_total);
+
         let newest_start = page.saturating_mul(page_size);
         if newest_start >= total {
             return (total, Vec::new());
         }
         let newest_end = newest_start.saturating_add(page_size);
-        let oldest_start = total.saturating_sub(newest_end);
-        let oldest_end = total.saturating_sub(newest_start);
-
-        let Ok(file) = std::fs::File::open(&self.file) else {
-            return (total, Vec::new());
-        };
-        let mut matching_index = 0usize;
         let mut items = Vec::with_capacity(page_size);
-        for line in BufReader::new(file).lines().flatten() {
-            let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) else {
-                continue;
-            };
-            if !Self::matches_filter(&entry, &query, status, tool, &principal) {
-                continue;
-            }
-            if matching_index >= oldest_start && matching_index < oldest_end {
-                items.push(HistorySummary::from_entry(&entry));
-            }
-            matching_index += 1;
+
+        let running_start = newest_start.min(running_total);
+        let running_end = newest_end.min(running_total);
+        if running_start < running_end {
+            items.extend(
+                running_newest[running_start..running_end]
+                    .iter()
+                    .map(HistorySummary::from_entry),
+            );
         }
-        items.reverse();
+
+        let persisted_newest_start = newest_start.saturating_sub(running_total);
+        let persisted_newest_end = newest_end
+            .saturating_sub(running_total)
+            .min(persisted_total);
+        if persisted_newest_start < persisted_newest_end {
+            let oldest_start = persisted_total.saturating_sub(persisted_newest_end);
+            let oldest_end = persisted_total.saturating_sub(persisted_newest_start);
+
+            let Ok(file) = std::fs::File::open(&self.file) else {
+                return (total, items);
+            };
+            let mut matching_index = 0usize;
+            let mut persisted_items =
+                Vec::with_capacity(persisted_newest_end.saturating_sub(persisted_newest_start));
+            for line in BufReader::new(file).lines().flatten() {
+                let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) else {
+                    continue;
+                };
+                if !Self::matches_filter(&entry, &query, status, tool, &principal) {
+                    continue;
+                }
+                if matching_index >= oldest_start && matching_index < oldest_end {
+                    persisted_items.push(HistorySummary::from_entry(&entry));
+                }
+                matching_index += 1;
+            }
+            persisted_items.reverse();
+            items.extend(persisted_items);
+        }
         (total, items)
     }
 
@@ -502,6 +586,55 @@ mod tests {
         // Lazy detail by id carries the output.
         assert_eq!(h.get("id-42").unwrap().output, "output-42");
         assert!(h.get("missing").is_none());
+    }
+
+    #[test]
+    fn running_history_row_is_visible_before_completion_and_finishes_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = History::load(dir.path());
+        let id = "running-1".to_string();
+        h.start(HistoryEntry {
+            id: id.clone(),
+            ts: 10,
+            time: "start".into(),
+            tool: "run_command".into(),
+            args: serde_json::json!({"command": "sleep 1"}),
+            duration_ms: 0,
+            status: "running".into(),
+            detail: String::new(),
+            output: String::new(),
+            principal: "api-key".into(),
+        });
+
+        let (total, page) = h.page(0, 50, "", "", "", "");
+        assert_eq!(total, 1);
+        assert_eq!(page[0].id, id);
+        assert_eq!(page[0].status, "running");
+        assert_eq!(h.total(), 0);
+
+        h.finish(HistoryEntry {
+            id: id.clone(),
+            ts: 11,
+            time: "done".into(),
+            tool: "run_command".into(),
+            args: serde_json::json!({"command": "sleep 1"}),
+            duration_ms: 1000,
+            status: "ok".into(),
+            detail: "completed".into(),
+            output: "ok".into(),
+            principal: "api-key".into(),
+        });
+
+        let (total, page) = h.page(0, 50, "", "", "", "");
+        assert_eq!(total, 1);
+        assert_eq!(page[0].id, id);
+        assert_eq!(page[0].status, "ok");
+        assert_eq!(h.total(), 1);
+        assert_eq!(h.get(&id).unwrap().status, "ok");
+
+        let reloaded = History::load(dir.path());
+        assert_eq!(reloaded.total(), 1);
+        assert_eq!(reloaded.get(&id).unwrap().status, "ok");
     }
 
     #[test]

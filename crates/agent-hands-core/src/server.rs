@@ -382,11 +382,9 @@ async fn mcp_post(
                 .and_then(|v| v.as_str())
                 .map(|c| c.to_string());
             let started = Instant::now();
+            let start_ts = crate::util::now_unix();
             let (canonical, is_alias) = crate::device::canonical_tool_name(&name);
             let canonical = canonical.to_string();
-            let result = device
-                .call_tool_with_cwd_principal(&name, &args, cwd.as_deref(), &principal)
-                .await;
             let mut history_args = sanitize_history_args(&canonical, &args);
             let deprecated_detail = if is_alias {
                 format!("deprecated alias: {name}")
@@ -396,6 +394,23 @@ async fn mcp_post(
             if let (Some(cwd), Some(obj)) = (&cwd, history_args.as_object_mut()) {
                 obj.insert("_cwd".into(), serde_json::Value::String(cwd.clone()));
             }
+            let history_id = uuid::Uuid::new_v4().to_string();
+            device.history.start(crate::history::HistoryEntry {
+                id: history_id.clone(),
+                ts: start_ts,
+                time: crate::util::fmt_ts(start_ts),
+                tool: canonical.clone(),
+                args: history_args.clone(),
+                duration_ms: 0,
+                status: "running".into(),
+                detail: deprecated_detail.clone(),
+                output: String::new(),
+                principal: principal.clone(),
+            });
+
+            let result = device
+                .call_tool_with_cwd_principal(&name, &args, cwd.as_deref(), &principal)
+                .await;
             let duration_ms = started.elapsed().as_millis() as u64;
             match result {
                 Ok(mut value) => {
@@ -405,15 +420,19 @@ async fn mcp_post(
                     let image = value.as_object_mut().and_then(|obj| obj.remove("_image"));
                     let output =
                         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-                    device.record_history_output_principal(
-                        &canonical,
-                        history_args.clone(),
+                    let finish_ts = crate::util::now_unix();
+                    device.history.finish(crate::history::HistoryEntry {
+                        id: history_id.clone(),
+                        ts: finish_ts,
+                        time: crate::util::fmt_ts(finish_ts),
+                        tool: canonical.clone(),
+                        args: history_args.clone(),
                         duration_ms,
-                        "ok",
-                        &deprecated_detail,
-                        &output,
-                        &principal,
-                    );
+                        status: "ok".into(),
+                        detail: deprecated_detail.clone(),
+                        output: output.clone(),
+                        principal: principal.clone(),
+                    });
                     let mut content =
                         vec![serde_json::json!({"type":"text","text":value.to_string()})];
                     if let Some(image) = image {
@@ -451,15 +470,19 @@ async fn mcp_post(
                     } else {
                         format!("{deprecated_detail}; {e}")
                     };
-                    device.record_history_output_principal(
-                        &canonical,
-                        history_args,
+                    let finish_ts = crate::util::now_unix();
+                    device.history.finish(crate::history::HistoryEntry {
+                        id: history_id.clone(),
+                        ts: finish_ts,
+                        time: crate::util::fmt_ts(finish_ts),
+                        tool: canonical.clone(),
+                        args: history_args,
                         duration_ms,
-                        status,
-                        &detail,
-                        &e,
-                        &principal,
-                    );
+                        status: status.into(),
+                        detail,
+                        output: e.clone(),
+                        principal: principal.clone(),
+                    });
                     Json(serde_json::json!({
                         "jsonrpc":"2.0","id":id,
                         "result":{

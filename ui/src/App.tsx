@@ -360,7 +360,7 @@ function normalizeConnectionTest(value: unknown): ConnectionTestResult {
 }
 
 /** Quiet list reload cadence for Tasks and Tool History (ms). */
-const LIVE_LIST_POLL_MS = 3_000;
+const LIVE_LIST_POLL_MS = 500;
 
 /**
  * Re-run `reload` on an interval while this page is mounted and visible, and
@@ -1431,7 +1431,7 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
       <div className="toolbar">
         <div className="search-field"><Search size={15} /><input value={query} onChange={(event) => { setPage(0); setQuery(event.target.value); }} onKeyDown={(event) => { if (event.key === "Enter") void load(); }} placeholder="Search tool, arguments, path or output" /></div>
         <select className="field-select" value={status} onChange={(event) => { setPage(0); setStatus(event.target.value); }}>
-          <option value="">All statuses</option><option value="ok">Success</option><option value="error">Error</option><option value="denied">Denied</option><option value="paused">Paused</option><option value="auth_failure">Auth failure</option><option value="approval_timeout">Approval timeout</option>
+          <option value="">All statuses</option><option value="running">Running</option><option value="ok">Success</option><option value="error">Error</option><option value="denied">Denied</option><option value="paused">Paused</option><option value="auth_failure">Auth failure</option><option value="approval_timeout">Approval timeout</option>
         </select>
         <input className="field-input principal-filter" value={principal} onChange={(event) => { setPage(0); setPrincipal(event.target.value); }} onKeyDown={(event) => { if (event.key === "Enter") void load(); }} placeholder="Filter principal" />
         <button className="button" onClick={() => void load()} disabled={loading || !desktop}>Search</button>
@@ -1450,7 +1450,7 @@ function HistoryPage({ desktop, onError }: { desktop: boolean; onError: (message
                   <td><code>{asText(item.tool)}</code></td>
                   <td>{asText(item.summary)}</td>
                   <td><span className={statusClass(item.status)}>{asText(item.status)}</span></td>
-                  <td>{formatDuration(item.duration_ms)}</td>
+                  <td>{item.status === "running" ? "Running…" : formatDuration(item.duration_ms)}</td>
                 </tr>
               ))}
             </tbody>
