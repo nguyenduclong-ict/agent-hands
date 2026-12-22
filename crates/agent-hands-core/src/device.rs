@@ -2011,12 +2011,39 @@ impl DeviceAgent {
                     .or_else(|| args.get("job_id"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                if !matches!(action.as_str(), "wait" | "send_input" | "kill") {
+                if !matches!(action.as_str(), "list" | "wait" | "send_input" | "kill") {
                     return Err(format!(
-                        "Unsupported manage_task action: {action}. Use action=wait for task status/output; list, status, and output polling are not supported."
+                        "Unsupported manage_task action: {action}. Use action=list|wait|send_input|kill."
                     ));
                 }
                 match action.as_str() {
+                    "list" => {
+                        let page = args
+                            .get("page")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1)
+                            .max(1) as usize;
+                        let page_size = args
+                            .get("page_size")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(10)
+                            .clamp(1, 50) as usize;
+                        let status = args.get("status").and_then(|v| v.as_str());
+                        let offset = (page - 1).saturating_mul(page_size);
+                        let (tasks, total) = self.jobs.list_page(page_size, offset, status);
+                        let total_pages = if total == 0 {
+                            0
+                        } else {
+                            (total + page_size - 1) / page_size
+                        };
+                        Ok(serde_json::json!({
+                            "page": page,
+                            "page_size": page_size,
+                            "total": total,
+                            "total_pages": total_pages,
+                            "tasks": tasks,
+                        }))
+                    }
                     "wait" => {
                         let id = task_id.ok_or("Missing string argument: task_id")?;
                         let timeout_secs = args
