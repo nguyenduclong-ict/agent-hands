@@ -82,6 +82,10 @@ jobs:
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
 
+            ### What's new in v0.6.14
+            - **macOS release builds**: publish separate Apple Silicon (`aarch64`) and Intel (`x86_64`) packages.
+            - **Platform selector**: manual releases can build `all`, `windows`, or `macos`; tag releases continue to build all platforms.
+
             ### What's new in v0.6.13
             - **Code Mode removed**: experimental `execute`, `poll_execution`, and `cancel_execution` tools are no longer exposed by `tools/list`.
             - **Real tool-call cancellation**: JSON-RPC `notifications/cancelled` now cancels the matching in-flight tool request; running shell processes are terminated with their process tree.
