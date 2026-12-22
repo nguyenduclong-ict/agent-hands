@@ -31,10 +31,9 @@ permissions:
 jobs:
   build-windows:
     name: Build Windows (.exe / NSIS) + Release
-    if: github.event_name == 'push' || inputs.platform != 'macos'
     runs-on: windows-latest
     outputs:
-      release_id: ${{ steps.publish.outputs.releaseId }}
+      release_id: ${{ steps.publish.outputs.releaseId || steps.prepare_release.outputs.release_id }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -64,8 +63,25 @@ jobs:
             }
           }
           Write-Host "Release version: $version"
+      - name: Prepare existing release for macOS-only dispatch
+        id: prepare_release
+        if: github.event_name == 'workflow_dispatch' && inputs.platform == 'macos'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $tag = "v$($conf.version)"
+          $releaseId = gh release view $tag --json databaseId --jq .databaseId 2>$null
+          if (-not $releaseId) {
+            Write-Error "Release $tag does not exist. Run the tagged release first, or select the tag in workflow_dispatch."
+            exit 1
+          }
+          "release_id=$releaseId" >> $env:GITHUB_OUTPUT
+          Write-Host "Using release $tag (ID $releaseId)"
       - name: Build Tauri app + publish release
         id: publish
+        if: github.event_name == 'push' || inputs.platform != 'macos'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -81,6 +97,11 @@ jobs:
             ambiguous embedded UI from appearing after tool execution.
             It keeps the existing Tauri application identifier so it can be
             installed as an upgrade to an existing agent-hands installation.
+
+            ### What's new in v0.6.15
+            - **macOS build fix**: shared secret storage now compiles correctly on macOS and other non-Windows targets.
+            - **Native macOS runners**: Apple Silicon builds use `macos-26`; Intel builds use `macos-26-intel` instead of cross-compiling on an ARM runner.
+            - **Platform selector retry support**: manual `macos` dispatches can attach artifacts to an existing release without rebuilding Windows.
 
             ### What's new in v0.6.14
             - **macOS release builds**: publish separate Apple Silicon (`aarch64`) and Intel (`x86_64`) packages.
@@ -216,9 +237,11 @@ jobs:
         include:
           - arch: arm64
             target: aarch64-apple-darwin
+            runner: macos-26
           - arch: x64
             target: x86_64-apple-darwin
-    runs-on: macos-latest
+            runner: macos-26-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
